@@ -39,7 +39,7 @@ import { frameExternal, frameMarkedContent, markChunkTrust, markExternalChunks, 
 import { meetsMinTrust, parseMinTrust, principalTier, type TrustTier } from "../core/trust-tier.ts";
 import { runTakeMutation } from "../core/synthesis/takes-write-page.ts";
 import type { TakeFenceMutation } from "../core/synthesis/takes-write.ts";
-import { publicSearchMeta, type SearchMeta } from "../core/search/search-meta.ts";
+import { publicSearchMeta, spendNotice, type SearchMeta } from "../core/search/search-meta.ts";
 import { gradeConfidence } from "../core/search/confidence-grade.ts";
 import { brokenLinkAdvisory, listWantedPages, type BrokenLinkAdvisory, type ListWantedPagesOptions } from "../core/wanted-links.ts";
 import type { Evidence } from "../core/search/evidence.ts";
@@ -80,6 +80,7 @@ import {
   KNOWN_PAGE_TYPES,
   isDiarySourcePath,
   type PageInput,
+  type PutResult,
 } from "../core/pages.ts";
 import type { Engine } from "../core/engine/interface.ts";
 import { isExcludedOrphanWriter } from "../core/orphan-policy.ts";
@@ -106,7 +107,7 @@ import { linkVerbInferEnabled } from "../core/link-verb-infer.ts";
 import {
   mirrorPage,
   mirrorPageVerdict,
-  removePageFromSearch,
+  removeGonePageFromSearch,
   isPageSourcePath,
 } from "../core/page-index.ts";
 import { applyQuarantineVisibility, quarantineContent, redactQuarantinePage } from "./quarantine-read.ts";
@@ -170,7 +171,7 @@ import {
   getTakesScorecard,
   getTakesCalibration,
 } from "../core/synthesis/reads.ts";
-import { isMeetingRecorder, isPageKind } from "../core/meetings.ts";
+import { isMeetingRecorder, isPageGroup, isPageKind, type PageKind } from "../core/meetings.ts";
 import { listRecentTranscripts } from "../core/transcripts-read.ts";
 import { setTakeStatus } from "../core/synthesis/takes.ts";
 import { syncTakesForPage } from "../core/synthesis/takes-canon.ts";
@@ -262,6 +263,7 @@ import {
 import { checkConnectorHealth } from "../core/connectors/health.ts";
 import {
   checkClientBudget,
+  clientCapRefusal,
   currentSpendContext,
   runWithSpendClient,
 } from "../core/budget.ts";
@@ -514,6 +516,15 @@ export interface DispatchOptions {
    * an operator write does. Transports never set it.
    */
   ownerWebhook?: boolean;
+  /**
+   * Set by the ingest jobs: a page_put carries the page's whole text, so a shorter one is an update and no cut-off
+   * draft. Transports never set it.
+   */
+  wholeText?: boolean;
+  /** Set by the capture job: runs in a page_put's transaction before the write (PutPageInput.beforeWrite). Transports never set it. */
+  beforeWrite?: (tx: Engine) => Promise<void>;
+  /** Set by the capture job: runs in the same transaction after the write (PutPageInput.withinWrite). Transports never set it. */
+  withinWrite?: (tx: Engine, written: PutResult) => Promise<void>;
 }
 
 /**
@@ -1063,6 +1074,9 @@ async function dispatchToolInner(
             chronicleTrusted,
             remote,
             opts.derivedFrom,
+            opts.wholeText,
+            opts.beforeWrite,
+            opts.withinWrite,
           ),
         );
       case "page_append":
@@ -1791,7 +1805,7 @@ async function callSearch(
   // rather than on body redaction: counts are an existence oracle even when
   // bodies are opted in.
   const metaOut = responseSearchMeta(meta, out as ReadonlyArray<{ evidence?: Evidence }>, isOperator);
-  const metaField = { ...(metaOut ? { meta: metaOut } : {}), ...typeNotice,
+  const metaField = { ...spendNoticeField(metaOut?.degraded), ...(metaOut ? { meta: metaOut } : {}), ...typeNotice,
     ...await termSignals(storage, searchQ, withShownText(out, kept), readSources, isOperator, searchOpts, out) };
   if (out.length === 0) {
     return jsonResult({ ok: true, hits: out, ...emptyRetrievalHint(readSources, metaOut), ...metaField });
@@ -1929,12 +1943,18 @@ function responseSearchMeta(
   return { ...meta, returned: returnedHits.length, ...(confidence ? { confidence } : {}) };
 }
 
+function spendNoticeField(degraded: readonly string[] | undefined): { search_notice?: string } {
+  const notice = spendNotice(degraded);
+  return notice === null ? {} : { search_notice: notice };
+}
+
 /** Receives only caller-visible meta; hidden matches must not change the hint. */
 function emptyRetrievalHint(readSources?: string[], meta?: Pick<SearchMeta, "degraded">): Record<string, unknown> {
   if (readSources?.length === 0) return { hint: { status: "grant_sources_empty", try: ["Ask the operator to grant a readable source."] } };
   const reasons = meta?.degraded.filter(r => r !== "keyword_zero") ?? [];
+  const notice = spendNotice(reasons);
   return { hint: reasons.length > 0
-    ? { status: "retrieval_degraded", reasons, try: ["Retry the query; check server health if this persists."] }
+    ? { status: "retrieval_degraded", reasons, try: [notice ?? "Retry the query; check server health if this persists."] }
     : { status: "retrieval_healthy", try: ["Use fewer or different terms.", "Broaden the date, type or slug filters."] } };
 }
 
@@ -2322,14 +2342,18 @@ async function callPagePut(
   chronicleTrusted?: boolean,
   remote = true,
   derivedFrom?: DerivationInputs,
+  wholeText?: boolean,
+  beforeWrite?: (tx: Engine) => Promise<void>,
+  withinWrite?: (tx: Engine, written: PutResult) => Promise<void>,
 ): Promise<ToolCallResult> {
   const input = asPageInput(args, remoteIdentity);
   if (typeof input === "string") return errResult(input);
   if (writeSource) input.source_id = writeSource;
   if (trustCeiling !== undefined) input.trust_tier = trustCeiling;
-  if (derivedFrom !== undefined) {
+  if (derivedFrom !== undefined || withinWrite !== undefined) {
     input.withinWrite = async (tx, written) => {
-      if (written.held) return;
+      await withinWrite?.(tx, written);
+      if (written.held || derivedFrom === undefined) return;
       await recordDerivationOrigins(tx, "page", written.slug, writeSource ?? "default", derivedFrom);
       await recordLineageRefs(tx, "page", written.slug, derivedFrom);
     };
@@ -2340,7 +2364,9 @@ async function callPagePut(
   if (principal !== undefined) input.written_by_principal = principal;
   const policy = writePreconditionPolicy();
   if (policy !== undefined && args["force"] !== true) input.preconditionPolicy = policy;
-  if (args["allow_shrink"] === true) input.allowShrink = true;
+  if (args["allow_shrink"] === true || wholeText === true) input.allowShrink = true;
+  if (beforeWrite !== undefined) input.beforeWrite = beforeWrite;
+  input.refusePart = true;
   if (args["refuse_lowering"] === true) input.refuseLowering = true;
   input.requireCleanNewSlug = true;
   const r = await putPage(storage, input);
@@ -2850,20 +2876,9 @@ async function callPageDelete(
   });
   if (!r.already_deleted) {
     // Drop the page's search mirror so a deleted page stops appearing in
-    // search hits. Best-effort — the soft-delete already succeeded. A tenant's
-    // mirror lives under `page://<source>/<slug>`; removing only the legacy
-    // `page://<slug>` left a deleted tenant page searchable until the cycle's
-    // orphan sweep, so both are removed.
+    // search hits. Best-effort — the soft-delete already succeeded.
     try {
-      const owner = await storage.engine().query<{ source_id: string | null }>(
-        "SELECT source_id FROM pages WHERE slug = $1",
-        [args["slug"]],
-      );
-      const sourceId = owner.rows[0]?.source_id ?? null;
-      await removePageFromSearch(storage, args["slug"]);
-      if (sourceId && sourceId !== "default") {
-        await removePageFromSearch(storage, args["slug"], sourceId);
-      }
+      await removeGonePageFromSearch(storage, args["slug"]);
     } catch (e) {
       console.error(
         `[page-index] failed to drop search mirror for ${args["slug"]}:`,
@@ -3155,6 +3170,7 @@ async function callPageList(
   const opts: Parameters<typeof listPages>[1] = {};
   if (typeof args["type"] === "string") opts.type = args["type"];
   if (isPageKind(args["kind"])) opts.kind = args["kind"];
+  if (isPageGroup(args["group"])) opts.group = args["group"];
   if (isMeetingRecorder(args["recorded_by"])) {
     opts.recordedBy = args["recorded_by"];
     opts.kind ??= "meeting";
@@ -3687,6 +3703,8 @@ async function addOneFact(
   boundPrefixes: readonly string[] | undefined,
   remote: boolean,
   principal?: string,
+  /** Write nothing once this fact is on another entity (addFact `beside_fact`). */
+  besideFact?: number,
 ): Promise<Awaited<ReturnType<typeof addFact>> & EntityResolutionFeedback & { replaced?: boolean; replace_reason?: string }> {
   if (typeof args["entity_slug"] !== "string" || args["entity_slug"].length === 0)
     throw new OperationError("invalid_params", "add_fact: `entity_slug` is required", "Pass the entity the fact is about, e.g. `people/alice`.");
@@ -3748,6 +3766,7 @@ async function addOneFact(
     input.written_by = fallbackWrittenBy;
   }
   if (principal !== undefined) input.written_by_principal = principal;
+  if (besideFact !== undefined) input.beside_fact = besideFact;
   const { withdrawn_detail, ...saved } = await addFact(storage, input);
   const r = { ...saved, ...resolution.feedback,
     // A remote caller gets only the plain `withdrawn` flag: when, where and on
@@ -4483,8 +4502,8 @@ async function callForgetFact(
       `Do not retry. Tell the user forgetting fact ${r.id} needs their decision: memrain trust accept ${r.contested.proposal_id} on the brain host, or To review in the admin panel.`,
     );
   }
+  if (r.forgotten || r.withdrawn) invalidateHotMemoryMeta();
   if (!r.forgotten) return jsonResult({ ok: true, ...r });
-  invalidateHotMemoryMeta();
   // Advisory: the forget already committed, so a failed lookup must not turn
   // it into an error.
   let similar: Awaited<ReturnType<typeof similarActiveAfterForget>> | undefined;
@@ -4525,7 +4544,8 @@ async function callCorrect(
     },
     replace: async ({ factId, text, entity, sourceId, visibility }) => {
       // The replacement keeps the replaced fact's visibility, so whoever read the wrong fact reads the right one.
-      const r = await addOneFact(storage, { entity_slug: entity, fact: text, replaces: factId, visibility }, sourceId, false, writerIdentity(opts), undefined, false, caller.principal);
+      const r = await addOneFact(storage, { entity_slug: entity, fact: text, replaces: factId, visibility }, sourceId, false, writerIdentity(opts), undefined, false, caller.principal, factId);
+      if (r.stale) return { newFactId: null, error: "the fact moved to another page at the same moment, so nothing was written; try again" };
       if (r.id === null || r.id === undefined) return { newFactId: null, error: "that wording was forgotten earlier and stays forgotten; reword the corrected fact" };
       if (r.replaced === false) {
         // Another runner took this step over and replaced the fact while this one was writing: its copy stays, ours goes.
@@ -4892,7 +4912,7 @@ async function callQuery(
       capHitSnippets(uncut, searchSnippetChars(), readSources), readSources,
       typeof args["token_budget"] === "number" ? args["token_budget"] : undefined);
     const ledger = await queryFactsForResult(storage, searchQ, visible, readSources, remote,
-      typeof args["token_budget"] === "number" ? args["token_budget"] : undefined, minTrust, dateBounds, exclude);
+      typeof args["token_budget"] === "number" ? args["token_budget"] : undefined, minTrust, dateBounds, exclude, pageFilters.kind);
     ledger.hits = await superseded(ledger.hits);
     diagnostic?.mark("projection");
     const refineSignals = await termSignals(storage, searchQ, withShownText(ledger.hits, uncut), readSources, isOperator, dateBounds,
@@ -4900,6 +4920,7 @@ async function callQuery(
     return jsonResult({
       ok: true,
       ...typeNotice,
+      ...spendNoticeField([...reasons]),
       hits: ledger.hits,
       facts: ledger.facts,
       ...refineSignals,
@@ -4965,7 +4986,7 @@ async function callQuery(
   const uncut = exclude ? dropExcludedRows(fenced, exclude).slice(offset, offset + k) : fenced;
   const snippets = capHitSnippets(uncut, searchSnippetChars(), readSources);
   const hits = await frameSearchHits(storage, snippets, readSources, budget);
-  const ledger = await queryFactsForResult(storage, searchQ, hits, readSources, remote, budget, minTrust, dateBounds, exclude);
+  const ledger = await queryFactsForResult(storage, searchQ, hits, readSources, remote, budget, minTrust, dateBounds, exclude, pageFilters.kind);
   ledger.hits = await superseded(ledger.hits);
   if (meta && (ledger.hits.length < snippets.length || ledger.truncated)) meta = { ...meta, degraded: [...new Set([...meta.degraded, "budget_truncated" as const])] };
   const metaOut = responseSearchMeta(meta, ledger.hits, isOperator);
@@ -4981,7 +5002,7 @@ async function callQuery(
     : ledger.hits;
   const signals = await termSignals(storage, searchQ, withShownText(ledger.hits, uncut), readSources, isOperator, searchOpts,
     { hits: outHits, facts: ledger.facts });
-  return jsonResult({ ok: true, hits: outHits, facts: ledger.facts, ...typeNotice, ...(metaOut ? { meta: metaOut } : {}), ...signals,
+  return jsonResult({ ok: true, ...spendNoticeField(metaOut?.degraded), hits: outHits, facts: ledger.facts, ...typeNotice, ...(metaOut ? { meta: metaOut } : {}), ...signals,
     ...(ledger.truncated ? { facts_truncated: true } : {}),
     ...(ledger.hits.length === 0 && ledger.facts.length === 0 ? emptyRetrievalHint(readSources, metaOut) : {}),
   });
@@ -4997,9 +5018,9 @@ async function callQuery(
 async function queryFactsForResult<H extends { content: string; title?: string | null; sourcePath: string; source_id?: string | null }>(
   storage: Storage, q: string, hits: readonly H[],
   readSources: string[] | undefined, remote: boolean, tokenBudget?: number, minTrust?: TrustTier,
-  bounds: QueryFactBounds = {}, exclude?: ParsedQueryOperators,
+  bounds: QueryFactBounds = {}, exclude?: ParsedQueryOperators, kind?: PageKind,
 ) {
-  const matched = await matchQueryFacts(storage.engine(), q, readSources, remote, bounds);
+  const matched = await matchQueryFacts(storage.engine(), q, readSources, remote, bounds, kind);
   const tiers = (await readTrustTiers(storage.engine(), { facts: matched.map(f => f.fact_id) }, readSources)).facts;
   const tierOf = (id: number): TrustTier => tiers.get(id) ?? "external";
   const rows = matched.filter(f => meetsMinTrust(tierOf(f.fact_id), minTrust)
@@ -5746,16 +5767,7 @@ async function withClientSpend(
     new Date(),
     ...(authInfo?.budgetUsdPerDay !== undefined ? [authInfo.budgetUsdPerDay] : []),
   );
-  if (!check.allowed) {
-    const cap = check.capUsd;
-    throw new OperationError(
-      "budget_exhausted",
-      `daily budget exhausted for this client (spent $${check.spentUsd.toFixed(4)}` +
-        (cap !== null ? ` of $${cap.toFixed(2)}` : "") +
-        ")",
-      "Wait for the UTC day to roll over, or raise the client's budget_usd_per_day.",
-    );
-  }
+  if (!check.allowed) throw clientCapRefusal(check);
   return run();
 }
 
@@ -6090,7 +6102,7 @@ const LOOP_MUTES: Readonly<Record<string, { kind: "sender" | "thread"; mute: boo
  * source reads as not found.
  */
 /** A loop as MCP returns it: its summary and the judge's reason are outside text. */
-function loopOut({ counterparty: _counterparty, ...l }: OpenLoopRow) {
+function loopOut({ counterparty: _counterparty, answered_at: _answeredAt, ...l }: OpenLoopRow) {
   return { ...l, summary: frameExternal(l.summary), reply_check_reason: l.reply_check_reason === null ? null : frameExternal(l.reply_check_reason), trust: "external" };
 }
 
@@ -6110,7 +6122,7 @@ async function callLoopsUpdate(storage: Storage, args: Record<string, unknown>, 
   const dryRun = args["dry_run"] === true;
   const notFound = () => new OperationError("not_found", `loops_update: no ${["done", "dropped", "later", "keep"].includes(action) ? "open " : action === "reopen" ? "reopenable " : ""}loop ${id} in your write source`,
     action === "reopen"
-      ? "reopen applies only to loops the reply judge closed (closed_by not_reply_needed) or the owner closed from Telegram (owner_not_needed, owner_done), or postponed: loops_list shows them."
+      ? "reopen applies only to loops the reply judge closed (closed_by not_reply_needed) or the owner closed (owner_not_needed, owner_done), or postponed: loops_list shows them."
       : "List loops with loops_list and pass an id from it.");
   if (action === "reopen") {
     const loop = await reopenJudgedLoop(engine, scope, id, { dryRun });

@@ -337,7 +337,7 @@ export async function synthesizeConceptsPhase(
       } else {
         llmCalls += 1;
         try {
-          const resp = await budget.track(() => llm({
+          const resp = await budget.track(hold, () => llm({
             system: SYSTEM_PROMPT,
             user,
             maxTokens: CONCEPT_MAX_OUTPUT_TOKENS,

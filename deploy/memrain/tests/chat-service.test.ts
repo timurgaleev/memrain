@@ -6,7 +6,7 @@
  * The model is a stub throughout: no test here reaches Bedrock or spends.
  * Acceptance list P5-C1 (9 is migration_170_chat.test.ts).
  */
-import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout, spyOn } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,9 +14,10 @@ import { Storage } from "../src/core/storage.ts";
 import { putPage } from "../src/core/pages.ts";
 import { indexPageIntoSearch } from "../src/core/page-index.ts";
 import { registerSource } from "../src/core/sources.ts";
-import { costUsd, logSpend, setSpendLedgerEngine, trackedInvoke } from "../src/core/budget.ts";
+import { brainDaySpendUsd, BudgetExhausted, costUsd, DailyCapRefusal, logSpend, setSpendLedgerEngine, trackedInvoke, WalletRefusal } from "../src/core/budget.ts";
 import { runThink } from "../src/core/synthesis/think.ts";
-import type { SonnetCallInput, SonnetFn } from "../src/core/llm/sonnet.ts";
+import { callSonnet, type SonnetCallInput, type SonnetFn } from "../src/core/llm/sonnet.ts";
+import { withInflightCap } from "../src/core/llm/gateway.ts";
 import { deterministicEmbedQuery } from "./det-embed.ts";
 import type { SearchHit } from "../src/core/search/hybrid.ts";
 import { ChatError, operatorOwner, runChatTurn, type ChatCtx, type ChatStreamEvent } from "../src/core/chat/chat-service.ts";
@@ -94,8 +95,11 @@ describe("chat turn (P5-C1)", () => {
     expect(result).toMatchObject({ status: "budget", code: "budget_exhausted" });
     expect(s.calls).toHaveLength(0);
 
-    const brainTight = await turn(ctx(s.fn, { env: { ...ENV, MEMRAIN_DAILY_BUDGET_USD: "0.01" } }), "what is the garden plan?");
-    expect(brainTight.result.status).toBe("budget");
+    // A limit no single answer fits in is not cleared by the next day, so it is not called used up.
+    for (const limit of ["0.01", "0"]) {
+      const tight = await turn(ctx(s.fn, { env: { ...ENV, MEMRAIN_DAILY_BUDGET_USD: limit } }), "what is the garden plan?");
+      expect(tight.result).toMatchObject({ status: "error", code: "spend_stopped" });
+    }
     expect(s.calls).toHaveLength(0);
   });
 
@@ -122,6 +126,72 @@ describe("chat turn (P5-C1)", () => {
     } finally {
       setSpendLedgerEngine(null);
       if (saved !== undefined) process.env["MEMRAIN_DAILY_BUDGET_USD"] = saved;
+    }
+  });
+
+  // Value: protects=a person is told what really stopped the answer; fails_when=a ledger that cannot be read is called
+  // "today's limit is used up", or the database's own words reach the screen.
+  it("2c. a ledger that cannot be counted against says so, in the question and in the follow-up", async () => {
+    await page("notes/garden", "The garden plan is to plant tomatoes in May.");
+    const down = (scope: "accounting" | "brain") => async () => {
+      throw scope === "brain" ? new DailyCapRefusal("brain", "exhausted", "wait") : new WalletRefusal("accounting", "chat", "relation \"mcp_spend_log\" does not exist", "retry");
+    };
+    const failed = await turn(ctx(down("accounting")), "what is the garden plan?");
+    expect(failed.result).toMatchObject({ status: "error", code: "spend_unchecked", answer: "", cost_usd: 0 });
+    expect(JSON.stringify(failed)).not.toContain("mcp_spend_log");
+    expect((await turn(ctx(down("accounting")), "and in June?", failed.result.thread_id)).result.code).toBe("spend_unchecked");
+    expect((await turn(ctx(down("accounting"), { pagesFn: down("accounting") }), "garden")).result.code).toBe("spend_unchecked");
+    expect((await turn(ctx(down("brain")), "what is the garden plan?")).result).toMatchObject({ status: "budget", code: "budget_exhausted" });
+    // The take search's own embedding was refused and nothing was found: the cause is kept, not "the search did not finish".
+    const noPages = { pagesFn: async () => [] };
+    expect((await turn(ctx(down("accounting"), { ...noPages, embedFn: down("accounting") }), "garden")).result.code).toBe("spend_unchecked");
+    expect((await turn(ctx(down("brain"), { ...noPages, embedFn: down("brain") }), "garden")).result.code).toBe("budget_exhausted");
+    // Stops that the next day does not clear.
+    const stopped = (e: Error): SonnetFn => async () => { throw e; };
+    for (const e of [
+      new WalletRefusal("paused", "chat", "paused", "look"),
+      new WalletRefusal("no_pricing", "chat", "no price", "price it"),
+      new WalletRefusal("run", "chat", "over the run cap", "raise it"),
+      new BudgetExhausted("cost", "over the answer's own ceiling"),
+    ]) {
+      expect((await turn(ctx(stopped(e)), "what is the garden plan?")).result).toMatchObject({ status: "error", code: "spend_stopped" });
+    }
+  });
+
+  // Value: protects=a turn that crosses midnight is counted against its owner's new day; fails_when=the call after
+  // midnight leaves past the owner's daily cap, or the turn dies with an unhandled error.
+  it("2d. after midnight the rest of a turn needs room in its owner's new day", async () => {
+    await page("notes/garden", "The garden plan is to plant tomatoes in May.");
+    let sent = 0;
+    const nextDay: SonnetFn = async (input) => {
+      // The day changes while the turn is gathering: what it set aside belongs to yesterday.
+      await storage.engine().query("UPDATE mcp_spend_reservations SET created_at = created_at - interval '1 day' WHERE status = 'pending'");
+      return trackedInvoke(
+        { operation: "chat", model: MODEL, worstCase: { input: input.system + input.user, maxOutputTokens: input.maxTokens } },
+        async (meter) => {
+          sent++;
+          const usage = { inputTokens: 900, outputTokens: 120 };
+          meter.report(usage);
+          return { text: answer(["page://notes/garden"]), modelId: MODEL, usage };
+        },
+      );
+    };
+    const saved = process.env["MEMRAIN_DAILY_BUDGET_USD"];
+    process.env["MEMRAIN_DAILY_BUDGET_USD"] = "5";
+    setSpendLedgerEngine(storage.engine());
+    try {
+      expect((await turn(ctx(nextDay), "what is the garden plan?")).result.status).toBe("ok");
+      expect(sent).toBe(1);
+      // The owner's own day is all but gone by the time the call is made; the brain's is not.
+      const late: SonnetFn = async (input) => {
+        await logSpend(storage.engine(), { clientId: "memrain_chat_operator", operation: "chat", costUsd: 0.499, model: MODEL, role: "chat" });
+        return nextDay(input);
+      };
+      expect((await turn(ctx(late), "what is the garden plan?")).result).toMatchObject({ status: "budget", code: "budget_exhausted" });
+      expect(sent).toBe(1);
+    } finally {
+      setSpendLedgerEngine(null);
+      if (saved === undefined) delete process.env["MEMRAIN_DAILY_BUDGET_USD"]; else process.env["MEMRAIN_DAILY_BUDGET_USD"] = saved;
     }
   });
 
@@ -241,9 +311,11 @@ describe("chat turn (P5-C1)", () => {
     const result = await run;
     expect(calls).toBe(1);
     expect(result.status).toBe("error");
-    const holds = await storage.engine().query<{ status: string }>(`SELECT status FROM mcp_spend_reservations`);
-    expect(holds.rows.length).toBeGreaterThan(0);
-    expect(holds.rows.every(h => h.status !== "pending")).toBe(true);
+    const holds = async () => (await storage.engine().query<{ status: string }>(`SELECT status FROM mcp_spend_reservations`)).rows;
+    expect((await holds()).length).toBeGreaterThan(0);
+    // The hold is given back once the run left behind has ended, after the turn's own answer.
+    for (let i = 0; i < 100 && (await holds()).some(h => h.status === "pending"); i++) await Bun.sleep(10);
+    expect((await holds()).every(h => h.status !== "pending")).toBe(true);
   });
 
   it("a booked model call is held once against the owner's day, not twice", async () => {
@@ -273,6 +345,60 @@ describe("chat turn (P5-C1)", () => {
       setSpendLedgerEngine(null);
       if (saved === undefined) delete process.env["MEMRAIN_DAILY_BUDGET_USD"];
       else process.env["MEMRAIN_DAILY_BUDGET_USD"] = saved;
+    }
+  });
+
+  it("a second try is sent when the person's day has room for it, though the turn's hold alone does not cover it", async () => {
+    await page("notes/garden", "The garden plan is to plant tomatoes in May.");
+    process.env["MEMRAIN_DAILY_BUDGET_USD"] = "5";
+    setSpendLedgerEngine(storage.engine());
+    try {
+      // Each try may cost up to about $0.0138 and costs $0.001; the turn holds the whole $0.02 day.
+      const model = "eu.anthropic.claude-haiku-4-5";
+      let sent = 0;
+      const client = { send: async () => ({ usage: { inputTokens: 500, outputTokens: 100 },
+        output: { message: { content: [{ text: ++sent === 1 ? "not the asked form" : answer(["page://notes/garden"]) }] } } }) };
+      const { result } = await turn(ctx((i) => callSonnet(i, { operation: "chat", modelId: model, client: client as never }),
+        { env: { ...ENV, MEMRAIN_CHAT_MODELS: model, MEMRAIN_CHAT_USER_DAY_USD: "0.02" } }), "what is the garden plan?");
+      expect(result).toMatchObject({ status: "ok" });
+      expect(sent).toBe(2);
+      expect(result.cost_usd).toBeCloseTo(0.002, 9);
+      expect(await brainDaySpendUsd(storage.engine())).toBeCloseTo(0.002, 6);
+    } finally {
+      setSpendLedgerEngine(null);
+      delete process.env["MEMRAIN_DAILY_BUDGET_USD"];
+    }
+  });
+
+  it("a call still waiting for its place when the turn is stopped is never sent", async () => {
+    await page("notes/garden", "The garden plan is to plant tomatoes in May.");
+    process.env["MEMRAIN_DAILY_BUDGET_USD"] = "5";
+    process.env["MEMRAIN_LLM_MAX_INFLIGHT"] = "1";
+    setSpendLedgerEngine(storage.engine());
+    let free!: () => void;
+    const busy = withInflightCap(() => new Promise<void>((r) => { free = r; }));
+    try {
+      const abort = new AbortController();
+      let sent = 0;
+      let ended!: Promise<unknown>;
+      const live: SonnetFn = (i) => {
+        setTimeout(() => abort.abort(), 20);
+        const call = callSonnet(i, { modelId: MODEL, client: { send: async () => { sent++; return { usage: { inputTokens: 900, outputTokens: 120 } }; } } as never });
+        ended = call.catch((x: unknown) => x);
+        return call;
+      };
+      const { result } = await turn(ctx(live, { signal: abort.signal }), "what is the garden plan?");
+      expect(result).toMatchObject({ status: "error", cost_usd: 0 });
+      free();
+      await busy;
+      await ended;
+      expect(sent).toBe(0);
+      expect((await storage.engine().query("SELECT 1 FROM mcp_spend_log")).rows).toEqual([]);
+    } finally {
+      free();
+      setSpendLedgerEngine(null);
+      delete process.env["MEMRAIN_DAILY_BUDGET_USD"];
+      delete process.env["MEMRAIN_LLM_MAX_INFLIGHT"];
     }
   });
 
@@ -351,7 +477,7 @@ describe("chat turn (P5-C1)", () => {
     const s = stub(() => answer([]));
     const boom = async (): Promise<SearchHit[]> => { throw new Error("retrieval exploded"); };
     const { result } = await turn(ctx(s.fn, { pagesFn: boom, embedQuery: boom as never }), "what is the garden plan?");
-    expect(result.status).toBe("error");
+    expect(result).toMatchObject({ status: "error", code: "search_failed" });
     const stored = await threadMessages(storage.engine(), operatorOwner(), result.thread_id);
     expect(stored!.map(m => [m.role, m.status])).toEqual([["user", null], ["assistant", "error"]]);
   });
@@ -366,6 +492,94 @@ describe("chat turn (P5-C1)", () => {
     expect(result.gaps).toEqual(["no page names a capital"]);
     const stored = await threadMessages(storage.engine(), operatorOwner(), result.thread_id);
     expect(stored!.at(-1)!.content).toBe("");
+  });
+
+  /** Every keyword, title and vector statement times out, as on an overloaded database. */
+  const failSearch = () => {
+    const e = storage.engine();
+    const original = e.query.bind(e);
+    return spyOn(e, "query").mockImplementation(async (sql, params) => {
+      if (/search_vector|embedding/.test(sql)) throw Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
+      return original(sql, params);
+    });
+  };
+
+  // Value: protects=a search that failed never reads as "your memory has no answer", in a first question and in a
+  // follow-up; fails_when=the model is paid to answer from nothing, a hold stays open or is settled above what was spent.
+  it("a failed search ends as search_failed and calls no answer model", async () => {
+    await page("mail/anna", "Anna wrote that the garden contract is signed on Friday.");
+    const s = stub((_i, n) => n === 2 ? "When is the garden contract signed?" : answer(["page://mail/anna"]));
+    const first = await turn(ctx(s.fn), "when is the garden contract signed?");
+    expect(first.result.status).toBe("ok");
+    const query = failSearch();
+    try {
+      const alone = await turn(ctx(s.fn), "when is the garden contract signed?");
+      expect(alone.result).toMatchObject({ status: "error", code: "search_failed", answer: "", cost_usd: 0 });
+      expect(s.calls).toHaveLength(1);
+      // The follow-up's rewrite was paid for and is booked; the answer call never starts.
+      const followUp = await turn(ctx(s.fn), "and when?", first.result.thread_id);
+      expect(followUp.result).toMatchObject({ status: "error", code: "search_failed" });
+      expect(s.calls).toHaveLength(2);
+      expect(followUp.result.cost_usd).toBeCloseTo(costUsd(MODEL, { inputTokens: 900, outputTokens: 120 }), 12);
+    } finally { query.mockRestore(); }
+    const pending = await storage.engine().query<{ n: number }>(`SELECT count(*)::int AS n FROM mcp_spend_reservations WHERE status = 'pending'`);
+    expect(pending.rows[0]!.n).toBe(0);
+  });
+
+  it("with one part of the search lost, a cited answer stands and an uncited one is search_failed, not refused", async () => {
+    await page("notes/garden", "The garden plan is to plant tomatoes in May.");
+    const offline = async (): Promise<number[]> => { throw new Error("offline"); };
+    const cited = stub(() => answer(["page://notes/garden"]));
+    const partial = (await turn(ctx(cited.fn, { embedQuery: offline }), "garden plan tomatoes")).result;
+    expect(partial.status).toBe("ok");
+    // Said once, in the answer itself, so it is there again when the conversation is reopened, saved or sent.
+    expect(partial.answer.split("Part of the search did not finish")).toHaveLength(2);
+    expect((await threadMessages(storage.engine(), operatorOwner(), partial.thread_id))!.at(-1)!.content).toBe(partial.answer);
+    // The limit is what stopped it: nothing by words either, and no model is asked.
+    const over = async (): Promise<number[]> => { throw new DailyCapRefusal("brain", "exhausted", "wait"); };
+    const asked = cited.calls.length;
+    expect((await turn(ctx(cited.fn, { embedQuery: over }), "zzqx vvkp")).result).toMatchObject({ status: "budget", code: "budget_exhausted" });
+    expect(cited.calls).toHaveLength(asked);
+    const uncited = stub(() => JSON.stringify({ answer: "No data.", citations: [], gaps: [] }));
+    expect((await turn(ctx(uncited.fn, { embedQuery: offline }), "garden plan tomatoes")).result).toMatchObject({ status: "error", code: "search_failed" });
+    expect((await turn(ctx(cited.fn), "garden plan tomatoes")).result.answer).not.toContain("did not finish");
+  });
+
+  // Value: protects=an answer whose sources stand only in its text is kept with them;
+  // fails_when=a marker that fits two gathered pages, a link or an invented ref becomes a citation.
+  it("sources named only in the text become citations when each fits exactly one gathered page", async () => {
+    await page("notes/garden", "The garden plan is to plant tomatoes in May.");
+    await page("a/plan", "The garden plan A.");
+    await page("b/plan", "The garden plan B.");
+    const said = (text: string) => stub(() => JSON.stringify({ answer: text, citations: [], gaps: [] }));
+    const ok = await turn(ctx(said("Tomatoes [page://notes/garden], in May [notes/garden].").fn), "what is the garden plan?");
+    expect(ok.result).toMatchObject({ status: "ok", answer: "Tomatoes [1], in May [1].", citations: [{ n: 1, slug: "notes/garden" }] });
+    for (const text of ["Plan [plan#1].", "See [notes/garden](https://example.com/x).", "Plan [page://notes/invented].", "Nothing [garden]."]) {
+      expect((await turn(ctx(said(text).fn), "what is the garden plan?")).result).toMatchObject({ status: "refused", citations: [] });
+    }
+  });
+
+  // Value: protects=a number in an answer opens the source the model named; fails_when=two paths that differ only in
+  // case share a number, a link becomes a source, or a marker that names no single source stays as raw text.
+  it("numbers markers by one rule: exact paths apart, links kept, unclear and unread ones gone", async () => {
+    const hits = (...refs: string[]) => async () => refs.map((sourcePath, i) => (
+      { chunkId: `c${i}`, documentId: `d${i}`, content: "Red garden in May", sourcePath, score: 1 }) as SearchHit);
+    const said = async (text: string, ...refs: string[]) => {
+      const s = stub(() => JSON.stringify({ answer: text, citations: [], gaps: [] }));
+      return (await turn(ctx(s.fn, { pagesFn: hits(...refs) }), "garden plants")).result.answer;
+    };
+    expect(await said("One [page://a/Plan.md]. Two [page://a/plan.md].", "page://a/Plan.md", "page://a/plan.md")).toBe("One [1]. Two [2].");
+    expect(await said("One [notes/plan]. Two [plan#1]. More at [notes/plan](https://example.test).", "page://notes/plan", "page://other/plan"))
+      .toBe("One [1]. Two. More at [notes/plan](https://example.test).");
+    expect(await said("One [notes/plan][ghost/a][ghost/b].\n\n- list\n  - nested [n/a]", "page://notes/plan")).toBe("One [1].\n\n- list\n  - nested [n/a]");
+  });
+
+  it("a page name of 256 characters can be cited", async () => {
+    const slug = `mail/${"garden-contract-".repeat(16)}`.slice(0, 256);
+    await page(slug, "Anna wrote that the garden contract is signed on Friday.");
+    const s = stub((i) => answer([/<page ref="([^"]+)"/.exec(i.user)![1]!], "Signed on Friday"));
+    const { result } = await turn(ctx(s.fn), "when is the garden contract signed?");
+    expect(result).toMatchObject({ status: "ok", answer: "Signed on Friday [1].", citations: [{ slug }] });
   });
 
   it("a turn stopped while it is still gathering ends at once; its hold closes when the gather does", async () => {

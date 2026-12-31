@@ -19,14 +19,14 @@ import { OperationError } from "./operation-error.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { noteWriteTiming } from "./write-timing.ts";
 import { beginRequestCost } from "./request-cost.ts";
-import { BedrockHalted, assertBedrockOpen, classifyBedrockError, noteBedrockFailure, noteBedrockSuccess } from "./llm/bedrock-errors.ts";
-import { keywordOnlyMode } from "./llm/gateway.ts";
+import { BedrockHalted, assertBedrockOpen, classifyBedrockError, mayHaveBilled, noteBedrockFailure, noteBedrockSuccess } from "./llm/bedrock-errors.ts";
+import { keywordOnlyMode, withInflightCap } from "./llm/gateway.ts";
 import { appendAudit, auditDir } from "./audit-week-file.ts";
 import { withProviderLease } from "./jobs/rate-leases.ts";
 import type { Engine } from "./engine/interface.ts";
-import { getRecipeState, setRecipeState } from "./recipe-state.ts";
+import { legacyKey, settledKnob, storedKnobs } from "./runtime-config.ts";
 import type { SonnetUsage } from "./llm/sonnet.ts";
-import { pricingOverrides, ratesAt, type ModelPricing } from "./pricing-overrides.ts";
+import { PRICING_OVERRIDES_ENV, pricingOverrides, ratesAt, type ModelPricing, type PricingRow } from "./pricing-overrides.ts";
 
 /**
  * Ledger key of the brain's own held calls (cycle, jobs, CLI) when a
@@ -92,7 +92,7 @@ export const RERANK_PRICING: { match: string; price: ModelPricing }[] = [
  */
 export function priceFor(modelId: string): ModelPricing | null {
   const id = modelId.toLowerCase();
-  for (const { match, price } of pricingOverrides()) {
+  for (const { match, price } of ledgerPrices()) {
     if (id.includes(match)) return price;
   }
   for (const { match, price } of EMBEDDING_PRICING) {
@@ -110,10 +110,10 @@ export function priceFor(modelId: string): ModelPricing | null {
 /**
  * Cost in USD for one call's token usage on a given model. `promptTokens` is
  * the request's whole prompt (cache reads and writes included), which picks
- * the long-prompt tier; without it the usage's input count stands in.
+ * the long-prompt tier; without it the usage's input count stands in. `p` is
+ * the price a batch was held at, when that is not the one in force.
  */
-export function costUsd(modelId: string, usage: SonnetUsage, promptTokens?: number): number {
-  const p = priceFor(modelId);
+export function costUsd(modelId: string, usage: SonnetUsage, promptTokens?: number, p: ModelPricing | null = priceFor(modelId)): number {
   if (!p) return 0;
   const r = ratesAt(p, promptTokens ?? usage.inputTokens);
   return (
@@ -140,8 +140,8 @@ export interface ReportedUsage extends SonnetUsage {
  * either dropped (spend under-reported) or charged at 10× its real price.
  */
 /** A reported call's cost: cache tokens folded in, the tier chosen by the whole prompt. */
-export function reportedCostUsd(modelId: string, u: ReportedUsage): number {
-  return costUsd(modelId, chargeableUsage(u), promptTokensOf(u));
+export function reportedCostUsd(modelId: string, u: ReportedUsage, price?: ModelPricing): number {
+  return costUsd(modelId, chargeableUsage(u), promptTokensOf(u), price);
 }
 
 /** Every input token the request sent, cached or not: what the long-prompt tier is measured on. */
@@ -182,14 +182,23 @@ export interface BudgetSnapshot {
 export interface BudgetHold {
   usd: number;
   done: boolean;
+  /** What the wallet already counted for the calls sent under this hold; absent when none went through it. */
+  counted?: number;
 }
 
-/** The in-process trackers the current paid call runs under (`BudgetTracker.track`), outermost first. */
-const _trackerScope = new AsyncLocalStorage<readonly BudgetTracker[]>();
+/** What one run has spent and holds against its cap, in this process. */
+interface RunLedger {
+  readonly capUsd: number;
+  spent: number;
+  held: number;
+}
+
+/** The trackers the current paid call runs under, outermost first, each with the caller's own hold on it. */
+const _trackerScope = new AsyncLocalStorage<readonly { tracker: BudgetTracker; hold: BudgetHold }[]>();
 
 export class BudgetTracker {
-  private spent: number;
-  private held = 0;
+  /** @internal The wallet reserves and counts here (`reserveRuns`, `settleRuns`). */
+  readonly run: RunLedger;
   private calls = 0;
 
   /**
@@ -202,7 +211,7 @@ export class BudgetTracker {
     private readonly label: string = "facts-extract",
     initialSpentUsd = 0,
   ) {
-    this.spent = Number.isFinite(initialSpentUsd) && initialSpentUsd > 0 ? initialSpentUsd : 0;
+    this.run = { capUsd: maxCostUsd, held: 0, spent: Number.isFinite(initialSpentUsd) && initialSpentUsd > 0 ? initialSpentUsd : 0 };
   }
 
   /** Would recording this model's call (best-effort cost) exceed the cap? Used
@@ -211,7 +220,7 @@ export class BudgetTracker {
    *  which hard-fails rather than spend against an unpriced model. */
   wouldExceed(modelId: string, estUsage: SonnetUsage): boolean {
     if (priceFor(modelId) === null) return true;
-    return this.spent + this.held + costUsd(modelId, estUsage) > this.maxCostUsd;
+    return this.run.spent + this.run.held + costUsd(modelId, estUsage) > this.maxCostUsd;
   }
 
   /**
@@ -223,55 +232,51 @@ export class BudgetTracker {
   reserve(modelId: string, estUsage: SonnetUsage): BudgetHold | null {
     if (this.wouldExceed(modelId, estUsage)) return null;
     const usd = costUsd(modelId, estUsage);
-    this.held += usd;
+    this.run.held += usd;
     return { usd, done: false };
   }
 
   /**
    * Grow a live hold to cover `estUsage` in total — a truncation retry replays
-   * the call, so the hold must cover both. The hold's own amount is not counted
-   * against itself. Returns false, leaving the hold unchanged, when the larger
-   * amount would not fit (or the model is unpriced).
+   * the call, so the hold must cover both, less what the wallet counted for the
+   * first. The hold's own amount is not counted against itself. Returns false,
+   * leaving the hold unchanged, when the larger amount would not fit (or the
+   * model is unpriced).
    */
   widen(hold: BudgetHold, modelId: string, estUsage: SonnetUsage): boolean {
     if (hold.done || priceFor(modelId) === null) return false;
-    const usd = costUsd(modelId, estUsage);
+    const usd = costUsd(modelId, estUsage) - (hold.counted ?? 0);
     if (usd <= hold.usd) return true;
-    if (this.spent + this.held - hold.usd + usd > this.maxCostUsd) return false;
-    this.held += usd - hold.usd;
+    if (this.run.spent + this.run.held - hold.usd + usd > this.maxCostUsd) return false;
+    this.run.held += usd - hold.usd;
     hold.usd = usd;
     return true;
   }
 
   /**
-   * Run the paid call this tracker reserved for. The wallet may send it more
-   * than once; an attempt that may have billed without reporting usage (a
-   * timeout after sending) counts its worst case here, as it does against the
-   * durable caps, and against every enclosing tracker's. The caller still
-   * settles or releases its own hold for the attempt whose outcome it sees.
+   * Run the paid call `hold` was reserved for. `hold` is the caller's estimate;
+   * the wallet replaces it with the most the call can cost before each send,
+   * refuses the send when that does not fit, and counts the outcome here
+   * itself. The caller still settles or releases `hold` as if it had made the
+   * call: that adds nothing to what the wallet counted, and everything when the
+   * call went around the wallet (an injected model in a test).
    */
-  track<T>(fn: () => Promise<T>): Promise<T> {
-    return _trackerScope.run([...(_trackerScope.getStore() ?? []), this], fn);
-  }
-
-  /** An attempt the wallet kept at its worst case: counted, never thrown over the call. */
-  noteUnreportedAttempt(modelId: string, worstUsd: number): void {
-    this.spent += worstUsd;
-    this.calls += 1;
-    this.audit(modelId, { inputTokens: 0, outputTokens: 0 }, worstUsd);
+  track<T>(hold: BudgetHold, fn: () => Promise<T>): Promise<T> {
+    return _trackerScope.run([...(_trackerScope.getStore() ?? []), { tracker: this, hold }], fn);
   }
 
   /** Give a hold back without spending (the call failed before it cost). */
   release(hold: BudgetHold): void {
     if (hold.done) return;
     hold.done = true;
-    this.held -= hold.usd;
+    this.run.held -= hold.usd;
   }
 
   /** Replace a hold with what the call actually used. Throws like `record`. */
   settle(hold: BudgetHold, modelId: string, usage: SonnetUsage): void {
     this.release(hold);
-    this.record(modelId, usage);
+    if (hold.counted === undefined) this.record(modelId, usage);
+    else this.assertWithinCap();
   }
 
   /**
@@ -287,35 +292,44 @@ export class BudgetTracker {
       );
     }
     const c = costUsd(modelId, usage);
-    this.spent += c;
-    this.calls += 1;
-    this.audit(modelId, usage, c);
-    if (this.spent > this.maxCostUsd) {
-      throw new BudgetExhausted(
-        "cost",
-        `budget exhausted: spent $${this.spent.toFixed(4)} > cap $${this.maxCostUsd.toFixed(2)} (label=${this.label})`,
-      );
+    this.run.spent += c;
+    this.noteCall(modelId, usage, c);
+    this.assertWithinCap();
+  }
+
+  private assertWithinCap(): void {
+    if (this.run.spent > this.maxCostUsd) {
+      throw new BudgetExhausted("cost", `budget exhausted: spent ${usdText(this.run.spent)} > cap ${usdText(this.maxCostUsd)} (label=${this.label})`);
     }
   }
 
+  /** @internal Why the wallet refuses a call this tracker has no room for. */
+  refusal(call: TrackedCall, worstUsd: number): BudgetExhausted {
+    return new BudgetExhausted("cost",
+      `budget of '${this.label}' has ${usdText(this.run.spent + this.run.held)} of its ${usdText(this.maxCostUsd)} spent or held; ` +
+        `'${call.operation}' may cost up to ${usdText(worstUsd)} and was not sent`);
+  }
+
   totalSpent(): number {
-    return this.spent;
+    return this.run.spent;
   }
 
   /** What the cap still leaves after spend and live holds. */
   headroomUsd(): number {
-    return Math.max(0, this.maxCostUsd - this.spent - this.held);
+    return Math.max(0, this.maxCostUsd - this.run.spent - this.run.held);
   }
 
   snapshot(): BudgetSnapshot {
     return {
-      spentUsd: this.spent,
+      spentUsd: this.run.spent,
       maxCostUsd: this.maxCostUsd,
       callsRecorded: this.calls,
     };
   }
 
-  private audit(modelId: string, usage: SonnetUsage, cost: number): void {
+  /** @internal Count and audit one call whose cost is already in `run`. */
+  noteCall(modelId: string, usage: SonnetUsage, cost: number): void {
+    this.calls += 1;
     const dir = auditDir();
     if (!dir) return;
     appendAudit(dir, {
@@ -325,7 +339,7 @@ export class BudgetTracker {
       input_tokens: usage.inputTokens,
       output_tokens: usage.outputTokens,
       cost_usd: Number(cost.toFixed(6)),
-      cumulative_usd: Number(this.spent.toFixed(6)),
+      cumulative_usd: Number(this.run.spent.toFixed(6)),
       at: new Date().toISOString(),
     });
   }
@@ -346,10 +360,18 @@ export class BudgetTracker {
 export const SPEND_RESERVATION_TTL_MS = 120_000;
 
 const CENTS_PER_USD = 100;
+/** The ledger's smallest amount, 0.0001 cent ($0.000001). */
+const UNITS_PER_CENT = 10_000;
+const UNITS_PER_USD = UNITS_PER_CENT * CENTS_PER_USD;
+/** Float noise of a sum or product, far below one unit. */
+const UNIT_NOISE = 1e-6;
 
-/** Float slack when comparing an actual with the hold priced by the same table. */
-const OVERRUN_EPSILON_USD = 1e-9;
-
+/**
+ * The one step from a price to an amount the ledger counts, for a hold, a
+ * charge and a check alike. A cost is rounded up to the smallest amount the
+ * columns keep: rounded to nearest, a small embedding would cost nothing and
+ * no limit would ever stop the next one.
+ */
 function usdToCents(usd: number): number;
 function usdToCents(usd: number | null): number | null;
 function usdToCents(usd: number | null): number | null {
@@ -357,7 +379,40 @@ function usdToCents(usd: number | null): number | null {
   if (!Number.isFinite(usd) || usd < 0) {
     throw new Error(`spend amount must be a non-negative finite USD number (got ${usd})`);
   }
-  return usd * CENTS_PER_USD;
+  const units = Math.ceil(usd * UNITS_PER_USD - UNIT_NOISE);
+  return (usd > 0 ? Math.max(1, units) : 0) / UNITS_PER_CENT;
+}
+
+/** `usd` as the ledger keeps it, for an amount that is also written down beside it. */
+export function ledgerUsd(usd: number): number {
+  return usdToCents(usd) / CENTS_PER_USD;
+}
+
+/** An amount in a message, to the ledger's smallest unit and rounded up like it, so a comparison between two of them reads true. */
+function usdText(usd: number): string {
+  const s = (Math.ceil(usd * UNITS_PER_USD - UNIT_NOISE) / UNITS_PER_USD).toFixed(6);
+  return `$${s.replace(/0{1,4}$/, "")}`;
+}
+
+/** Whether `cents` more do not fit a cap, compared in whole units of the ledger. */
+function overCap(spentUsd: number, cents: number, capUsd: number): boolean {
+  return Math.round(spentUsd * UNITS_PER_USD) + Math.round(cents * UNITS_PER_CENT) > capUsd * UNITS_PER_USD + UNIT_NOISE;
+}
+
+/** What a call cost above its hold, in the ledger's own units; 0 when it kept to it. */
+function overrunUsdOf(actualUsd: number, heldUsd: number): number {
+  return Math.max(0, usdToCents(actualUsd) - usdToCents(heldUsd)) / CENTS_PER_USD;
+}
+
+/**
+ * A ledger statement that nobody else's rollback can undo or have made up.
+ * PGLite has one session, where a bare statement lands in whatever transaction
+ * another operation has open: a write would go with its rollback, a read would
+ * see a limit nobody committed. There it waits for a transaction of its own.
+ * On Postgres it is the one statement it always was.
+ */
+function standalone<T>(engine: Engine, fn: (tx: Engine) => Promise<T>): Promise<T> {
+  return engine.kind === "pglite" ? engine.transaction(fn) : fn(engine);
 }
 
 /** UTC day start for the rolling per-day window (deterministic, session-
@@ -415,26 +470,38 @@ export interface SpendLogInput {
   /** Daemon, and the source its run serves, the call was spent for. */
   daemon?: string | null;
   daemonSource?: string | null;
-  /** Part of `costUsd` above the call's hold; left out of every cap sum. */
+  /** Part of `costUsd` above the call's hold: an accounting error to look into, counted by every cap like the rest. */
   overrunUsd?: number | null;
   /** The day the row counts on; default now. A batch books on the day its hold was taken. */
   at?: Date | null;
+  /** `costUsd` is only the known part: nobody can say what the rest cost. */
+  costIncomplete?: boolean;
 }
 
-/** How a booked call ended; `refused` never reached the provider. */
-export type SpendOutcome = "ok" | "error" | "halted" | "refused";
+/** How a booked call ended. `refused`: a limit stopped it, nothing was sent. `rejected`: the provider turned it away or was never reached, so it cost nothing. */
+export type SpendOutcome = "ok" | "error" | "halted" | "refused" | "rejected";
 
-/** Append one completed paid call to the durable spend log. */
-export async function logSpend(engine: Engine, e: SpendLogInput): Promise<void> {
+/**
+ * Append one completed paid call to the durable spend log. With `settle`, the
+ * call's hold is settled by the same statement, so the call is never counted
+ * twice (row + hold) nor dropped (hold gone, row missing), and the row counts on
+ * the day the hold was taken, whose limit let the call through. A hold already
+ * settled, or one that never was, writes nothing: then the answer is false.
+ */
+export async function logSpend(engine: Engine, e: SpendLogInput, settle?: { holdId: string; actualUsd: number | null }): Promise<boolean> {
   if (typeof e.operation !== "string" || e.operation.length === 0) {
     throw new Error("logSpend: operation must be a non-empty string");
   }
-  await engine.query(
-    `INSERT INTO mcp_spend_log (client_id, token_name, operation, spend_cents, provider, model,
+  const r = await standalone(engine, (tx) => tx.query(
+    `${settle ? `WITH settled AS (
+       UPDATE mcp_spend_reservations SET status = 'settled', actual_cents = $22, settled_at = NOW()
+        WHERE reservation_id = $21 AND status IN ('pending', 'expired') RETURNING created_at)
+     ` : ""}INSERT INTO mcp_spend_log (client_id, token_name, operation, spend_cents, provider, model,
                                 input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-                                phase, job_id, outcome, latency_ms, role, daemon, daemon_source, overrun_cents, created_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
-             COALESCE($19::timestamptz, NOW()))`,
+                                phase, job_id, outcome, latency_ms, role, daemon, daemon_source, overrun_cents, cost_incomplete, created_at)
+     SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19,
+            COALESCE($20::timestamptz, ${settle ? "settled.created_at) FROM settled" : "NOW())"}
+     RETURNING id`,
     [
       e.clientId ?? null,
       e.tokenName ?? null,
@@ -454,17 +521,13 @@ export async function logSpend(engine: Engine, e: SpendLogInput): Promise<void> 
       e.daemon ?? null,
       e.daemonSource ?? null,
       e.overrunUsd ? usdToCents(e.overrunUsd) : null,
+      e.costIncomplete ?? false,
       e.at ? e.at.toISOString() : null,
+      ...(settle ? [settle.holdId, usdToCents(settle.actualUsd)] : []),
     ],
-  );
+  ));
+  return r.rows.length > 0;
 }
-
-/**
- * What a settled row counts against a cap: its actual, less any overrun above
- * the hold it was given. The hold is the call's maximum cost, so an overrun is
- * an estimate error the wallet records and pauses on, never spend a cap let in.
- */
-const CAPPED_SPEND_SQL = "spend_cents - COALESCE(overrun_cents, 0)";
 
 /**
  * A client's spend so far in the current UTC day: settled actuals PLUS
@@ -479,7 +542,7 @@ export async function daySpendUsd(
   const dayStart = utcDayStart(now).toISOString();
   const r = await engine.query<{ actual: string | number | null; held: string | number | null }>(
     `SELECT
-       (SELECT COALESCE(SUM(${CAPPED_SPEND_SQL}), 0)
+       (SELECT COALESCE(SUM(spend_cents), 0)
           FROM mcp_spend_log
          WHERE client_id = $1 AND created_at >= $2::timestamptz) AS actual,
        (SELECT COALESCE(SUM(estimated_cents), 0)
@@ -499,12 +562,12 @@ export async function daySpendUsd(
  * together (clients, cycle, jobs, CLI): settled actuals plus pending holds.
  * `cycleOnly` narrows both to calls made under a cycle phase.
  */
-async function brainWideDaySpendUsd(engine: Engine, now: Date, cycleOnly: boolean): Promise<number> {
+async function brainWideDaySpend(engine: Engine, now: Date, cycleOnly: boolean): Promise<{ spentUsd: number; heldUsd: number }> {
   const dayStart = utcDayStart(now).toISOString();
   const phaseFilter = cycleOnly ? " AND phase IS NOT NULL" : "";
   const r = await engine.query<{ actual: string | number | null; held: string | number | null }>(
     `SELECT
-       (SELECT COALESCE(SUM(${CAPPED_SPEND_SQL}), 0)
+       (SELECT COALESCE(SUM(spend_cents), 0)
           FROM mcp_spend_log
          WHERE created_at >= $1::timestamptz${phaseFilter}) AS actual,
        (SELECT COALESCE(SUM(estimated_cents), 0)
@@ -515,17 +578,24 @@ async function brainWideDaySpendUsd(engine: Engine, now: Date, cycleOnly: boolea
     [dayStart, now.toISOString()],
   );
   const row = r.rows[0];
-  return (Number(row?.actual ?? 0) + Number(row?.held ?? 0)) / CENTS_PER_USD;
+  return { spentUsd: Number(row?.actual ?? 0) / CENTS_PER_USD, heldUsd: Number(row?.held ?? 0) / CENTS_PER_USD };
+}
+
+/** What the brain has spent today and what is only held, both as of one moment. */
+export function brainDaySpend(engine: Engine, now: Date = new Date()): Promise<{ spentUsd: number; heldUsd: number }> {
+  return brainWideDaySpend(engine, now, false);
 }
 
 /** The brain's spend so far today, every spender, held calls included. */
-export function brainDaySpendUsd(engine: Engine, now: Date = new Date()): Promise<number> {
-  return brainWideDaySpendUsd(engine, now, false);
+export async function brainDaySpendUsd(engine: Engine, now: Date = new Date()): Promise<number> {
+  const day = await brainDaySpend(engine, now);
+  return day.spentUsd + day.heldUsd;
 }
 
 /** The cycle's spend so far today: calls made under any cycle phase. */
-export function cycleDaySpendUsd(engine: Engine, now: Date = new Date()): Promise<number> {
-  return brainWideDaySpendUsd(engine, now, true);
+export async function cycleDaySpendUsd(engine: Engine, now: Date = new Date()): Promise<number> {
+  const day = await brainWideDaySpend(engine, now, true);
+  return day.spentUsd + day.heldUsd;
 }
 
 /** A wallet day-cap key: the ledger columns a cap sums over, and their values. */
@@ -534,7 +604,7 @@ type WalletKey =
   | { col: "daemon"; daemon: string }
   | { col: "daemon_source"; daemon: string; source: string };
 
-/** Today's capped spend under one wallet key, settled actuals plus pending holds. */
+/** Today's spend under one wallet key, settled actuals plus pending holds. */
 async function walletKeyDaySpendUsd(engine: Engine, key: WalletKey, now: Date): Promise<number> {
   const dayStart = utcDayStart(now).toISOString();
   // Column names come from the closed WalletKey union, never from input. A
@@ -548,7 +618,7 @@ async function walletKeyDaySpendUsd(engine: Engine, key: WalletKey, now: Date): 
     ...(key.col === "daemon_source" ? [key.source] : [])];
   const r = await engine.query<{ actual: string | number | null; held: string | number | null }>(
     `SELECT
-       (SELECT COALESCE(SUM(${CAPPED_SPEND_SQL}), 0)
+       (SELECT COALESCE(SUM(spend_cents), 0)
           FROM mcp_spend_log
          WHERE created_at >= $1::timestamptz AND ${where}) AS actual,
        (SELECT COALESCE(SUM(estimated_cents), 0)
@@ -652,6 +722,8 @@ export interface ReserveSpendInput {
   role?: string | null;
   daemon?: string | null;
   daemonSource?: string | null;
+  /** Queued job the call is made for (see `jobSpendUsd`). */
+  jobId?: string | null;
   /**
    * Also hold the estimate against the brain's day under this cap, in the same
    * transaction and under the brain-wide lock every paid call takes. A hold
@@ -680,18 +752,22 @@ export async function reserveSpend(
   return engine.transaction((tx) => reserveWithin(tx, input));
 }
 
-/** `reserveSpend`'s body, for a caller already inside a transaction. */
-async function reserveWithin(tx: Engine, input: ReserveSpendInput): Promise<ReserveSpendResult> {
-  const now = input.now ?? new Date();
+/** Take the locks a day is checked under, always the brain's before the client's. The day itself is read after them: midnight may pass while one is awaited. */
+async function lockDay(tx: Engine, brain: boolean, clientId: string | null): Promise<void> {
+  for (const key of [...(brain ? [BRAIN_SPEND_LOCK] : []), ...(clientId === null ? [] : [`memrain_spend:${clientId}`])]) {
+    await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [key]);
+  }
+}
+
+/** `reserveSpend`'s body, for a caller already inside a transaction; `locked` when it holds the day's locks. */
+async function reserveWithin(tx: Engine, input: ReserveSpendInput, locked = false): Promise<ReserveSpendResult> {
   const estCents = usdToCents(input.estimatedUsd);
-  const reservationId = randomUUID();
-  const ttl = input.ttlMs ?? SPEND_RESERVATION_TTL_MS;
   const brainCap = input.brainCapUsd ?? null;
+  if (!locked) await lockDay(tx, brainCap !== null, input.capUsd !== null ? input.clientId : null);
+  const now = input.now ?? new Date();
   if (brainCap !== null) {
-    // Same order as holdDurable: the brain lock, then the client's.
-    await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [BRAIN_SPEND_LOCK]);
     const spentUsd = await brainDaySpendUsd(tx, now);
-    if (spentUsd + estCents / CENTS_PER_USD > brainCap) {
+    if (overCap(spentUsd, estCents, brainCap)) {
       return {
         reserved: false,
         reason: "budget_exhausted",
@@ -700,36 +776,40 @@ async function reserveWithin(tx: Engine, input: ReserveSpendInput): Promise<Rese
       };
     }
   }
-  await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
-    `memrain_spend:${input.clientId}`,
-  ]);
-  const check = await checkClientBudget(tx, input.clientId, now, input.capUsd);
-  if (
-    check.capUsd !== null &&
-    check.spentUsd + estCents / CENTS_PER_USD > check.capUsd
-  ) {
-    return { reserved: false, reason: "budget_exhausted", check };
+  if (input.capUsd !== null) {
+    const check = await checkClientBudget(tx, input.clientId, now, input.capUsd);
+    if (check.capUsd !== null && overCap(check.spentUsd, estCents, check.capUsd)) {
+      return { reserved: false, reason: "budget_exhausted", check };
+    }
   }
+  return { reserved: true, reservationId: await insertHold(tx, { ...input, now }) };
+}
+
+/** Write a pending hold. Under no cap this one statement is the whole reservation. */
+async function insertHold(tx: Engine, input: ReserveSpendInput): Promise<string> {
+  const now = input.now ?? new Date();
+  const reservationId = randomUUID();
   await tx.query(
     `INSERT INTO mcp_spend_reservations
        (reservation_id, client_id, estimated_cents, model, provider, status, created_at, expires_at, phase,
-        role, daemon, daemon_source)
-     VALUES ($1, $2, $3, $4, $5, 'pending', $6::timestamptz, $7::timestamptz, $8, $9, $10, $11)`,
+        role, daemon, daemon_source, job_id)
+     VALUES ($1, $2, $3, $4, $5, 'pending', $6::timestamptz, $7::timestamptz, $8, $9, $10, $11, $12)`,
     [
       reservationId,
       input.clientId,
-      estCents,
+      usdToCents(input.estimatedUsd),
       input.model,
       input.provider,
       now.toISOString(),
-      new Date(now.getTime() + ttl).toISOString(),
+      new Date(now.getTime() + (input.ttlMs ?? SPEND_RESERVATION_TTL_MS)).toISOString(),
       input.phase ?? null,
       input.role ?? null,
       input.daemon ?? null,
       input.daemonSource ?? null,
+      input.jobId ?? null,
     ],
   );
-  return { reserved: true, reservationId };
+  return reservationId;
 }
 
 /**
@@ -770,18 +850,18 @@ export async function settleSpend(
   });
 }
 
-/** Release a hold without spending (the call failed before costing money). */
+/** Release a hold without spending (the call failed before costing money): its actual is a known zero, unlike a hold that only lapsed. */
 export async function releaseReservation(
   engine: Engine,
   reservationId: string,
 ): Promise<{ released: boolean }> {
-  const r = await engine.query<{ reservation_id: string }>(
+  const r = await standalone(engine, (tx) => tx.query<{ reservation_id: string }>(
     `UPDATE mcp_spend_reservations
-        SET status = 'expired', settled_at = NOW()
+        SET status = 'expired', actual_cents = 0, settled_at = NOW()
       WHERE reservation_id = $1 AND status = 'pending'
       RETURNING reservation_id`,
     [reservationId],
-  );
+  ));
   return { released: r.rows.length > 0 };
 }
 
@@ -801,6 +881,25 @@ export async function expireStaleReservations(
   return r.rows.length;
 }
 
+/**
+ * Everything job `jobId` may have cost under `operation`: what the ledger
+ * booked, plus the holds of attempts that never came back, whatever day they
+ * were made. A hold is committed before its call is sent, so a job resumed
+ * after a crash finds the attempt here even when its own row was never updated.
+ * Holds do not name their operation: one left by a tool of the same job counts
+ * too, on the safe side.
+ */
+export async function jobSpendUsd(engine: Engine, jobId: string, operation: string): Promise<number> {
+  // scope: operator-only one job's own spend, read by the runner that owns it
+  const r = await standalone(engine, (tx) => tx.query<{ cents: string | number }>(
+    `SELECT (SELECT COALESCE(SUM(spend_cents), 0) FROM mcp_spend_log WHERE job_id = $1 AND operation = $2)
+          + (SELECT COALESCE(SUM(estimated_cents), 0) FROM mcp_spend_reservations
+              WHERE job_id = $1 AND actual_cents IS NULL AND status IN ('pending', 'expired')) AS cents`,
+    [jobId, operation],
+  ));
+  return Number(r.rows[0]?.cents ?? 0) / CENTS_PER_USD;
+}
+
 // ---------------------------------------------------------------------------
 // Paid-call chokepoint — the ONE wrapper every Bedrock invoke goes through.
 //
@@ -812,8 +911,8 @@ export async function expireStaleReservations(
 // operation label naming the feature, which is what makes "where did the $42
 // go" answerable with a GROUP BY.
 //
-// For a capped client it also holds the call's worst case against the day
-// before sending, and refuses the call when that would not fit (holdLocally).
+// It also writes the call's worst case down as a hold before sending, limit or
+// not, and refuses the call when that would not fit a cap (holdLocally).
 // ---------------------------------------------------------------------------
 
 /** memrain's only paid provider. */
@@ -840,8 +939,10 @@ export interface TrackedCall {
    * passes 1.
    */
   maxAttempts?: number;
-  /** The caller's own deadline or cancellation: once aborted, nothing is retried. */
+  /** The caller's own deadline or cancellation: once aborted, nothing more is sent. */
   signal?: AbortSignal;
+  /** Send it from one of the process's model-call slots (`withInflightCap`). The wallet waits for the slot before it holds anything. */
+  slot?: boolean;
 }
 
 /** Per-message framing the provider adds on top of the text (role markers,
@@ -854,11 +955,27 @@ export function worstCaseUsd(call: TrackedCall): number | null {
   if (priceFor(call.model) === null) return null;
   const w = call.worstCase;
   if (!Number.isFinite(w.maxOutputTokens) || w.maxOutputTokens < 0) return null;
-  return reportedCostUsd(call.model, {
+  return maxCostUsd(call.model, {
     inputTokens: Buffer.byteLength(w.input, "utf8") + WORST_CASE_OVERHEAD_TOKENS,
     outputTokens: w.maxOutputTokens,
     cacheWriteInputTokens: w.cachedInput ? Buffer.byteLength(w.cachedInput, "utf8") : 0,
   });
+}
+
+/**
+ * The most a request of at most `u` can cost. A bound past the long-prompt
+ * threshold may still be billed as a short prompt, of the threshold's size at
+ * most and of the dearest input first: where the long rates are the lower ones,
+ * that can cost more.
+ */
+export function maxCostUsd(modelId: string, u: ReportedUsage): number {
+  const full = reportedCostUsd(modelId, u);
+  const threshold = priceFor(modelId)?.longPrompt?.thresholdTokens;
+  if (threshold === undefined || promptTokensOf(u) <= threshold) return full;
+  const cacheWriteInputTokens = Math.min(u.cacheWriteInputTokens ?? 0, threshold);
+  const inputTokens = Math.min(u.inputTokens, threshold - cacheWriteInputTokens);
+  const cacheReadInputTokens = Math.min(u.cacheReadInputTokens ?? 0, threshold - cacheWriteInputTokens - inputTokens);
+  return Math.max(full, reportedCostUsd(modelId, { inputTokens, cacheWriteInputTokens, cacheReadInputTokens, outputTokens: u.outputTokens }));
 }
 
 /** A client's daily budget refused this call. Fallbacks that swallow errors
@@ -872,22 +989,86 @@ export function isBudgetRefusal(err: unknown): boolean {
 }
 
 /** Sink a wrapped call reports its ACTUAL billed usage to, as soon as the
- *  model reports it — which may be well before the call returns. */
+ *  model reports it — which may be well before the call returns. The answer's
+ *  usage goes in as it came: one that is missing or lacks a count is an answer
+ *  of unknown cost, kept at its worst case, never at zero. */
 export interface SpendMeter {
-  report(usage: ReportedUsage): void;
+  report(usage: { [K in keyof ReportedUsage]?: number | undefined } | undefined): void;
+}
+
+/** The provider's usage as the ledger takes it, or undefined when it names no cost. */
+export function countedUsage(u: Parameters<SpendMeter["report"]>[0]): ReportedUsage | undefined {
+  const known = (n: number | undefined): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0;
+  if (!u || !known(u.inputTokens) || !known(u.outputTokens)) return undefined;
+  return {
+    inputTokens: u.inputTokens,
+    outputTokens: u.outputTokens,
+    ...(known(u.cacheReadInputTokens) ? { cacheReadInputTokens: u.cacheReadInputTokens } : {}),
+    ...(known(u.cacheWriteInputTokens) ? { cacheWriteInputTokens: u.cacheWriteInputTokens } : {}),
+  };
 }
 
 /**
  * The ledger's engine. A module-level sink rather than a threaded argument
  * because the paid sites are leaf helpers (embed a string, classify a query)
  * that have no business taking a database handle. Wired once by whoever opens
- * the DB; until then a paid call is refused when MEMRAIN_DAILY_BUDGET_USD is
- * set (nothing could count it), and passes unrecorded when it is not.
+ * the DB; until then every paid call is refused, for nothing could count it.
+ * A scratch database (`Storage.init({ scratch: true })`) never takes its place.
  */
 let _ledgerEngine: Engine | null = null;
 
 export function setSpendLedgerEngine(engine: Engine | null): void {
   _ledgerEngine = engine;
+}
+
+/**
+ * The ledger of the work in scope: a command that borrows the owner's brain
+ * (`runWithLedger`), and every attempt, which reads its ledger once and keeps
+ * it until it is booked. Outside one, the process's engine above.
+ */
+interface LedgerScope {
+  engine: Engine | null;
+  /** The brain-wide cap, as this attempt read it. */
+  brainCapUsd?: number | null;
+  /** The operator's prices in this ledger; absent = not read, the environment's apply. */
+  prices?: PricingRow[];
+  /** Calls still running, which the borrowed ledger waits for before it closes. */
+  pending?: Set<Promise<unknown>>;
+}
+
+const _ledgerScope = new AsyncLocalStorage<LedgerScope>();
+
+function currentLedger(): Engine | null {
+  const scope = _ledgerScope.getStore();
+  return scope ? scope.engine : _ledgerEngine;
+}
+
+/** The operator's prices as the ledger in scope has them (its real environment, else its stored row). */
+function ledgerPrices(): PricingRow[] {
+  const scope = _ledgerScope.getStore();
+  if (scope) return scope.prices ?? pricingOverrides();
+  const raw = _ledgerEngine ? settledKnob(_ledgerEngine, PRICING_OVERRIDES_ENV) : undefined;
+  return raw === undefined ? pricingOverrides() : pricingOverrides({ [PRICING_OVERRIDES_ENV]: raw ?? "" });
+}
+
+/**
+ * Run `body` with `engine` as the ledger of every paid call it starts, and wait
+ * for those calls before returning, so the caller may close it. The process's
+ * own ledger is neither read nor changed. A transaction's handle is refused:
+ * its rollback would take the charges back out of the count.
+ */
+export async function runWithLedger<T>(engine: Engine, body: () => Promise<T>): Promise<T> {
+  if (engine.root || engine.inOpenTransaction?.()) throw new Error("runWithLedger: pass the database itself, outside any open transaction on it");
+  const pending = new Set<Promise<unknown>>();
+  // Unread prices stay unread here: each call reads them again and is refused when it cannot.
+  const terms = await ledgerTerms(engine).catch(() => null);
+  return _ledgerScope.run({ engine, pending, ...(terms ? { prices: terms.prices } : {}) }, async () => {
+    try {
+      return await body();
+    } finally {
+      while (pending.size > 0) await Promise.allSettled([...pending]);
+    }
+  });
 }
 
 /**
@@ -965,28 +1146,36 @@ export function currentSpendTags(): SpendTags {
 
 /**
  * A pending reservation that already counts a unit of work (a chat turn)
- * against every day cap. A paid call inside it moves its own worst case out of
- * that reservation into its own hold, in one transaction, so the day sees the
- * work once: the outer hold shrinks by exactly what the call holds. A call the
- * outer hold cannot cover (closed, or not enough left) is held the ordinary
- * way. Not carried into queued jobs: they outlive the work that queued them.
+ * against the day. A paid call inside it moves its own worst case out of that
+ * reservation into its own hold, in one transaction, so the day sees the work
+ * once: the outer hold shrinks by exactly what the call holds. Every cap in
+ * scope is still checked, the client's `capUsd` included: a cap that counted
+ * the outer hold sees no difference, one that did not (a path the call runs
+ * under, a limit lowered since) sees the call in full. An outer hold with less
+ * left than the call may cost gives what it has, and the day must have room for
+ * the rest. A closed one, or one taken on a day that is over, stays as it is.
+ * Not carried into queued jobs: they outlive the work that queued them.
  */
-const _outerHold = new AsyncLocalStorage<string>();
+const _outerHold = new AsyncLocalStorage<{ id: string; capUsd: number | null }>();
 
-export function runUnderHold<T>(reservationId: string, fn: () => Promise<T>): Promise<T> {
-  return _outerHold.run(reservationId, fn);
+export function runUnderHold<T>(reservationId: string, fn: () => Promise<T>, capUsd: number | null = null): Promise<T> {
+  return _outerHold.run({ id: reservationId, capUsd }, fn);
 }
 
-/** Take `cents` out of the pending outer hold `id`; false when it cannot cover them. */
-async function carveFromOuterHold(tx: Engine, id: string, cents: number): Promise<boolean> {
-  const r = await tx.query<{ reservation_id: string }>(
-    `UPDATE mcp_spend_reservations
-        SET estimated_cents = estimated_cents - $2
-      WHERE reservation_id = $1 AND status = 'pending' AND estimated_cents >= $2
-      RETURNING reservation_id`,
-    [id, cents],
+/** Take up to `cents` out of the pending outer hold `id` and say how much it gave: 0 when it is closed or not of the day of `now`. */
+async function carveFromOuterHold(tx: Engine, id: string, cents: number, now: Date): Promise<number> {
+  const r = await tx.query<{ taken: string | number }>(
+    `UPDATE mcp_spend_reservations h
+        SET estimated_cents = h.estimated_cents - o.taken
+       FROM (SELECT reservation_id, LEAST(estimated_cents, $2::numeric) AS taken FROM mcp_spend_reservations
+              WHERE reservation_id = $1 AND status = 'pending'
+                AND created_at >= $3::timestamptz AND expires_at > $4::timestamptz
+                FOR UPDATE) o
+      WHERE h.reservation_id = o.reservation_id
+      RETURNING o.taken`,
+    [id, cents, utcDayStart(now).toISOString(), now.toISOString()],
   );
-  return r.rows.length > 0;
+  return Number(r.rows[0]?.taken ?? 0);
 }
 
 /** Why a brain-wide or cycle daily cap refused a call; the prefix of its message. */
@@ -995,6 +1184,14 @@ export const DAILY_CAP_REASON = "daily_cap";
 /** Which cap refused a call: a day cap (brain, cycle, wallet path, daemon, one
  *  daemon source) or a wallet limit that no rollover clears (see WalletRefusal). */
 export type SpendCapScope = "brain" | "cycle" | "role" | "daemon" | "daemon_source" | "external" | WalletRefusalScope;
+
+/**
+ * Why nothing paid is sent, for whoever tells a person: the day's limit is used
+ * up, the limit is zero, this one request is larger than the whole limit, the
+ * model has no price, the paid work itself is stopped (paused, or over its own
+ * run or call cap), or the spending could not be checked.
+ */
+export type SpendStop = "day" | "zero" | "too_large" | "no_price" | "path" | "unchecked";
 
 /** A brain-wide, cycle or wallet cap refused the call. Code `budget_exhausted`,
  *  so `isBudgetRefusal` holds too; `reason` survives the public envelope, which
@@ -1008,9 +1205,53 @@ export class DailyCapRefusal extends OperationError {
     /** False when the next UTC day refuses it the same way (an unpriced
      *  model, a single call above the cap): only a config change helps. */
     readonly rollover: boolean = true,
+    readonly stop: SpendStop = rollover ? "day" : "path",
   ) {
     super("budget_exhausted", `${DAILY_CAP_REASON}: ${message}`, suggestion);
   }
+}
+
+/** One client's own daily limit refused the call. Not a {@link DailyCapRefusal}: it ends that client's work, not a batch for everyone. */
+export class ClientCapRefusal extends OperationError {
+  constructor(message: string, suggestion: string, readonly stop: SpendStop) {
+    super("budget_exhausted", message, suggestion);
+  }
+}
+
+/**
+ * The refusal of a client whose day has no room: `askedUsd` more, or none left
+ * at all. Says to wait only when the next day would let the same call through.
+ */
+export function clientCapRefusal(check: ClientBudgetCheck, asked: { operation: string; usd: number } | null = null): ClientCapRefusal {
+  const cap = check.capUsd ?? 0;
+  const stop = dayStop(cap, asked?.usd ?? 0);
+  return new ClientCapRefusal(
+    `daily budget exhausted for this client (spent ${usdText(check.spentUsd)} of ${usdText(cap)}` +
+      `${asked ? `; '${asked.operation}' may cost up to ${usdText(asked.usd)}` : ""}) — refused`,
+    stop === "zero" ? "Paid calls are off for this client. Raise its daily limit to allow them."
+      : stop === "too_large" ? "This request is larger than the client's full daily limit. Shorten it or raise the limit."
+      : "Wait until midnight UTC, or raise the client's daily limit.",
+    stop,
+  );
+}
+
+/** Why a day limit refuses a call of up to `usd`: it is off, it is too small for this call on any day, or it is used up. */
+function dayStop(capUsd: number, usd: number): "zero" | "too_large" | "day" {
+  return capUsd === 0 ? "zero" : overCap(0, usdToCents(usd), capUsd) ? "too_large" : "day";
+}
+
+/** Why a budget refusal stopped the work; null for anything else. A run's ceiling is not a day limit. */
+export function spendStopOf(err: unknown): SpendStop | null {
+  if (isAccountingRefusal(err)) return "unchecked";
+  if (err instanceof DailyCapRefusal || err instanceof ClientCapRefusal) return err.stop;
+  if (err instanceof BudgetExhausted) return "path";
+  return isBudgetRefusal(err) ? "day" : null;
+}
+
+/** Refused because the spending could not be counted (the ledger or the limit was not readable), not because a limit is reached. */
+export function isAccountingRefusal(err: unknown): boolean {
+  const scope = isDailyCapRefusal(err) ? (err as { scope?: unknown }).scope : null;
+  return scope === "accounting" || scope === "unconfigured";
 }
 
 /** The call was refused by the brain's or the cycle's daily cap — not by a
@@ -1044,9 +1285,50 @@ function envCapUsd(name: string, env: NodeJS.ProcessEnv): number | null {
   return null;
 }
 
+const BRAIN_CAP_KEY = "MEMRAIN_DAILY_BUDGET_USD";
+
 /** The brain-wide daily cap over every paid call (`MEMRAIN_DAILY_BUDGET_USD`); null = none. */
 export function brainDailyCapUsd(env: NodeJS.ProcessEnv = process.env): number | null {
-  return envCapUsd("MEMRAIN_DAILY_BUDGET_USD", env);
+  // For this process, what its ledger started with: the environment may hold an earlier database's value.
+  const engine = env === process.env ? currentLedger() : null;
+  const settled = engine ? settledKnob(engine, BRAIN_CAP_KEY) : undefined;
+  if (settled !== undefined) return envCapUsd(BRAIN_CAP_KEY, { [BRAIN_CAP_KEY]: settled ?? "" });
+  return envCapUsd(env[BRAIN_CAP_KEY]?.trim() ? BRAIN_CAP_KEY : legacyKey(BRAIN_CAP_KEY), env);
+}
+
+/**
+ * What a paid call is held against and priced with in `engine`: the brain-wide
+ * cap (null when none is set) and the operator's prices. Where the stored
+ * settings were applied at the start (serve, the worker, the CLI) nothing is
+ * asked. Elsewhere (a script that skipped `Storage.init`, a borrowed ledger,
+ * MEMRAIN_NO_DB_CONFIG) the stored rows are read, once more after a failure.
+ * Throws when they stay unread or hold a value nothing can count with.
+ */
+async function ledgerTerms(engine: Engine): Promise<{ brainCapUsd: number | null; prices: PricingRow[] }> {
+  const keys = [BRAIN_CAP_KEY, PRICING_OVERRIDES_ENV];
+  const values = new Map(keys.map((key) => [key, settledKnob(engine, key)]));
+  const unread = keys.filter((key) => values.get(key) === undefined);
+  if (unread.length > 0) {
+    const read = (): Promise<Map<string, string | null>> => standalone(engine, (tx) => storedKnobs(tx, unread));
+    for (const [key, value] of await read().catch(read)) values.set(key, value);
+  }
+  const raw = values.get(BRAIN_CAP_KEY)?.trim();
+  const cap = raw ? Number(raw) : null;
+  if (cap !== null && !(Number.isFinite(cap) && cap >= 0)) throw new Error("it is not an amount in dollars");
+  return { brainCapUsd: cap, prices: pricingOverrides({ [PRICING_OVERRIDES_ENV]: values.get(PRICING_OVERRIDES_ENV) ?? "" }) };
+}
+
+/** Run one call's accounting on the ledger in scope, read once: its engine, its limit and its prices stay the same until it is booked. */
+async function withLedgerTerms<T>(call: TrackedCall, fn: () => Promise<T>): Promise<T> {
+  const engine = currentLedger();
+  if (!engine) return _ledgerScope.run({ engine }, fn);
+  let terms;
+  try {
+    terms = await ledgerTerms(engine);
+  } catch (err) {
+    throw await accountingDown(call, walletFrames(), "the daily limit could not be read", err);
+  }
+  return _ledgerScope.run({ engine, ...terms }, fn);
 }
 
 /** The configured cycle daily cap (`MEMRAIN_CYCLE_MAX_USD_PER_DAY`), whether or
@@ -1082,9 +1364,9 @@ export function cycleDailyCapUsd(env: NodeJS.ProcessEnv = process.env): number |
 // marked `requiresBrainCap` (daemons, connectors, chat — paid paths added
 // after the wallet) refuses every call while MEMRAIN_DAILY_BUDGET_USD is unset.
 //
-// After the call a hold is settled at the reported actual. A hold is the
-// maximum the call can cost, so an actual above it is an accounting error: the
-// ledger keeps the full actual, the caps count only the hold, the path is
+// After the call a hold is settled at the reported actual, which every cap
+// counts in full. A hold is the maximum the call can cost, so an actual above it
+// is an accounting error: the row names the excess (`overrun_cents`), the path is
 // paused (spend_path_pauses) and doctor and the advisor report it until the
 // operator resumes the path.
 // ---------------------------------------------------------------------------
@@ -1114,13 +1396,6 @@ export interface WalletPath {
   onDayCapRefused?: (by: "client" | DurableCap["scope"]) => void;
 }
 
-/** What one run has spent and holds against its run cap, in this process. */
-interface RunLedger {
-  capUsd: number;
-  spent: number;
-  held: number;
-}
-
 interface WalletFrame {
   path: WalletPath;
   run: RunLedger | null;
@@ -1136,7 +1411,8 @@ function assertCap(what: string, v: number | null | undefined): void {
 }
 
 /** Run `fn` as the wallet path `path`: every paid call inside is held against
- *  its caps and every enclosing path's, and booked under its name. */
+ *  its caps and every enclosing path's, and booked under its name. A call is
+ *  booked to one daemon run, so a daemon's path cannot run inside another's. */
 export function runInWallet<T>(path: WalletPath, fn: () => Promise<T>): Promise<T> {
   if (!WALLET_ROLE_RE.test(path.role)) throw new Error(`runInWallet: invalid path name '${path.role}'`);
   assertCap("callCapUsd", path.callCapUsd);
@@ -1144,6 +1420,8 @@ export function runInWallet<T>(path: WalletPath, fn: () => Promise<T>): Promise<
   assertCap("dayCapUsd", path.dayCapUsd);
   assertCap("daemon.dayCapUsd", path.daemon?.dayCapUsd);
   assertCap("daemon.sourceDayCapUsd", path.daemon?.sourceDayCapUsd);
+  const other = path.daemon && walletFrames().find((f) => f.path.daemon && (f.path.daemon.name !== path.daemon!.name || f.path.daemon.sourceId !== path.daemon!.sourceId));
+  if (other) throw new Error(`runInWallet: daemon '${path.daemon!.name}' cannot run inside daemon '${other.path.daemon!.name}': its calls would count for one of them only`);
   const run = path.runCapUsd === null || path.runCapUsd === undefined
     ? null
     : { capUsd: path.runCapUsd, spent: 0, held: 0 };
@@ -1193,8 +1471,7 @@ export function runAsPath<T>(role: string, fn: () => Promise<T>): Promise<T> {
  */
 function walletTags(): { role: string | null; daemon: string | null; daemonSource: string | null } {
   const frames = walletFrames();
-  let daemon: WalletDaemon | undefined;
-  for (const f of frames) if (f.path.daemon) daemon = f.path.daemon;
+  const daemon = frames.find((f) => f.path.daemon)?.path.daemon;
   return {
     role: frames.length > 0 ? frames.map((f) => f.path.role).join("/") : null,
     daemon: daemon?.name ?? null,
@@ -1215,7 +1492,7 @@ export class WalletRefusal extends DailyCapRefusal {
     message: string,
     suggestion: string,
   ) {
-    super(scope, message, suggestion, false);
+    super(scope, message, suggestion, false, scope === "no_pricing" ? "no_price" : scope === "accounting" || scope === "unconfigured" ? "unchecked" : "path");
   }
 }
 
@@ -1271,15 +1548,19 @@ export async function resumeSpendPath(engine: Engine, path: string, by: string):
   return r.rows.length > 0;
 }
 
+async function insertPause(tx: Engine, path: string, p: PendingPause): Promise<void> {
+  await tx.query(
+    `INSERT INTO spend_path_pauses (path, reason, model, held_cents, actual_cents)
+     VALUES ($1, $2, $3, $4, $5)
+     ON CONFLICT (path) WHERE resolved_at IS NULL DO NOTHING`,
+    [path, p.reason.slice(0, 500), p.model, usdToCents(p.heldUsd), usdToCents(p.actualUsd)],
+  );
+}
+
 /** Write a pause row; false when the write failed. */
 async function writePause(engine: Engine, path: string, p: PendingPause): Promise<boolean> {
   try {
-    await engine.query(
-      `INSERT INTO spend_path_pauses (path, reason, model, held_cents, actual_cents)
-       VALUES ($1, $2, $3, $4, $5)
-       ON CONFLICT (path) WHERE resolved_at IS NULL DO NOTHING`,
-      [path, p.reason.slice(0, 500), p.model, usdToCents(p.heldUsd), usdToCents(p.actualUsd)],
-    );
+    await standalone(engine, (tx) => insertPause(tx, path, p));
     return true;
   } catch (err) {
     console.warn(`[memrain] could not record the pause of spend path '${path}': ` +
@@ -1310,52 +1591,27 @@ async function firstPausedPath(engine: Engine | null, roles: string[]): Promise<
   }
   if (!engine) return null;
   // scope: operator-only pauses are brain-wide state about paid paths, never tenant data
-  const r = await engine.query<{ path: string }>(
+  const r = await standalone(engine, (tx) => tx.query<{ path: string }>(
     `SELECT path FROM spend_path_pauses WHERE resolved_at IS NULL AND path = ANY($1::text[]) ORDER BY path LIMIT 1`,
     [roles],
-  );
+  ));
   return r.rows[0]?.path ?? null;
 }
 
-/**
- * Whether a call is stopped when the accounting itself cannot be read or
- * written. Background work (a cycle phase, a job, a daemon) and a new paid path
- * stop: nobody waits for them and they can spend a night uncounted. A person
- * who waits gets the answer, and an Ask turn, on any channel, was counted in
- * full when it began (the outer hold).
- */
-function accountingFailsClosed(frames: readonly WalletFrame[]): boolean {
-  if (_outerHold.getStore() !== undefined) return false;
-  const tags = currentSpendTags();
-  return tags.phase !== undefined || tags.jobId !== undefined || frames.some((f) => f.path.requiresBrainCap === true);
+/** Where a person sees and sets the limits. */
+const SPEND_PAGE = "/admin#spend";
+
+/** Refuse a call whose cost nothing could count: the limit, the ledger or the hold is out of reach. */
+async function notCounted(call: TrackedCall, frames: readonly WalletFrame[], scope: "accounting" | "unconfigured", why: string, suggestion: string): Promise<WalletRefusal> {
+  await bookRefusal(call);
+  return new WalletRefusal(scope, frames.at(-1)?.path.role ?? currentSpendTags().phase ?? "job",
+    `'${call.operation}' was not sent: ${why}`, suggestion);
 }
 
-/** Where doctor finds the calls that went out unheld (recipe_state). */
-const UNHELD_STATE = ["spend-wallet", "unheld"] as const;
-
-export interface UnheldCalls {
-  calls: number;
-  last_at: string;
-}
-
-/** Calls let through unheld in this process and not yet written down. */
-let _unheld: UnheldCalls | null = null;
-
-/** Write the unheld calls down once the database takes writes again; never throws. */
-async function recordUnheld(engine: Engine): Promise<void> {
-  if (_unheld === null) return;
-  const note = _unheld;
-  _unheld = null;
-  try {
-    await setRecipeState(engine, ...UNHELD_STATE, note);
-  } catch {
-    _unheld = { calls: note.calls + ((_unheld as UnheldCalls | null)?.calls ?? 0), last_at: note.last_at };
-  }
-}
-
-/** The last calls that went out without a hold, or null. */
-export async function lastUnheldCalls(engine: Engine): Promise<UnheldCalls | null> {
-  return getRecipeState<UnheldCalls>(engine, ...UNHELD_STATE);
+/** The accounting could not be read or written; the call may be tried again once it can. */
+function accountingDown(call: TrackedCall, frames: readonly WalletFrame[], what: string, err: unknown): Promise<WalletRefusal> {
+  return notCounted(call, frames, "accounting", `${what} (${err instanceof Error ? err.message : String(err)})`,
+    `Try again in a minute. If it stays so, check the daily limit on the Spend page (${SPEND_PAGE}).`);
 }
 
 /**
@@ -1368,7 +1624,7 @@ async function walletPreflight(
   frames: readonly WalletFrame[],
   worst: number | null,
   engine: Engine | null,
-): Promise<number> {
+): Promise<void> {
   const innermost = frames[frames.length - 1]!.path.role;
   const refuse = async (scope: WalletRefusalScope, path: string, message: string, suggestion: string): Promise<never> => {
     await bookRefusal(call);
@@ -1377,12 +1633,8 @@ async function walletPreflight(
   let paused: string | null;
   try {
     paused = await firstPausedPath(engine, [...new Set(frames.map((f) => f.path.role))]);
-  } catch {
-    if (accountingFailsClosed(frames)) {
-      return refuse("accounting", innermost, `'${call.operation}' was not sent: the spend pause table could not be read`,
-        "Check the database, then retry.");
-    }
-    paused = null;
+  } catch (err) {
+    throw await accountingDown(call, frames, "the list of paused paths could not be read", err);
   }
   if (paused !== null) {
     await refuse("paused", paused,
@@ -1390,58 +1642,107 @@ async function walletPreflight(
       `Check the price table and the overrun in memrain doctor, then run: memrain spend resume ${paused}`);
   }
   const gated = frames.find((f) => f.path.requiresBrainCap === true);
-  if (gated && brainDailyCapUsd() === null) {
+  if (gated && engine && (_ledgerScope.getStore()?.brainCapUsd ?? null) === null) {
     await refuse("unconfigured", gated.path.role,
       `'${gated.path.role}' is a paid path that runs only under a brain-wide daily cap, and MEMRAIN_DAILY_BUDGET_USD is unset`,
       "Set MEMRAIN_DAILY_BUDGET_USD (for example 10) and restart.");
   }
-  if (gated && !engine) {
-    await refuse("unconfigured", gated.path.role,
-      `'${gated.path.role}' is a paid path, and no spend ledger is open to count it against the daily cap`,
-      "Run it from a process that opened the brain (serve, the worker or the CLI).");
-  }
   if (worst === null) {
-    return refuse("no_pricing", innermost,
+    await refuse("no_pricing", innermost,
       `'${call.operation}' on model '${call.model}' has no price or no output bound, so its maximum cost is unknown`,
       "Price the model in MODEL_PRICING/EMBEDDING_PRICING and give the call an explicit maximum output.");
   }
   for (const f of frames) {
     const cap = f.path.callCapUsd;
-    if (cap !== null && cap !== undefined && worst > cap) {
+    if (worst !== null && cap !== null && cap !== undefined && worst > cap) {
       await refuse("call", f.path.role,
-        `'${call.operation}' may cost up to $${worst.toFixed(4)}, over the $${cap.toFixed(4)} per-call cap of '${f.path.role}'`,
+        `'${call.operation}' may cost up to ${usdText(worst)}, over the ${usdText(cap)} per-call cap of '${f.path.role}'`,
         "Send less input or ask for less output, or raise the path's per-call cap.");
     }
   }
-  return worst;
 }
 
-/** Hold `worst` against every run cap in scope, all or none. Synchronous, so
- *  racing calls in one process cannot both pass the same headroom. */
-function reserveRuns(call: TrackedCall, frames: readonly WalletFrame[], worst: number): RunLedger[] {
-  const runs = frames.map((f) => f.run).filter((r): r is RunLedger => r !== null);
-  const over = frames.find((f) => f.run !== null && f.run.spent + f.run.held + worst > f.run.capUsd);
+/** One send's place in this process's run limits: `usd` held on each, for the tracker holds it replaced. */
+interface RunHold {
+  usd: number;
+  runs: RunLedger[];
+  trackers: Set<BudgetTracker>;
+  estimates: BudgetHold[];
+}
+
+/**
+ * Hold `worst` against every run limit in scope, the wallet paths' run caps and
+ * the enclosing trackers, all or none. A caller's estimate on a tracker gives
+ * way to the maximum here: the two stand for the same call. Synchronous, so
+ * racing calls in one process cannot both pass the same headroom.
+ */
+function reserveRuns(call: TrackedCall, frames: readonly WalletFrame[], worst: number | null): RunHold {
+  const tracked = _trackerScope.getStore() ?? [];
+  if (worst === null && tracked.length > 0) {
+    throw new BudgetExhausted("no_pricing", `no pricing for model '${call.model}' — refusing to spend against an unpriced model`);
+  }
+  const usd = worst ?? 0;
+  const over = frames.find((f) => f.run !== null && f.run.spent + f.run.held + usd > f.run.capUsd);
   if (over) {
     const r = over.run!;
     throw new WalletRefusal("run", over.path.role,
-      `run of '${over.path.role}' has $${(r.spent + r.held).toFixed(4)} of its $${r.capUsd.toFixed(2)} cap spent or held; ` +
-        `'${call.operation}' may cost up to $${worst.toFixed(4)} — refused`,
+      `run of '${over.path.role}' has ${usdText(r.spent + r.held)} of its ${usdText(r.capUsd)} cap spent or held; ` +
+        `'${call.operation}' may cost up to ${usdText(usd)} — refused`,
       "The run stops here; the next run starts with a fresh run cap.");
   }
-  for (const r of runs) r.held += worst;
-  return runs;
+  const trackers = new Set(tracked.map((t) => t.tracker));
+  for (const t of trackers) {
+    const estimated = tracked.reduce((sum, e) => sum + (e.tracker === t && !e.hold.done ? e.hold.usd : 0), 0);
+    if (t.run.spent + t.run.held - estimated + usd > t.run.capUsd) throw t.refusal(call, usd);
+  }
+  for (const { tracker, hold } of tracked) {
+    if (!hold.done) tracker.run.held -= hold.usd;
+    hold.usd = 0;
+    hold.counted ??= 0;
+  }
+  const runs = [...frames.flatMap((f) => f.run ?? []), ...[...trackers].map((t) => t.run)];
+  for (const r of runs) r.held += usd;
+  return { usd, runs, trackers, estimates: tracked.map((t) => t.hold) };
 }
 
-/** Settle a call's run holds: `spentUsd` is what counts against the run, never more than the hold. */
-function settleRuns(runs: RunLedger[], heldUsd: number, spentUsd: number): void {
-  for (const r of runs) {
-    r.held -= heldUsd;
-    r.spent += Math.min(spentUsd, heldUsd);
+/** End a run hold at `spentUsd`: what the call cost, its maximum when nobody can say, 0 when it is known to have cost nothing. */
+function settleRuns(held: RunHold, spentUsd: number, call?: TrackedCall, usage?: ReportedUsage): void {
+  for (const r of held.runs) {
+    r.held -= held.usd;
+    r.spent += spentUsd;
   }
+  for (const h of held.estimates) h.counted = (h.counted ?? 0) + spentUsd;
+  if (call && spentUsd > 0) {
+    for (const t of held.trackers) t.noteCall(call.model, usage ? chargeableUsage(usage) : { inputTokens: 0, outputTokens: 0 }, spentUsd);
+  }
+}
+
+/** Bedrock bills batch inference at half the on-demand rate. */
+export const BATCH_RATE = 0.5;
+
+/** Whether a hold taken at `at` still covers what leaves now: a day's limit pays for that day's sends only. */
+export const coversToday = (at: Date): boolean => utcDayStart(at).getTime() === utcDayStart().getTime();
+
+/**
+ * Count an answer that was paid for earlier (a batch) against the trackers in
+ * scope, the way a call made now counts: at `usd`, what it was booked at or the
+ * most it can have cost. `usage` undefined: the answer named none.
+ */
+export function countStoredAnswer(modelId: string, usage: ReportedUsage | undefined, usd: number): void {
+  const call: TrackedCall = { operation: "stored-answer", model: modelId, worstCase: { input: "", maxOutputTokens: 0 } };
+  const tracked = _trackerScope.getStore() ?? [];
+  const trackers = new Set(tracked.map((t) => t.tracker));
+  for (const { tracker, hold } of tracked) {
+    if (!hold.done) tracker.run.held -= hold.usd;
+    hold.usd = 0;
+  }
+  settleRuns({ usd: 0, runs: [...trackers].map((t) => t.run), trackers, estimates: tracked.map((t) => t.hold) }, usd, call, usage);
 }
 
 /** Model ids already warned about — one line per unpriced model, not per call. */
 const _unpricedWarned = new Set<string>();
+
+const _costNothing = new WeakSet<object>();
 
 /**
  * Run a paid model call and book it.
@@ -1452,7 +1753,12 @@ const _unpricedWarned = new Set<string>();
  * is still billed — those tokens were charged to the account whether or not
  * the caller got an answer out of them. A call that threw before any usage was
  * reported still writes a $0 row: the attempt is attributable even when it
- * bought nothing.
+ * bought nothing. When nobody can say whether it was billed (a timeout, a
+ * broken connection, an answer without usage) its hold stays for the day.
+ *
+ * Every attempt goes the same way: wait for a slot, hold the call's maximum
+ * against every limit in scope at once, check that the day and the caller are
+ * still there, send, and end each hold once, as charged, known free or unknown.
  *
  * Under a provider lease limit (MEMRAIN_PROVIDER_LEASES, off by default) the
  * call first takes a slot of its model family; a call refused a slot is never
@@ -1462,8 +1768,49 @@ export async function trackedInvoke<T>(
   call: TrackedCall,
   send: (meter: SpendMeter) => Promise<T>,
 ): Promise<T> {
-  return withProviderLease(_ledgerEngine, call.provider ?? DEFAULT_SPEND_PROVIDER, call.model,
-    () => invokeTracked(call, send), { ownerJob: currentSpendTags().jobId ?? null });
+  refuseInTransaction(call);
+  const run = { mayCost: false };
+  const result = withProviderLease(currentLedger(), call.provider ?? DEFAULT_SPEND_PROVIDER, call.model,
+    () => invokeTracked(call, send, run), { ownerJob: currentSpendTags().jobId ?? null });
+  const pending = _ledgerScope.getStore()?.pending;
+  pending?.add(result);
+  try {
+    return await result;
+  } catch (err) {
+    if (!run.mayCost && typeof err === "object" && err !== null) _costNothing.add(err);
+    throw err;
+  } finally {
+    pending?.delete(result);
+  }
+}
+
+/** Whether `err` came from a paid call known to have cost nothing: nothing was sent, or the provider turned every attempt away. It may be made again. */
+export function costNothing(err: unknown): boolean {
+  return typeof err === "object" && err !== null && _costNothing.has(err);
+}
+
+/**
+ * A paid call inside an open transaction is refused before it touches the
+ * database or waits for anything. On PGLite the transaction's rollback would
+ * take the charge with it; on Postgres the call waits for a second connection
+ * while the transaction keeps the first, and may be sent long after the
+ * transaction failed. No refusal is booked: that write would wait the same way.
+ */
+function refuseInTransaction(call: TrackedCall): void {
+  if (keywordOnlyMode() || !currentLedger()?.inOpenTransaction?.()) return;
+  const err = new WalletRefusal("accounting", walletFrames().at(-1)?.path.role ?? currentSpendTags().phase ?? "job",
+    `'${call.operation}' was not sent: it was started inside an open database transaction`,
+    "Finish the transaction first, then make the call.");
+  _costNothing.add(err);
+  throw err;
+}
+
+/** The caller gave up before anything was sent. */
+function refuseCancelled(call: TrackedCall): void {
+  if (!call.signal?.aborted) return;
+  const err = new Error(`'${call.operation}' was cancelled before it was sent`, { cause: call.signal.reason });
+  err.name = "AbortError";
+  throw err;
 }
 
 /**
@@ -1477,10 +1824,16 @@ const RETRY_BASE_MS = 100;
 const THROTTLE_RETRY_BASE_MS = 500;
 const RETRY_MAX_DELAY_MS = 20_000;
 
+/** A per-call hold outlives any call; it only has to outlive the day it counts in. */
+const CALL_HOLD_TTL_MS = 24 * 60 * 60 * 1000;
+
 /** What one attempt did, read by the retry decision. */
 interface AttemptState {
   sent: boolean;
-  reported: boolean;
+  /** It was billed, or nobody can say that it was not. */
+  mayCost: boolean;
+  /** The answer arrived, whether or not it said what it cost. */
+  answered: boolean;
 }
 
 /** Throttles, timeouts and server-side failures may pass on a later attempt; a
@@ -1524,6 +1877,7 @@ export function __setRetryBudgetForTest(left = RETRY_BUDGET): void {
 async function invokeTracked<T>(
   call: TrackedCall,
   send: (meter: SpendMeter) => Promise<T>,
+  run: { mayCost: boolean },
 ): Promise<T> {
   if (keywordOnlyMode()) {
     throw new OperationError(
@@ -1534,39 +1888,48 @@ async function invokeTracked<T>(
   }
   const maxAttempts = Math.max(1, Math.floor(call.maxAttempts ?? WALLET_MAX_ATTEMPTS));
   for (let attempt = 1; ; attempt++) {
-    const state: AttemptState = { sent: false, reported: false };
+    const state: AttemptState = { sent: false, mayCost: false, answered: false };
+    const once = async (): Promise<T> => {
+      // A day that ended while the call was being held starts over: the new day has its own limit and prices.
+      for (;;) {
+        refuseCancelled(call);
+        const done = await withLedgerTerms(call, () => attemptTracked(call, send, state));
+        if (done) return done.result;
+      }
+    };
     try {
-      const result = await attemptTracked(call, send, state);
+      refuseCancelled(call);
+      const result = await (call.slot ? withInflightCap(once) : once());
       retryBudget = Math.min(RETRY_BUDGET, retryBudget + (attempt > 1 ? RETRY_COST : 1));
       return result;
     } catch (err) {
-      // A hold refused before sending, a call that reported usage (it reached
+      // A hold refused before sending, a call whose answer arrived (it reached
       // the model and billed) and a caller that gave up are never retried.
-      if (attempt >= maxAttempts || !state.sent || state.reported || call.signal?.aborted || !retryableAttempt(err)) throw err;
+      if (attempt >= maxAttempts || !state.sent || state.answered || call.signal?.aborted || !retryableAttempt(err)) throw err;
       const delay = retryDelayMs(err, attempt);
       // A longer wait than this belongs to the caller's next run, not to a held request.
       if (delay > RETRY_MAX_DELAY_MS || retryBudget < RETRY_COST) throw err;
       retryBudget -= RETRY_COST;
       await new Promise((resolve) => setTimeout(resolve, delay));
       if (call.signal?.aborted) throw err;
+    } finally {
+      run.mayCost ||= state.mayCost;
     }
   }
 }
 
-/** One attempt: hold its worst case, send, settle and book it. */
+/** One attempt: hold its worst case, send, settle and book it. Null when the day it was held for ended first: nothing was sent, nothing is held. */
 async function attemptTracked<T>(
   call: TrackedCall,
   send: (meter: SpendMeter) => Promise<T>,
   state: AttemptState,
-): Promise<T> {
+): Promise<{ result: T } | null> {
   let usage: ReportedUsage | undefined;
   const meter: SpendMeter = {
-    // A second report REPLACES the first: a retry inside `send` (the cachePoint
-    // fallback) is one logical call that was billed once, at whatever the
-    // attempt that actually reached the model consumed.
+    // A second report REPLACES the first: one send is billed once.
     report: (u) => {
-      usage = { ...u };
-      state.reported = true;
+      usage = countedUsage(u);
+      state.answered = true;
     },
   };
   // Batch work stops at a failure that would only repeat (expired credentials,
@@ -1574,9 +1937,22 @@ async function attemptTracked<T>(
   // once per item. Nothing was sent, so nothing is held or booked.
   assertBedrockOpen(call.model);
   const refuseStart = performance.now();
-  let hold: CallHold | null;
+  let hold: CallHold;
   try {
-    hold = await holdLocally(call);
+    hold = await holdLocally(call, worstCaseUsd(call), CALL_HOLD_TTL_MS);
+    // The hold may have waited for a lock: what leaves must be covered by the
+    // day it leaves on, and wanted by a caller and a run still there.
+    try {
+      refuseCancelled(call);
+      assertBedrockOpen(call.model);
+    } catch (err) {
+      await giveBack(hold);
+      throw err;
+    }
+    if (!coversToday(hold.day)) {
+      await giveBack(hold);
+      return null;
+    }
   } finally {
     noteWriteTiming("ledgerMs", performance.now() - refuseStart);
   }
@@ -1588,60 +1964,59 @@ async function attemptTracked<T>(
     state.sent = true;
     const result = await send(meter);
     noteBedrockSuccess(call.model);
-    return result;
+    return { result };
   } catch (err) {
     failure = err;
-    outcome = err instanceof BedrockHalted ? "halted" : "error";
+    outcome = err instanceof BedrockHalted ? "halted" : state.answered || mayHaveBilled(err) ? "error" : "rejected";
     noteBedrockFailure(call.model, err);
     throw err;
   } finally {
     const bookStart = performance.now();
     noteWriteTiming("sendMs", bookStart - sendStart);
-    // A call cut off mid-flight reported nothing, yet the model may have run
-    // and billed it: its hold keeps counting the worst case for the day rather
-    // than settling at $0.
-    const keepHold = usage === undefined && failure !== undefined && mayHaveBilled(failure);
+    // A call cut off mid-flight, or answered without its usage, may have been
+    // billed for all we know: its hold keeps counting the worst case for the
+    // day rather than settling at $0.
+    const keepHold = usage === undefined && (state.answered || failure === undefined || mayHaveBilled(failure));
+    state.mayCost = keepHold || usage !== undefined;
     const actualUsd = usage && priceFor(call.model) ? reportedCostUsd(call.model, usage) : null;
     settleRequestCost(usage ? actualUsd : failure !== undefined && !keepHold ? 0 : null);
-    if (hold) settleRuns(hold.runs, hold.usd, keepHold ? hold.usd : (actualUsd ?? 0));
-    if (keepHold) {
-      const usd = hold?.usd ?? worstCaseUsd(call) ?? 0;
-      for (const t of new Set(_trackerScope.getStore())) t.noteUnreportedAttempt(call.model, usd);
-    }
+    settleRuns(hold.run, keepHold ? hold.usd : (actualUsd ?? 0), call, usage);
     await bookSpend(call, usage, hold, keepHold, { outcome, latencyMs: bookStart - sendStart });
     noteWriteTiming("ledgerMs", performance.now() - bookStart);
   }
 }
 
-/** A per-call hold outlives any call; it only has to outlive the day it counts in. */
-const CALL_HOLD_TTL_MS = 24 * 60 * 60 * 1000;
-
-/** A call's holds: the durable reservation (null when no durable cap is in
- *  scope), the run caps it counts against, and the amount held on each. */
+/** A call's holds: the durable reservation with the day it was taken on, the run
+ *  limits it counts against, and the amount held on each (0 for a call nobody can price). */
 interface CallHold {
-  id: string | null;
+  id: string;
+  day: Date;
   usd: number;
-  runs: RunLedger[];
+  run: RunHold;
 }
 
-async function holdLocally(call: TrackedCall): Promise<CallHold | null> {
+/** Give back every hold of a call that was not sent. A durable one that cannot be given back lapses on its own. */
+async function giveBack(hold: CallHold): Promise<void> {
+  settleRuns(hold.run, 0);
+  const engine = currentLedger();
+  if (engine) await releaseReservation(engine, hold.id).catch(() => undefined);
+}
+
+/** Hold `worst` against the wallet path's checks, every run limit in scope and every durable day cap, all or none. */
+async function holdLocally(call: TrackedCall, worst: number | null, holdTtlMs: number): Promise<CallHold> {
   const frames = walletFrames();
-  if (frames.length === 0) {
-    const id = await holdDurable(call, frames, worstCaseUsd(call));
-    return id === null ? null : { id, usd: worstCaseUsd(call) ?? 0, runs: [] };
-  }
-  const worst = await walletPreflight(call, frames, worstCaseUsd(call), _ledgerEngine);
-  let runs: RunLedger[];
+  if (frames.length > 0) await walletPreflight(call, frames, worst, currentLedger());
+  let run: RunHold;
   try {
-    runs = reserveRuns(call, frames, worst);
+    run = reserveRuns(call, frames, worst);
   } catch (err) {
     await bookRefusal(call);
     throw err;
   }
   try {
-    return { id: await holdDurable(call, frames, worst), usd: worst, runs };
+    return { ...await holdDurable(call, frames, worst, holdTtlMs), usd: run.usd, run };
   } catch (err) {
-    settleRuns(runs, worst, 0);
+    settleRuns(run, 0);
     throw err;
   }
 }
@@ -1681,7 +2056,9 @@ function walletDurableCaps(frames: readonly WalletFrame[]): DurableCap[] {
  * Hold a paid call's worst-case cost against every durable daily cap in scope —
  * the calling client's, the wallet's path, daemon and daemon-source caps, the
  * cycle's and the brain's — or refuse it when the hold would not fit one of
- * them. Returns the reservation id, or null when nothing is held.
+ * them. Returns the reservation id and when it was taken. The hold is committed before the call is
+ * sent, for the UTC day it is checked against, and the call is charged to that
+ * same day whenever it ends.
  *
  * This is the chokepoint every paid Bedrock call passes through, so the caps
  * cover all of them, not only the ops `withClientSpend` wraps. Holding the
@@ -1697,65 +2074,51 @@ function walletDurableCaps(frames: readonly WalletFrame[]): DurableCap[] {
  * client is in scope, else under `BRAIN_SPEND_ID`; every other sum counts the
  * hold by its phase, path or daemon columns whatever its key.
  *
- * With no cap in scope (the default) nothing is held and no query runs. When
- * the client's cap cannot be read or the hold cannot be written, background
- * work stops and a call a person waits for goes out unheld, noted for doctor
- * (accountingFailsClosed).
+ * With no cap in scope (the default) the hold is one insert with nothing to
+ * check it against, so a call that dies mid-flight still leaves its worst case
+ * in the day. A call nobody can price is let through only then, over a hold of
+ * $0 that says so: without it a crash would leave no trace of the call. With no
+ * ledger, a cap that cannot be read or a hold that cannot be written the call is
+ * refused, whoever waits for it and whatever turn it belongs to: an uncounted
+ * call has no limit.
  */
 async function holdDurable(
   call: TrackedCall,
   frames: readonly WalletFrame[],
   worst: number | null,
-  holdTtlMs = CALL_HOLD_TTL_MS,
-  failClosed = false,
-): Promise<string | null> {
-  const engine = _ledgerEngine;
-  const brainCap = brainDailyCapUsd();
+  holdTtlMs: number,
+): Promise<{ id: string; day: Date }> {
+  const engine = currentLedger();
+  // A script that opened the database without `Storage.init` would spend past the cap and leave no row.
   if (!engine) {
-    if (brainCap === null) return null;
-    // A script that opened the database without `Storage.init` would spend past the cap and leave no row.
-    throw new WalletRefusal("unconfigured", frames.at(-1)?.path.role ?? currentSpendTags().phase ?? "job",
-      `'${call.operation}' was not sent: MEMRAIN_DAILY_BUDGET_USD is set, and no spend ledger is open to count the call against it`,
-      "Run it from a process that opened the brain (serve, the worker or the CLI).");
+    throw await notCounted(call, frames, "unconfigured", "no database is open to count its cost against the daily limit",
+      `Run it from a process that opened Memrain (the server, the worker or a memrain command). The daily limit is on the Spend page (${SPEND_PAGE}).`);
   }
+  const brainCap = _ledgerScope.getStore()?.brainCapUsd ?? null;
   const ctx = currentSpendContext();
   const cycleCap = cycleDailyCapUsd();
   const walletCaps = walletDurableCaps(frames);
-  if (!ctx && brainCap === null && cycleCap === null && walletCaps.length === 0) return null;
-  const letThroughUnheld = (): null => {
-    _unheld = { calls: (_unheld?.calls ?? 0) + 1, last_at: new Date().toISOString() };
-    return null;
-  };
-  const notSent = async (what: string, err: unknown): Promise<WalletRefusal> => {
-    await bookRefusal(call);
-    return new WalletRefusal("accounting", frames.at(-1)?.path.role ?? currentSpendTags().phase ?? "job",
-      `'${call.operation}' was not sent: ${what} (${err instanceof Error ? err.message : String(err)})`,
-      "Check the database, then retry.");
-  };
   let clientCap: number | null = null;
-  let capUnread = false;
   if (ctx) {
     try {
-      clientCap = ctx.capUsd !== undefined ? ctx.capUsd : await lookupClientCap(engine, ctx.clientId);
+      clientCap = ctx.capUsd !== undefined ? ctx.capUsd : await standalone(engine, (tx) => lookupClientCap(tx, ctx.clientId));
     } catch (err) {
-      if (failClosed || accountingFailsClosed(frames)) throw await notSent("its client's cap could not be read", err);
-      // For a person who waits this waives only the client's own cap; the brain and cycle caps still bind.
-      capUnread = true;
+      throw await accountingDown(call, frames, "its client's limit could not be read", err);
     }
   }
-  if (clientCap === null && brainCap === null && cycleCap === null && walletCaps.length === 0) return capUnread ? letThroughUnheld() : null;
+  const capped = clientCap !== null || brainCap !== null || cycleCap !== null || walletCaps.length > 0;
   const phase = currentSpendTags().phase ?? null;
   // A cap cannot be charged for a call nobody can price: it would book an
   // unknown cost and the cap would never see it. (A wallet path refused such
   // a call already, in its preflight.)
-  if (worst === null) {
+  if (worst === null && capped) {
     await bookRefusal(call);
     if (clientCap !== null) {
-      throw new OperationError(
-        "budget_exhausted",
+      throw new ClientCapRefusal(
         `'${call.operation}' uses model '${call.model}', which has no price, so it ` +
           `cannot be counted against this client's daily budget`,
         "Price the model in MODEL_PRICING/EMBEDDING_PRICING, or clear the client's budget.",
+        "no_price",
       );
     }
     throw new DailyCapRefusal(
@@ -1764,8 +2127,11 @@ async function holdDurable(
         `cannot be counted against the ${brainCap !== null ? "brain" : "cycle"} daily budget`,
       "Price the model in MODEL_PRICING/EMBEDDING_PRICING, or unset the daily cap.",
       false,
+      "no_price",
     );
   }
+  const holdUsd = worst ?? 0;
+  const holdCents = usdToCents(holdUsd);
   const caps: DurableCap[] = [
     ...(brainCap !== null ? [{ scope: "brain" as const, capUsd: brainCap, knob: "MEMRAIN_DAILY_BUDGET_USD", spent: brainDaySpendUsd }] : []),
     ...(cycleCap !== null ? [{ scope: "cycle" as const, capUsd: cycleCap, knob: "MEMRAIN_CYCLE_MAX_USD_PER_DAY", spent: cycleDaySpendUsd }] : []),
@@ -1773,72 +2139,72 @@ async function holdDurable(
   ];
   const tags = walletTags();
   type Held =
-    | { held: string }
+    | { held: string; day: Date }
     | { refused: DurableCap; spentUsd: number }
     | { refused: "client"; check: ClientBudgetCheck };
   let held: Held;
   const outer = _outerHold.getStore() ?? null;
+  const hold: ReserveSpendInput = {
+    clientId: ctx?.clientId ?? BRAIN_SPEND_ID,
+    capUsd: null,
+    estimatedUsd: holdUsd,
+    model: call.model,
+    provider: call.provider ?? DEFAULT_SPEND_PROVIDER,
+    // Held for the rest of the day unless settled: a hold stranded by a
+    // crash over-counts until the day rolls over instead of dropping out
+    // while the call it stood for may still be billing.
+    ttlMs: holdTtlMs,
+    phase,
+    jobId: currentSpendTags().jobId ?? null,
+    ...tags,
+  };
+  const uncapped = async (): Promise<Held> => {
+    const now = new Date();
+    return { held: await standalone(engine, (tx) => insertHold(tx, { ...hold, now })), day: now };
+  };
   try {
-    held = await engine.transaction(async (tx): Promise<Held> => {
+    held = !capped && outer === null ? await uncapped() : await engine.transaction(async (tx): Promise<Held> => {
+      const ownCap = clientCap ?? outer?.capUsd ?? null;
+      await lockDay(tx, caps.length > 0, ownCap === null ? null : hold.clientId);
       const now = new Date();
-      // Under an outer hold the caps were checked when it was taken; the call
-      // only moves its share out of it, so no day sum changes.
-      const covered = outer !== null && (await carveFromOuterHold(tx, outer, usdToCents(worst)));
-      if (caps.length > 0 && !covered) {
-        await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [BRAIN_SPEND_LOCK]);
-        for (const cap of caps) {
-          const spentUsd = await cap.spent(tx, now);
-          if (spentUsd + worst > cap.capUsd) return { refused: cap, spentUsd };
-        }
+      const carved = outer === null ? 0 : await carveFromOuterHold(tx, outer.id, holdCents, now);
+      const refuse = async (why: Held): Promise<Held> => {
+        if (carved > 0) await tx.query(`UPDATE mcp_spend_reservations SET estimated_cents = estimated_cents + $2 WHERE reservation_id = $1`, [outer!.id, carved]);
+        return why;
+      };
+      for (const cap of caps) {
+        const spentUsd = await cap.spent(tx, now);
+        if (overCap(spentUsd, holdCents, cap.capUsd)) return refuse({ refused: cap, spentUsd });
       }
-      const r = await reserveWithin(tx, {
-        clientId: ctx?.clientId ?? BRAIN_SPEND_ID,
-        capUsd: covered ? null : clientCap,
-        estimatedUsd: worst,
-        model: call.model,
-        provider: call.provider ?? DEFAULT_SPEND_PROVIDER,
-        // Held for the rest of the day unless settled: a hold stranded by a
-        // crash over-counts until the day rolls over instead of dropping out
-        // while the call it stood for may still be billing.
-        ttlMs: holdTtlMs,
-        now,
-        phase,
-        ...tags,
-      });
-      return r.reserved ? { held: r.reservationId } : { refused: "client", check: r.check };
+      const r = await reserveWithin(tx, { ...hold, capUsd: ownCap, now }, true);
+      return r.reserved ? { held: r.reservationId, day: now } : refuse({ refused: "client", check: r.check });
     });
   } catch (err) {
-    // A cap the operator set on a wallet path, daemon or source binds even
-    // when the ledger cannot be written: the call is not sent unheld.
-    if (!failClosed && !accountingFailsClosed(frames) && walletCaps.length === 0) return letThroughUnheld();
-    throw await notSent("its hold could not be written", err);
+    throw await accountingDown(call, frames, "its cost could not be reserved", err);
   }
-  if ("held" in held) return held.held;
+  if ("held" in held) return { id: held.held, day: held.day };
   await bookRefusal(call);
   const refusedBy = held.refused === "client" ? "client" : held.refused.scope;
   for (const f of frames) f.path.onDayCapRefused?.(refusedBy);
   if (held.refused !== "client") {
     const cap = held.refused;
+    const stop = dayStop(cap.capUsd, holdUsd);
     const label = cap.scope === "role" || cap.scope === "daemon" || cap.scope === "daemon_source" ? cap.knob : `${cap.scope} daily budget`;
     throw new DailyCapRefusal(
       cap.scope,
-      `${label} exhausted (spent $${held.spentUsd.toFixed(4)} of ` +
-        `$${cap.capUsd.toFixed(2)}; '${call.operation}' may cost up to $${worst.toFixed(4)}) — refused`,
-      `Wait for the UTC day to roll over, or raise ${cap.knob}.`,
-      worst <= cap.capUsd,
+      `${label} exhausted (spent ${usdText(held.spentUsd)} of ${usdText(cap.capUsd)}; ` +
+        `'${call.operation}' may cost up to ${usdText(holdUsd)}) — refused`,
+      stop === "zero" ? `Paid calls are off: this limit is $0. Raise ${cap.knob} to turn them on.`
+        : stop === "too_large" ? `This request is larger than the full daily limit. Shorten it, or raise ${cap.knob}.`
+        : `Wait until midnight UTC, or raise ${cap.knob}.`,
+      stop === "day",
+      stop,
     );
   }
-  // OperationError, not BudgetExhausted: the MCP layer renders this code as a
-  // proper `budget_exhausted` envelope, so the caller is told its budget ran
-  // out rather than being handed a generic failure.
-  const check = held.check;
-  throw new OperationError(
-    "budget_exhausted",
-    `daily budget exhausted for this client (spent $${check.spentUsd.toFixed(4)}` +
-      (check.capUsd !== null ? ` of $${check.capUsd.toFixed(2)}` : "") +
-      `; '${call.operation}' may cost up to $${worst.toFixed(4)}) — refused`,
-    "Wait for the UTC day to roll over, or raise the client's budget_usd_per_day.",
-  );
+  // Not BudgetExhausted: the MCP layer renders this code as a proper
+  // `budget_exhausted` envelope, so the caller is told its budget ran out
+  // rather than being handed a generic failure.
+  throw clientCapRefusal(held.check, { operation: call.operation, usd: holdUsd });
 }
 
 // ---------------------------------------------------------------------------
@@ -1846,42 +2212,33 @@ async function holdDurable(
 // settled hours later, at pickup, in whichever process picks it up.
 // ---------------------------------------------------------------------------
 
-/** Bedrock bills batch inference at half the on-demand rate. */
-export const BATCH_RATE = 0.5;
 /** A batch hold outlives the job: Bedrock ends a job within 24 hours of its start. */
 export const BATCH_HOLD_TTL_MS = 26 * 60 * 60 * 1000;
 
+/** A batch job's hold: the reservation, the day it was taken on, and `end`, which tells the run the most the sent job can cost (0: not sent). */
+export interface BatchHold {
+  id: string;
+  day: Date;
+  end(sentUsd: number): void;
+}
+
 /**
- * Hold a batch job's worst case (already at the batch rate) against every cap
+ * Hold a batch job's worst case against every cap
  * a call in scope is held against: the wallet path's checks and run caps, and
- * the durable client, brain, cycle, path and daemon day caps. Returns the
- * reservation id (null when no durable cap is in scope); throws the refusal a
- * paid call would get.
+ * the durable client, brain, cycle, path and daemon day caps. `quote` names that
+ * worst case, already at the batch rate, with the prices the hold is checked at
+ * (`priceFor` inside it), or null to hold nothing. Throws the refusal a paid call
+ * would get. The run keeps the amount held until `end`: a job that was sent
+ * counts as spent in this run, since its answers come back in a later one.
  */
-export async function holdBatchSpend(call: TrackedCall, worstUsd: number): Promise<string | null> {
-  const frames = walletFrames();
-  let worst = worstUsd;
-  let runs: RunLedger[] = [];
-  if (frames.length > 0) {
-    worst = await walletPreflight(call, frames, worstUsd, _ledgerEngine);
-    try {
-      runs = reserveRuns(call, frames, worst);
-    } catch (err) {
-      await bookRefusal(call);
-      throw err;
-    }
-  }
-  let id: string | null;
-  try {
-    // Fails closed: a batch cannot be called back, so an unwritable hold stops it.
-    id = await holdDurable(call, frames, worst, BATCH_HOLD_TTL_MS, true);
-  } catch (err) {
-    settleRuns(runs, worst, 0);
-    throw err;
-  }
-  // The run cap counts the batch as spent now: its answers come back in a later run.
-  settleRuns(runs, worst, worst);
-  return id;
+export function holdBatchSpend(call: TrackedCall, quote: () => number | null): Promise<BatchHold | null> {
+  refuseInTransaction(call);
+  return withLedgerTerms(call, async () => {
+    const worst = quote();
+    if (worst === null) return null;
+    const hold = await holdLocally(call, worst, BATCH_HOLD_TTL_MS);
+    return { id: hold.id, day: hold.day, end: (sentUsd) => settleRuns(hold.run, sentUsd) };
+  });
 }
 
 /**
@@ -1891,7 +2248,11 @@ export async function holdBatchSpend(call: TrackedCall, worstUsd: number): Promi
  * The row counts on the day the hold was taken (`heldAt`), where the hold it
  * replaces was counted, so a later day's cap never pays for it. An actual
  * above the hold books the excess as overrun and pauses the path, as a paid
- * call does.
+ * call does. With `open.usd` (some of the cost is unknown) the known part is
+ * booked and only that much of the hold stays: the most the records of unknown
+ * cost can come to. The row says two things apart from each other: that nobody
+ * can price the job (`actualUsd` null), and that answers are missing or came
+ * without their counts (`open.uncounted`). It keeps the phase the job was sent in.
  */
 export async function settleBatchSpend(
   tx: Engine,
@@ -1899,36 +2260,45 @@ export async function settleBatchSpend(
   reservationId: string | null,
   heldUsd: number,
   heldAt: Date,
-  usage: ReportedUsage,
-  actualUsd: number,
+  usage: ReportedUsage | undefined,
+  actualUsd: number | null,
+  open: { usd: number | null; uncounted: boolean; phase: string | null } = { usd: null, uncounted: false, phase: null },
 ): Promise<void> {
   const role = walletTags().role;
-  const overrun = role !== null && actualUsd > heldUsd + OVERRUN_EPSILON_USD ? actualUsd - heldUsd : 0;
+  const overrun = role !== null && actualUsd !== null ? overrunUsdOf(actualUsd, heldUsd) : 0;
   const entry = {
     ...spendEntry(call, actualUsd, usage, { outcome: "ok", latencyMs: null }),
     ...(overrun > 0 ? { overrunUsd: overrun } : {}),
+    ...(open.phase !== null ? { phase: open.phase } : {}),
+    costIncomplete: open.uncounted,
     at: heldAt,
   };
-  if (overrun > 0) {
-    await pausePath(_ledgerEngine, currentWalletPath()!.role,
-      `overrun: batch '${call.operation}' on ${call.model} settled at $${actualUsd.toFixed(6)} against a hold of $${heldUsd.toFixed(6)}`,
-      call.model, heldUsd, actualUsd);
+  if (actualUsd !== null && overrun > 0) {
+    // In the pickup's own transaction: a second connection may not be free, and the two belong together.
+    const path = currentWalletPath()!.role;
+    const reason = `overrun: batch '${call.operation}' on ${call.model} settled at $${actualUsd.toFixed(6)} against a hold of $${heldUsd.toFixed(6)}`;
+    await insertPause(tx, path, { reason, model: call.model, heldUsd, actualUsd });
+    console.warn(`[memrain] spend path '${path}' paused: ${reason}`);
   }
-  await logSpend(tx, entry);
-  if (reservationId) {
+  if (open.usd !== null) {
+    await logSpend(tx, entry);
     await tx.query(
-      `UPDATE mcp_spend_reservations
-          SET status = 'settled', actual_cents = $2, settled_at = NOW()
-        WHERE reservation_id = $1 AND status IN ('pending', 'expired')`,
-      [reservationId, usdToCents(overrun > 0 ? heldUsd : actualUsd)],
+      `UPDATE mcp_spend_reservations SET estimated_cents = LEAST(estimated_cents, $2)
+        WHERE reservation_id = $1 AND status = 'pending'`,
+      [reservationId, usdToCents(open.usd)],
     );
+    return;
+  }
+  // The caller claimed the job, so a hold that is gone (settled by hand, or none) still leaves the charge to write.
+  if (reservationId === null || !(await logSpend(tx, entry, { holdId: reservationId, actualUsd }))) {
+    await logSpend(tx, entry);
   }
 }
 
 /** Book a refused call as a $0 `refused` row, best-effort: the refusal is
  *  attributable, and a failed write never replaces the refusal itself. */
 async function bookRefusal(call: TrackedCall): Promise<void> {
-  const engine = _ledgerEngine;
+  const engine = currentLedger();
   if (!engine) return;
   try {
     await logSpend(engine, spendEntry(call, 0, undefined, { outcome: "refused", latencyMs: null }));
@@ -1963,33 +2333,23 @@ function spendEntry(
   };
 }
 
-/** A timeout or an aborted read (including `withDeadline`'s): the request may
- *  have reached the model. An
- *  error returned BY the service (throttling, validation, access) was not billed. */
-function mayHaveBilled(err: unknown): boolean {
-  if (!(err instanceof Error)) return false;
-  if (err.name === "AbortError" || err.name === "TimeoutError") return true;
-  return /timed? ?out|socket hang up|ECONNRESET/i.test(err.message);
-}
-
 /**
  * Append one call to the durable ledger. Every failure is logged and swallowed:
  * accounting must never break a paid path, the same contract search telemetry
  * already keeps.
  *
  * A wallet-path call whose actual came out above its hold books the full
- * actual and the excess as `overrun`, which no cap sum counts, and pauses its
- * path. With `keepHold` (the call may have billed without reporting) the row is
+ * actual, names the excess as `overrun` and pauses its path. With `keepHold` (the call may have billed without reporting) the row is
  * written and the hold stays pending, still counting the call's worst case.
  */
 async function bookSpend(
   call: TrackedCall,
   usage: ReportedUsage | undefined,
-  hold: CallHold | null,
+  hold: CallHold,
   keepHold: boolean,
   end: { outcome: SpendOutcome; latencyMs: number | null },
 ): Promise<void> {
-  const engine = _ledgerEngine;
+  const engine = currentLedger();
   const priced = priceFor(call.model) !== null;
   if (!priced && !_unpricedWarned.has(call.model)) {
     _unpricedWarned.add(call.model);
@@ -1998,38 +2358,21 @@ async function bookSpend(
         `book an unknown (NULL) cost until MODEL_PRICING/EMBEDDING_PRICING learns it`,
     );
   }
-  // Nothing reported means nothing billed; an unpriced model's cost is unknown.
+  // Nothing reported books $0: nothing was billed, or the kept hold counts it. An unpriced model's cost is unknown.
   const cost = !usage ? 0 : priced ? reportedCostUsd(call.model, usage) : null;
-  // Only a wallet path settles at most its hold: a call outside every path
-  // keeps counting its full actual, exactly as before the wallet.
   const role = walletTags().role;
-  const overrun = role !== null && hold && cost !== null && cost > hold.usd + OVERRUN_EPSILON_USD ? cost - hold.usd : 0;
+  const overrun = role !== null && cost !== null ? overrunUsdOf(cost, hold.usd) : 0;
   const entry = { ...spendEntry(call, cost, usage, end), ...(overrun > 0 ? { overrunUsd: overrun } : {}) };
   if (overrun > 0) {
-    const reason = `'${call.operation}' on ${call.model} reported $${(cost ?? 0).toFixed(6)} against a hold of $${hold!.usd.toFixed(6)}`;
-    await pausePath(engine, currentWalletPath()!.role, `overrun: ${reason}`, call.model, hold!.usd, cost ?? 0);
+    const reason = `'${call.operation}' on ${call.model} reported $${(cost ?? 0).toFixed(6)} against a hold of $${hold.usd.toFixed(6)}`;
+    await pausePath(engine, currentWalletPath()!.role, `overrun: ${reason}`, call.model, hold.usd, cost ?? 0);
   }
   if (!engine) return;
-  const holdId = keepHold ? null : (hold?.id ?? null);
-  await recordUnheld(engine);
   try {
-    if (!holdId) {
-      await logSpend(engine, entry);
-      return;
+    // If this fails the hold stays pending and keeps counting its worst case.
+    if (!(await logSpend(engine, entry, keepHold ? undefined : { holdId: hold.id, actualUsd: cost }))) {
+      throw new Error("its hold is settled already");
     }
-    // The actual and the settled hold land in ONE commit, so the call is never
-    // counted twice (row + hold) nor dropped (hold gone, row missing). If this
-    // fails the hold stays pending and keeps counting its worst case. A hold
-    // never settles above itself: the excess is the row's overrun.
-    await engine.transaction(async (tx) => {
-      await logSpend(tx, entry);
-      await tx.query(
-        `UPDATE mcp_spend_reservations
-            SET status = 'settled', actual_cents = $2, settled_at = NOW()
-          WHERE reservation_id = $1 AND status = 'pending'`,
-        [holdId, usdToCents(overrun > 0 ? hold!.usd : (cost ?? 0))],
-      );
-    });
   } catch (err) {
     console.warn(
       `[memrain] spend ledger write failed for '${call.operation}': ` +

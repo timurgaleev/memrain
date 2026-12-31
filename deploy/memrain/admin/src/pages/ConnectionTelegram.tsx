@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { InfoTip } from "../components/InfoTip.tsx";
 import { PublicAddressTip } from "../components/PublicAddressTip.tsx";
 import { automationApi } from "../api-automation.ts";
@@ -40,9 +40,12 @@ export function TelegramCard({ onDone, onError }: { onDone: (message: string) =>
   const [busy, setBusy] = useState(false);
   const [confirmForget, setConfirmForget] = useState(false);
   const [checks, setChecks] = useState<Record<string, string>>({});
-  const [link, setLink] = useState<string | null>(null);
+  const [link, setLink] = useState<{ url: string; until: string; mark: string } | null>(null);
   // Pages fetched with "Show more", after the report's first page.
   const [more, setMore] = useState<{ chats: TelegramChatView[]; cursor: string | null } | null>(null);
+  // A link works once. A chat that turns up may have used an earlier one, so the server says which links are used.
+  const used = link !== null && (report.data?.used_links.includes(link.mark) ?? false);
+  useEffect(() => { if (used) setLink(null); }, [used]);
 
   if (report.error && !report.data) return <section className="panel"><p className="error-text" role="alert">Telegram could not be loaded.</p></section>;
   if (!report.data) return <section className="panel"><div className="empty-note">Loading…</div></section>;
@@ -85,13 +88,12 @@ export function TelegramCard({ onDone, onError }: { onDone: (message: string) =>
   const newLink = () => run(async () => {
     const res = await withReauth(() => automationApi.linkTelegram());
     if (!/^https:\/\/t\.me\/\w+\?start=[\w-]+$/.test(res.deep_link)) throw new Error("The server returned a link that does not open Telegram.");
-    setLink(res.deep_link);
+    setLink({ url: res.deep_link, until: res.expires_at, mark: res.mark });
     return "Open the link in your Telegram and press Start, then confirm the chat here.";
   });
   const confirm = (c: TelegramChatView) => run(async () => {
     const chatId = c.chat_id ?? "";
     await withReauth(() => automationApi.confirmTelegramChat(chatId, c.legacy ? undefined : (checks[c.link_id] ?? "").trim()));
-    setLink(null);
     return `${c.label || chatId} now gets answers from Memrain.`;
   });
   const reject = (c: TelegramChatView) => run(async () => {
@@ -140,6 +142,7 @@ export function TelegramCard({ onDone, onError }: { onDone: (message: string) =>
         {connection === "drifted" && <span className="badge">Messages go elsewhere</span>}
         {connection === "check_failed" && <span className="badge">Check failed</span>}
         {connection === "not_connected" && <span className="badge">Not connected</span>}
+        {connection === "none" && <span className="badge">Not set up</span>}
       </div>
       <p className="hint">
         The bot you ask questions and send notes to from Telegram.{" "}
@@ -222,11 +225,7 @@ export function TelegramCard({ onDone, onError }: { onDone: (message: string) =>
 
       {bot.configured && (
         <>
-          <div className="attention-actions">
-            {drifted && <button className="btn btn-primary" type="button" disabled={busy || !r.public_url} onClick={() => void connect()}>Reconnect</button>}
-            {bot.connected
-              ? <button className="btn btn-secondary" type="button" disabled={busy} onClick={() => void disconnect()}>Disconnect</button>
-              : <button className="btn btn-primary" type="button" disabled={busy || !r.public_url} onClick={() => void connect()}>Connect</button>}
+          <div className="tick-row">
             <label className="checkbox-label">
               <input type="checkbox" checked={bot.enabled} disabled={busy} onChange={(e) => void toggle({ enabled: e.target.checked })} />
               Answer messages
@@ -235,6 +234,12 @@ export function TelegramCard({ onDone, onError }: { onDone: (message: string) =>
               <input type="checkbox" checked={bot.notify} disabled={busy} onChange={(e) => void toggle({ notify: e.target.checked })} />
               Tell me about problems
             </label>
+          </div>
+          <div className="attention-actions">
+            {drifted && <button className="btn btn-primary" type="button" disabled={busy || !r.public_url} onClick={() => void connect()}>Reconnect</button>}
+            {bot.connected
+              ? <button className="btn btn-secondary" type="button" disabled={busy} onClick={() => void disconnect()}>Disconnect</button>
+              : <button className="btn btn-primary" type="button" disabled={busy || !r.public_url} onClick={() => void connect()}>Connect</button>}
             <button className="btn btn-secondary" type="button" disabled={busy || !bot.connected || !ownConfirmed} onClick={() => void test()}>Send me a test</button>
             {confirmForget ? (
               <>
@@ -255,7 +260,9 @@ export function TelegramCard({ onDone, onError }: { onDone: (message: string) =>
             <button className="btn btn-secondary" type="button" disabled={busy || !bot.connected || !bot.enabled || !bot.bot_username} onClick={() => void newLink()}>
               {link ? "New link" : "Link my Telegram"}
             </button>
-            {link && <a href={link} target="_blank" rel="noopener noreferrer">Open the link in Telegram</a>}
+            {link && !used && (Date.parse(link.until) > now
+              ? <a href={link.url} target="_blank" rel="noopener noreferrer">Open the link in Telegram</a>
+              : <span className="muted small" role="status">The link has run out. If you did not use it, press New link.</span>)}
           </div>
           {listed.length === 0 && <div className="empty-note">No chats yet.</div>}
           {listed.length > 0 && (

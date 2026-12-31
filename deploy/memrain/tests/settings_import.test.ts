@@ -19,6 +19,8 @@ import { join } from "node:path";
 import { Storage } from "../src/core/storage.ts";
 import type { Engine } from "../src/core/engine/interface.ts";
 import { importEnv, projectCutover } from "../src/core/settings-import.ts";
+import { registerSource } from "../src/core/sources.ts";
+import { loadRuntimeRows } from "../src/core/settings-effective.ts";
 import { listSettingsAudit } from "../src/core/settings-write.ts";
 import { putRuntimeConfigRow } from "./helpers/runtime-config-row.ts";
 
@@ -66,6 +68,32 @@ const ENV = {
 };
 
 describe("importEnv", () => {
+  it("a dry run refuses a place for pages about people that the write would refuse", async () => {
+    expect((await importEnv(engine, { MEMRAIN_PEOPLE_SYNTH_SOURCE: "nowhere" }, { apply: false, who: "op" })).invalid).toEqual(["MEMRAIN_PEOPLE_SYNTH_SOURCE"]);
+  });
+
+  // Value: protects=one old value that no longer works does not keep the other settings from being imported, and the report
+  // says what is wrong with it; fails_when=the check comes before "nothing changes here", or the reason is dropped;
+  // why_new=the case above covers a value that would be written; seam=none
+  it("a stored place for pages about people that stopped working is named with its reason and does not stop the rest", async () => {
+    const KEY = "MEMRAIN_PEOPLE_SYNTH_SOURCE";
+    await registerSource(engine, { id: "old-people", kind: "vault", pathPrefix: "/old-people/" });
+    await engine.query(`UPDATE sources SET owner_only = true WHERE id = 'old-people'`);
+    expect((await importEnv(engine, { [KEY]: "old-people" }, { apply: true, who: "op" })).ok).toBe(true);
+    await engine.query(`UPDATE sources SET archived = true WHERE id = 'old-people'`);
+    const env = { [KEY]: "old-people", MEMRAIN_RERANK: "1" };
+    const dry = await importEnv(engine, env, { apply: false, who: "op" });
+    expect(dry).toMatchObject({ ok: true, applied: false, invalid: [], skippedEqual: [KEY], imported: [{ key: "MEMRAIN_RERANK", value: "1" }] });
+    expect(dry.problems[KEY]).toContain('"old-people" is archived');
+    expect((await loadRuntimeRows(engine)).map((r) => r.key)).toEqual([KEY]);
+    expect(await importEnv(engine, env, { apply: true, who: "op" })).toMatchObject({ ok: true, applied: true });
+    // A value that would be written is still refused, and the report says why.
+    const bad = await importEnv(engine, { [KEY]: "nowhere", MEMRAIN_RERANK_WINDOW: "lots" }, { apply: true, overwrite: true, who: "op" });
+    expect(bad).toMatchObject({ ok: false, applied: false, invalid: ["MEMRAIN_PEOPLE_SYNTH_SOURCE", "MEMRAIN_RERANK_WINDOW"] });
+    expect(bad.problems[KEY]).toContain('no source "nowhere"');
+    expect(bad.problems["MEMRAIN_RERANK_WINDOW"]).toBeTruthy();
+  });
+
   it("a dry run refuses a value the write would refuse (too long), so it never promises an import --apply fails", async () => {
     const r = await importEnv(engine, { MEMRAIN_MCP_INSTRUCTIONS: "x".repeat(5000) }, { apply: false, who: "op" });
     expect(r.ok).toBe(false);

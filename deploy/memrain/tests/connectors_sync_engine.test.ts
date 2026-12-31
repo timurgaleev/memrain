@@ -8,8 +8,11 @@
  */
 import { describe, expect, it, spyOn } from "bun:test";
 import { storageEngines } from "./helpers/storage-engines.ts";
-import { getPage, putPage } from "../src/core/pages.ts";
+import { appendPage, deletePage, getPage, putPage } from "../src/core/pages.ts";
+import { EDITED_PAGE_REFUSAL } from "../src/core/file-extract.ts";
+import { dispatchTool } from "../src/mcp/dispatch.ts";
 import * as links from "../src/core/links.ts";
+import * as cutText from "../src/core/cut-text.ts";
 import * as pageIndex from "../src/core/page-index.ts";
 import { pageSourcePath } from "../src/core/page-index.ts";
 import { accountRef } from "../src/core/connectors/model.ts";
@@ -658,10 +661,220 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const parent = await getPage(db.storage, "test/acct/m");
       for (const s of gone) expect(parent?.markdown_body).not.toContain(s);
 
+      // The parts come back; a person edits one, and an app copies the header of another onto a page of its own.
+      const whole = Array.from({ length: 12 }, (_, i) => line(i)).join("");
+      await runConnectorSync(db.storage, acct, { ...deps, adapter: long("3", whole) });
+      expect(await parts()).toEqual(before);
+      const [edited, copied] = gone as [string, string];
+      const header = (await getPage(db.storage, edited))!.compiled_truth as Record<string, unknown>;
+      await putPage(db.storage, { slug: edited, markdown_body: "Edited by hand.", compiled_truth: header, source_id: "conn-meet", written_by: "person" });
+      await deletePage(db.storage, copied, "person", "conn-meet");
+      await putPage(db.storage, { slug: copied, markdown_body: "Another page.", compiled_truth: { ...header, part: 4 }, source_id: "conn-meet", written_by: "app" });
+      await runConnectorSync(db.storage, acct, { ...deps, adapter: long("4", Array.from({ length: 4 }, (_, i) => line(i)).join("")) });
+      expect(await parts()).toEqual([...after, edited, copied].sort());
+      expect((await getPage(db.storage, edited))?.markdown_body).toBe("Edited by hand.");
+      expect((await getPage(db.storage, copied))?.markdown_body).toBe("Another page.");
+      await e.query(`DELETE FROM pages WHERE slug = ANY($1::text[])`, [[edited, copied]]);
+
       // Shrunk below one part: the item is a single page and no part is left.
-      await runConnectorSync(db.storage, acct, { ...deps, adapter: long("3", "Short now.") });
+      await runConnectorSync(db.storage, acct, { ...deps, adapter: long("5", "Short now.") });
       expect(await parts()).toEqual([]);
       expect((await getPage(db.storage, "test/acct/m"))?.markdown_body).toContain("Short now.");
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a long document whose new version has a blank stretch as long as a part; fails_when=the blank part is
+  // refused and the page stays a mix of the old and the new text, or a document that came back wholly blank wipes it.
+  it("writes a blank part of a document with text, and never a document that is blank as a whole", async () => {
+    const db = await open();
+    try {
+      await setup(db.storage);
+      const e = db.storage.engine();
+      const doc = (version: string, body: string): SyncAdapter => ({
+        streams: () => [STREAM],
+        page: async () => ({ ok: true, items: [{ externalId: "m", version, slug: "test/acct/m", type: "note", title: "M", body, truth: { origin: "connector" } }], checkpoint: "c1", done: true }),
+      });
+      const deps = { ...harness([]).deps, maxPartBytes: 64 };
+      const sync = (version: string, body: string) => runConnectorSync(db.storage, account(), { ...deps, adapter: doc(version, body) });
+      const text = async () => (await e.query<{ markdown_body: string }>(
+        `SELECT markdown_body FROM pages WHERE compiled_truth->>'part_of' = 'test/acct/m' AND deleted_at IS NULL ORDER BY slug`)).rows.map(r => r.markdown_body).join("");
+      const first = `${"a".repeat(64)}${"b".repeat(64)}old tail`;
+      expect((await sync("1", first)).status).toBe("success");
+      expect(await text()).toBe(first);
+
+      const second = `${"c".repeat(64)}${"\n".repeat(64)}${"d".repeat(64)}`;
+      expect((await sync("2", second)).status).toBe("success");
+      expect(await text()).toBe(second);
+
+      const contents = (await getPage(db.storage, "test/acct/m"))?.markdown_body;
+      for (const blank of [" ", " ".repeat(200)]) {
+        expect((await sync(`blank-${blank.length}`, blank)).counts.items_failed).toBe(1);
+        expect((await getPage(db.storage, "test/acct/m"))?.markdown_body).toBe(contents!);
+        expect(await text()).toBe(second);
+      }
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a complete text a person saves while a cut one is being imported; fails_when=the cut text is judged before
+  // the write's own transaction, so the save fits between the two; why_new=only a text stored before the check was tested.
+  it("never writes a cut text over a complete one saved during its check, as one page or in parts", async () => {
+    const db = await open();
+    try {
+      await setup(db.storage);
+      const full = "The complete text a person saved. ".repeat(40);
+      const check = cutText.assertImportFits;
+      for (const [id, maxPartBytes] of [["whole", 4096], ["split", 64]] as const) {
+        const slug = `test/acct/${id}`;
+        let checked!: () => void;
+        // Waits outside the import, as another request does.
+        const saved = new Promise<void>((go) => { checked = go; }).then(() => putPage(db.storage, { slug, title: "Doc", markdown_body: full, source_id: SOURCE, written_by: "operator" }));
+        const spy = spyOn(cutText, "assertImportFits").mockImplementation(async (...args) => {
+          await check(...args);
+          checked();
+          await Promise.race([saved, Bun.sleep(300)]);
+        });
+        const cut = (version: string): SyncAdapter => ({
+          streams: () => [STREAM],
+          page: async () => ({ ok: true, items: [{ externalId: id, version, slug, type: "connector-file", title: "Doc", body: "only the first part ".repeat(10), truth: { truncated: true } }], checkpoint: "c1", done: true }),
+        });
+        const sync = (version: string) => runConnectorSync(db.storage, account(), { ...harness([]).deps, maxPartBytes, adapter: cut(version) });
+        try { await sync("1"); } finally { spy.mockRestore(); }
+        await saved;
+        expect((await getPage(db.storage, slug))?.markdown_body).toBe(full);
+        // The next cut version meets the complete text, also where parts of the first one are still there.
+        expect((await sync("2")).counts.items_failed).toBe(1);
+        expect((await getPage(db.storage, slug))?.markdown_body).toBe(full);
+      }
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a page a person keeps at an address a long document would give one of its parts; fails_when=an import, cut or
+  // complete, writes its part over that page, or writes half of itself before it stops; why_new=no test put a page there first.
+  it("never writes a part of a document over a page that is not its own, and says which page is in the way", async () => {
+    const db = await open();
+    try {
+      await setup(db.storage);
+      const own = "A note a person keeps here.";
+      const doc = (slug: string, version: string, body: string, truncated: boolean): SyncAdapter => ({
+        streams: () => [STREAM],
+        page: async () => ({ ok: true, items: [{ externalId: slug, version, slug, type: "connector-file", title: "Doc", body, truth: truncated ? { truncated: true } : {} }], checkpoint: `c${version}`, done: true }),
+      });
+      const text = (word: string) => `${word} `.repeat(30);
+      for (const truncated of [true, false]) {
+        const slug = `test/acct/doc-${truncated}`;
+        const taken = `${slug}/part-002`;
+        const sync = (version: string, word: string) => runConnectorSync(db.storage, account(), { ...harness([]).deps, maxPartBytes: 64, adapter: doc(slug, version, text(word), truncated) });
+        await putPage(db.storage, { slug: taken, title: "Note", markdown_body: own, source_id: SOURCE, written_by: "operator" });
+        // Held at once, so the listing goes on; nothing of the document is there yet.
+        expect((await sync("1", "one")).counts).toMatchObject({ items_failed: 1, items_held: 1 });
+        expect((await getPage(db.storage, taken))?.markdown_body).toBe(own);
+        expect(await getPage(db.storage, `${slug}/part-001`)).toBeNull();
+        expect(await getPage(db.storage, slug)).toBeNull();
+        const held = await db.storage.engine().query<{ last_error: string }>(`SELECT last_error FROM connector_items WHERE external_id = $1`, [slug]);
+        expect(held.rows[0]!.last_error).toStartWith(`Another page is saved at “${taken}”`);
+        // The page is out of the way: the document is read again, and from then on that part is its own, also after a person
+        // edited it. A document stored only in part waits then, but not for the address.
+        await deletePage(db.storage, taken, "operator", SOURCE);
+        expect((await sync("2", "two")).counts).toMatchObject({ items_failed: 0 });
+        expect((await getPage(db.storage, taken))?.markdown_body).toContain("two");
+        await putPage(db.storage, { slug: taken, markdown_body: "edited by hand", compiled_truth: {}, source_id: SOURCE, written_by: "operator" });
+        expect((await sync("3", truncated ? "three" : "3")).counts).toMatchObject({ items_failed: truncated ? 1 : 0 });
+        if (truncated) expect((await db.storage.engine().query(`SELECT last_error FROM connector_items WHERE external_id = $1`, [slug])).rows).toEqual([{ last_error: `${EDITED_PAGE_REFUSAL} The page is “${taken}”.` }]);
+      }
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=what a person wrote on a page or a part of a document the connector stored only in part; fails_when=the next
+  // revision, whole or cut, is written over it, or a page nobody edited, or a whole one, stays behind; seam=none
+  it("keeps an edited page of a document stored in part when the document changes", async () => {
+    const db = await open();
+    try {
+      await setup(db.storage);
+      const EDIT = "What a person added.";
+      const body = (word: string) => `${word} `.repeat(30).trim();
+      const run = async (slug: string, version: string, text: string, cut: boolean, maxPartBytes = 4096) => {
+        const adapter: SyncAdapter = {
+          streams: () => [STREAM],
+          page: async () => ({ ok: true, items: [{ externalId: slug, version, slug, type: "connector-file", title: "Doc", body: text, truth: { service: "drive", ...(cut ? { truncated: true } : {}) } }], checkpoint: `c${version}`, done: true }),
+        };
+        return (await runConnectorSync(db.storage, account(), { ...harness([]).deps, maxPartBytes, adapter })).counts;
+      };
+      const text = async (slug: string) => (await getPage(db.storage, slug))?.markdown_body;
+      const error = async (id: string) => (await db.storage.engine().query<{ last_error: string }>(`SELECT last_error FROM connector_items WHERE external_id = $1`, [id])).rows[0]!.last_error;
+
+      for (const next of [true, false]) {
+        const slug = `test/acct/part-${next}`;
+        await run(slug, "1", body("one"), true);
+        // Memrain's own table is no edit, and stays.
+        const take = await dispatchTool(db.storage, { name: "takes_add", arguments: { slug, expected_version: 1, claim: "An added note", kind: "take", holder: "world" } });
+        expect(take.isError, take.content[0]!.text).toBeFalsy();
+        expect(await run(slug, "2", body("second"), true)).toMatchObject({ items_failed: 0, pages_written: 1 });
+        expect(await text(slug)).toContain("An added note");
+        await appendPage(db.storage, { slug, content: EDIT, source_id: SOURCE, written_by: "owner" });
+        const edited = await text(slug);
+        expect(await run(slug, "3", body("the third"), next)).toMatchObject({ items_failed: 1, items_held: 1, pages_written: 0 });
+        expect(await text(slug)).toBe(edited!);
+        expect(await error(slug)).toBe(EDITED_PAGE_REFUSAL);
+        // The way out the message names.
+        await deletePage(db.storage, slug, "owner", SOURCE);
+        expect(await run(slug, "4", body("the fourth"), next)).toMatchObject({ items_failed: 0 });
+        expect(await text(slug)).toStartWith(body("the fourth"));
+      }
+
+      const whole = "test/acct/whole";
+      await run(whole, "1", body("one"), false);
+      await appendPage(db.storage, { slug: whole, content: EDIT, source_id: SOURCE, written_by: "owner" });
+      expect(await run(whole, "2", body("second"), false)).toMatchObject({ items_failed: 0 });
+      expect(await text(whole)).toBe(body("second"));
+
+      const long = "test/acct/long"; const part = `${long}/part-002`;
+      await run(long, "1", body("one"), true, 64);
+      expect(await run(long, "2", body("two"), true, 64)).toMatchObject({ items_failed: 0 });
+      await appendPage(db.storage, { slug: part, content: EDIT, source_id: SOURCE, written_by: "owner" });
+      const contents = await text(long);
+      expect(await run(long, "3", body("the third"), false, 64)).toMatchObject({ items_failed: 1, items_held: 1, pages_written: 0 });
+      expect(await error(long)).toBe(`${EDITED_PAGE_REFUSAL} The page is “${part}”.`);
+      expect([await text(long), (await text(part))?.includes(EDIT)]).toEqual([contents!, true]);
+      await deletePage(db.storage, part, "owner", SOURCE);
+      expect(await run(long, "4", body("the fourth"), false, 64)).toMatchObject({ items_failed: 0 });
+      expect(await text(part)).toContain("fourth");
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a page saved at a part's address while the document is being written; fails_when=the address is looked at only
+  // before the writes; why_new=the check before the write is not enough on its own.
+  it("sees a page saved at a part's address while the document is being written", async () => {
+    const db = await open();
+    try {
+      await setup(db.storage);
+      const slug = "test/acct/late";
+      const taken = `${slug}/part-002`;
+      const h = harness([]);
+      const first = await runConnectorSync(db.storage, account(), {
+        ...h.deps, maxPartBytes: 64,
+        // The first part is being made searchable: the second is not written yet.
+        embedFn: async (t: string) => {
+          if (await getPage(db.storage, taken) === null) await putPage(db.storage, { slug: taken, markdown_body: "saved meanwhile", source_id: SOURCE, written_by: "operator" });
+          return deterministicEmbed(t);
+        },
+        adapter: { streams: () => [STREAM], page: async () => ({ ok: true, items: [{ externalId: "late", version: "1", slug, type: "note", title: "Doc", body: "some words ".repeat(20) }], checkpoint: "c1", done: true }) },
+      });
+      expect(first.counts).toMatchObject({ items_failed: 1, items_held: 1 });
+      expect((await getPage(db.storage, taken))?.markdown_body).toBe("saved meanwhile");
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=one person's pages in the way of several documents; fails_when=their refusals read as the source being down,
+  // so the listing never gets past them; why_new=only read failures were counted as an outage.
+  it("holds several documents whose addresses are taken and still moves on", async () => {
+    const db = await open();
+    try {
+      await setup(db.storage);
+      const items = Array.from({ length: 6 }, (_, i) => ({ externalId: `x${i}`, version: "1", slug: `test/acct/x${i}`, type: "note", title: "Doc", body: "some words ".repeat(20) }));
+      for (const i of items) await putPage(db.storage, { slug: `${i.slug}/part-001`, markdown_body: "a person's page", source_id: SOURCE, written_by: "operator" });
+      const r = await runConnectorSync(db.storage, account(), { ...harness([]).deps, maxPartBytes: 64, adapter: { streams: () => [STREAM], page: async () => ({ ok: true, items, checkpoint: "past", done: true }) } });
+      expect(r.counts).toMatchObject({ items_failed: 6, items_held: 6 });
+      expect(await readCursor(db.storage.engine(), ACCOUNT_ID, STREAM)).toBe("past");
     } finally { await db.close(); }
   });
 

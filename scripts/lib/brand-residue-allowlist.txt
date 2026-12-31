@@ -21,7 +21,7 @@ AGENTS.md|COMPAT-DOC|10|compatibility paragraph: legacy names kept on purpose
 ARCHITECTURE.md|COMPAT-DOC|1|the legacy compose network alias
 CHANGELOG.md|HISTORY|810|release history from before the rename (memex-v* sections)
 CLAUDE.md|COMPAT-DOC|11|compatibility paragraph and the memex-v* archive tags
-UPGRADING.md|COMPAT-DOC|39|the upgrade guide for installs from before the rename
+UPGRADING.md|COMPAT-DOC|40|the upgrade guide for installs from before the rename
 deploy/cloudflared/docs/OPERATIONS.md|COMPAT-DOC|2|tunnel origins through the legacy network alias
 deploy/cloudflared/docs/README.md|COMPAT-DOC|1|tunnel origins through the legacy network alias
 deploy/deploy.sh|COMPAT|9|legacy overlay and secrets-file preflights, MEMEX_ fallbacks
@@ -32,6 +32,7 @@ deploy/memrain/docs/ARCHITECTURE.md|COMPAT-DOC|3|legacy config dir and yml fallb
 deploy/memrain/entrypoint.sh|COMPAT|5|MEMEX_ fallbacks and the legacy config path warning
 deploy/memrain/package.json|COMPAT|1|the memex bin alias (removed in 1.1.0)
 deploy/memrain/src/cli-alias.ts|COMPAT|1|the memex command alias
+deploy/memrain/src/commands/apply-migrations.ts|COMPAT|4|the undo of 278 and 279 refuses while the environment holds the setting under either prefix
 deploy/memrain/src/commands/config.ts|COMPAT|7|config keys under either prefix
 deploy/memrain/src/commands/doctor.ts|COMPAT|6|legacy env, config dir and runtime_config warnings
 deploy/memrain/src/core/advisor/collectors.ts|COMPAT|1|names the legacy internal-token secret in a fix hint
@@ -46,7 +47,7 @@ deploy/memrain/src/core/facts-fence.ts|COMPAT|5|legacy facts fence markers
 deploy/memrain/src/core/facts-reconcile.ts|COMPAT|2|mixed-brand fence guard
 deploy/memrain/src/core/fence-shared.ts|COMPAT|3|fence brands
 deploy/memrain/src/core/migrations-down/120_memrain_rename.down.sql|COMPAT|1|re-points the trigger to the legacy function
-deploy/memrain/src/core/migrations-down/279_fireflies_reading_choice.down.sql|COMPAT|1|refuses to run while the setting is stored under either prefix
+deploy/memrain/src/core/migrations-down/279_fireflies_reading_choice.down.sql|COMPAT|4|refuses to run while the setting is stored under either prefix
 deploy/memrain/src/core/migrations/001_initial.sql|HISTORY|1|applied migration; its text never changes
 deploy/memrain/src/core/migrations/002_entities.sql|HISTORY|1|applied migration; its text never changes
 deploy/memrain/src/core/migrations/003_cycle_snapshots.sql|HISTORY|1|applied migration; its text never changes
@@ -101,7 +102,7 @@ deploy/memrain/src/core/migrations/112_fact_withdrawals.sql|HISTORY|9|applied mi
 deploy/memrain/src/core/migrations/113_sources_kind_github.sql|HISTORY|2|applied migration; its text never changes
 deploy/memrain/src/core/migrations/116_fact_withdrawn_trigger_search_path.sql|HISTORY|4|applied migration; its text never changes
 deploy/memrain/src/core/migrations/120_memrain_rename.sql|HISTORY|3|applied migration; its text never changes
-deploy/memrain/src/core/runtime-config.ts|COMPAT|16|runtime_config rows under either prefix
+deploy/memrain/src/core/runtime-config.ts|COMPAT|17|runtime_config rows under either prefix
 deploy/memrain/src/core/settings-boot.ts|COMPAT|1|safe boot reads stored settings under either prefix
 deploy/memrain/src/core/settings-effective.ts|COMPAT|5|reads settings under either env prefix and the legacy default secret prefix
 deploy/memrain/src/core/settings-write.ts|COMPAT|1|a settings change finds the legacy-prefixed runtime_config row too
@@ -390,7 +391,7 @@ deploy/memrain/tests/runtime_config_overlay.test.ts|COMPAT-TEST|44|covers legacy
 deploy/memrain/tests/runtime_config_write.test.ts|COMPAT-TEST|57|covers legacy names or legacy data (may also carry incidental pre-rename test strings)
 deploy/memrain/tests/admin_settings_api.test.ts|COMPAT-TEST|2|covers legacy-prefixed runtime_config rows in the settings API
 deploy/memrain/tests/admin_spa_settings.test.ts|COMPAT-TEST|1|covers the legacy default secret prefix shown as a secret's source
-deploy/memrain/tests/settings_boot.test.ts|COMPAT-TEST|3|clears the legacy env prefix between safe-boot cases
+deploy/memrain/tests/settings_boot.test.ts|COMPAT-TEST|4|clears the legacy env prefix between safe-boot cases
 deploy/memrain/tests/settings_effective.test.ts|COMPAT-TEST|4|covers the legacy env prefix, legacy rows and the legacy default secret prefix
 deploy/memrain/tests/settings_import.test.ts|COMPAT-TEST|6|covers legacy-prefixed rows met by the import
 deploy/memrain/tests/settings_registry.test.ts|COMPAT-TEST|1|covers lookup through the legacy env-prefix alias
@@ -549,8 +550,13 @@ deploy/memrain/src/core/neutralize-outside-text.ts|COMPAT|1|legacy fence markers
 deploy/memrain/tests/neutralize_outside_text.test.ts|COMPAT-TEST|2|covers legacy names or legacy data (may also carry incidental pre-rename test strings)
 deploy/memrain/tests/outside_text_rerender.test.ts|COMPAT-TEST|2|covers legacy names or legacy data (may also carry incidental pre-rename test strings)
 deploy/memrain/tests/fence_location.test.ts|COMPAT-TEST|2|Quoted legacy fence markers must not override a real fence.
+deploy/memrain/tests/longmemeval_cli.test.ts|COMPAT-TEST|1|clears both the MEMRAIN_ and the legacy MEMEX_ daily limit before each case
 deploy/memrain/src/core/migrations/146_function_search_path.sql|COMPAT|2|Pins search paths on the two retained legacy SQL functions.
 deploy/memrain/src/core/migrations-down/146_function_search_path.down.sql|COMPAT|3|Restores the exact prior search paths of retained legacy SQL functions.
+deploy/memrain/src/core/migrations-down/278_telegram_reading_choice.down.sql|COMPAT|4|refuses to run while the setting is stored under either prefix
 deploy/memrain/tests/migration_146_search_path.test.ts|COMPAT-TEST|4|Verifies both legacy and current SQL functions, including rollback and shadow tables.
+deploy/memrain/tests/migration_278_telegram_reading_choice.test.ts|COMPAT-TEST|3|the undo refuses while the setting is stored under either prefix
+deploy/memrain/tests/migration_279_fireflies_reading_choice.test.ts|COMPAT-TEST|1|the undo refuses while the setting is stored under either prefix
 deploy/memrain/tests/outside_text_provenance.test.ts|COMPAT-TEST|1|Preserves carried fences and CRLF bytes for both marker brands.
+deploy/memrain/tests/spend_daily_cap.test.ts|COMPAT-TEST|4|the daily limit is read under its legacy name too
 deploy/memrain/src/core/rechunk-plan.ts|COMPAT|1|Pins both supported environment prefixes in reviewed rechunk settings.

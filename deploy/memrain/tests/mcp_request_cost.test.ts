@@ -1,11 +1,11 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import { indexPageIntoSearch } from "../src/core/page-index.ts";
 import { dispatchTool, type DispatchOptions } from "../src/mcp/dispatch.ts";
 import { setSpendLedgerEngine, trackedInvoke } from "../src/core/budget.ts";
 import { deterministicEmbed } from "./det-embed.ts";
 import { withRequestCost } from "../src/core/request-cost.ts";
-import type { Engine } from "../src/core/engine/interface.ts";
+import { stubLedger } from "./helpers/stub-ledger.ts";
 
 describe("request-local MCP cost", () => {
   let db: Awaited<ReturnType<ReturnType<typeof storageEngines>[number]["open"]>>;
@@ -15,6 +15,7 @@ describe("request-local MCP cost", () => {
       embedFn: async text => deterministicEmbed(text),
     });
   });
+  beforeEach(() => setSpendLedgerEngine(db.storage.engine()));
   afterAll(async () => { setSpendLedgerEngine(null); await db.close(); });
   async function search(q: string, embedQuery: DispatchOptions["embedQuery"], extra: DispatchOptions = {}) {
     const result = await dispatchTool(db.storage, { name: "search", arguments: { q, explain: true } }, { embedQuery, ...extra });
@@ -27,8 +28,7 @@ describe("request-local MCP cost", () => {
       meter.report({ inputTokens: tokens, outputTokens: 0 });
       return deterministicEmbed(q);
     });
-  it("counts actual calls without a ledger and isolates parallel requests", async () => {
-    setSpendLedgerEngine(null);
+  it("counts actual calls and isolates parallel requests", async () => {
     const results = await Promise.all([100, 500].map(tokens => search(`forest ${tokens}`, q => paid(q, tokens))));
     for (const [i, tokens] of [100, 500].entries()) {
       expect(results[i]!._meta?.cost).toEqual({ calls: 1, known_usd: (tokens / 1e6) * 0.02, unknown_calls: 0, usd: (tokens / 1e6) * 0.02 });
@@ -42,12 +42,10 @@ describe("request-local MCP cost", () => {
     }));
     expect(timed._meta?.cost).toEqual({ calls: 1, known_usd: 0, unknown_calls: 1, usd: null });
   });
-  it("retains exact reported cost when the durable ledger fails", async () => {
-    setSpendLedgerEngine({ kind: "pglite", query: async () => { throw new Error("fixture ledger unavailable"); } } as unknown as Engine);
-    try {
-      const result = await search("ledger failure forest", q => paid(q, 250));
-      expect(result._meta?.cost).toEqual({ calls: 1, known_usd: (250 / 1e6) * 0.02, unknown_calls: 0, usd: (250 / 1e6) * 0.02 });
-    } finally { setSpendLedgerEngine(null); }
+  it("retains exact reported cost when the call cannot be booked afterwards", async () => {
+    setSpendLedgerEngine(stubLedger({ failing: true }));
+    const result = await search("ledger failure forest", q => paid(q, 250));
+    expect(result._meta?.cost).toEqual({ calls: 1, known_usd: (250 / 1e6) * 0.02, unknown_calls: 0, usd: (250 / 1e6) * 0.02 });
   });
   it("keeps an in-flight call unknown in the returned snapshot after later settlement", async () => {
     const entered = Promise.withResolvers<void>();

@@ -309,7 +309,7 @@ export async function relationalRecallLlm(
   let parsed: RelationalQuery | null;
   let chain: { anchor: string; hops: ChainHop[] } | null = null;
   try {
-    const call = await budget.track(() => callWithTruncationRetry(
+    const call = await budget.track(hold, () => callWithTruncationRetry(
       "relational-llm",
       maxTokens,
       (cap) => sonnetFn({ system: EXTRACT_SYSTEM_PROMPT, user, maxTokens: cap, temperature: 0 }),

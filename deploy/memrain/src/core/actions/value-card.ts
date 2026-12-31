@@ -9,6 +9,7 @@
  * whole-brain views for the owner. Nothing here calls a model.
  */
 import type { Engine } from "../engine/interface.ts";
+import { MADE } from "../spend-report.ts";
 import { ledgerTotals, type LedgerTotals } from "./ledger.ts";
 
 export const VALUE_WINDOW_DAYS = 30;
@@ -82,9 +83,11 @@ export async function buildValueCard(engine: Engine, now = new Date()): Promise<
     }],
     ["model_spend", async () => {
       // scope: operator-only whole-brain counts for the owner's value card (host CLI, admin)
-      const r = await one<{ cents: string; calls: number }>(
-        `SELECT COALESCE(sum(spend_cents), 0)::text AS cents, count(*)::int AS calls FROM mcp_spend_log WHERE created_at >= $1::timestamptz`, [sinceIso]);
-      return { usd: Math.round(Number(r.cents)) / 100, calls: r.calls };
+      const r = await one<{ cents: string; calls: number; unknown: number }>(
+        `SELECT COALESCE(sum(spend_cents), 0)::text AS cents, count(*)::int AS calls,
+                count(*) FILTER (WHERE spend_cents IS NULL OR cost_incomplete OR (spend_cents = 0 AND input_tokens IS NULL))::int AS unknown
+           FROM mcp_spend_log WHERE created_at >= $1::timestamptz AND ${MADE}`, [sinceIso]);
+      return { usd: Math.round(Number(r.cents)) / 100, calls: r.calls, unknown_calls: r.unknown };
     }],
   ];
   const rows: ValueRow[] = [];
@@ -115,7 +118,7 @@ export function renderValueCard(card: ValueCard): string {
         for (const c of v.money as LedgerTotals["money"]) out.push(`  ${c.currency}: spent ${JSON.stringify(c.spent)}, saved ${JSON.stringify(c.saved)}`);
         break;
       }
-      case "model_spend": out.push(`${r.label}: $${(v.usd as number).toFixed(2)} over ${v.calls} calls`); break;
+      case "model_spend": out.push(`${r.label}: $${(v.usd as number).toFixed(2)} over ${v.calls} calls${(v.unknown_calls as number) > 0 ? `, ${v.unknown_calls} with no known cost` : ""}`); break;
     }
   }
   return out.join("\n");

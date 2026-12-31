@@ -81,9 +81,10 @@ When you untick a repository later, choose whether its pages stay or are removed
 Each picked repository's issues and pull requests, newest change last. The
 first sync of a large repository is spread over several runs, and each run first
 reads what was opened or changed since the run before. After that, a
-run asks only for what changed since the last one, and a repository with no
-change costs nothing: GitHub answers `304 Not Modified`, which does not count
-against the token's limit.
+run asks for what changed since the last one. A repository with no change
+answers `304 Not Modified`, which does not count against the token's limit.
+About once a week Memrain also checks the full list for items that moved or
+disappeared.
 
 Pages are named `github/<account>/<owner>/<repo>/issues/<n>` and
 `…/pulls/<n>`, where `<account>` is a short code for your GitHub login, so

@@ -497,7 +497,7 @@ function OwnAppSettings({ provider: p, client, onDone, onError }: {
         {p.callback_uri ? (
           <div className="own-app-callback">
             <span className="field-label">
-              {p.id === "microsoft" ? "Register this redirect URI in the app, as a Web platform" : "Register this redirect URL in the app"}
+              {p.id === "microsoft" ? "Paste this address into the Microsoft app, under Web" : "Paste this address into the app as its redirect URL"}
             </span>
             <CopyField value={p.callback_uri} label={`Callback URL for ${name}`} />
           </div>

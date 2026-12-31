@@ -18,18 +18,19 @@ Your notes, decisions, mail, meetings and code, searchable from Claude, ChatGPT,
 
 **Memrain Lite is one person's memory for their AI agents.** It is free and
 open source (MIT) and runs in your own AWS account, so you pay only your AWS
-bill: about $52 a month for the server and database, plus embedding calls and,
-Claude model calls on Bedrock. Every feature that calls a Claude model is off
-until you turn it on, and the background ones wait for a daily cap you set. One
-exception: a brand-new install starts with a $1.00 daily cap, the Ask chat and
-the reply judge switched on (with connected accounts and background tasks), and
-each of these can be switched off in Settings. **To start, follow
+bill: about $52 a month for the server and database, plus embedding and Claude
+model calls on Bedrock. It also runs on your own computer without AWS; search
+then matches words only. A new AWS install starts with a $1.00
+daily AI cap and with the Ask chat, connected accounts, background tasks and the
+reply judge on; you can switch each of them off on the Features page. Search and
+indexing use a paid embedding model. The other features that call a Claude model
+are off until you turn them on, and an upgrade keeps your settings. **To start, follow
 [docs/QUICKSTART.md](./docs/QUICKSTART.md).**
 
 ## Editions
 
 **Memrain Lite** is this repository: MIT, free, for one person, self-hosted in
-your own AWS account. It holds everything Memrain does for one person: pages,
+your own AWS account or on your own computer. It holds everything Memrain does for one person: pages,
 search, facts, synthesis, connectors, the Ask chat, the code index and the
 background workers.
 
@@ -89,10 +90,11 @@ search them. Each result points to the exact page it came from.
   ([docs/DIGEST.md](./docs/DIGEST.md)), and notices when a connector stalls or
   a cap is reached ([docs/NOTIFICATIONS.md](./docs/NOTIFICATIONS.md)).
 - **Background work under caps.** A maintenance cycle and scheduled workers
-  with approvals for what they would write; every paid call is held at its
-  maximum cost before it is sent.
+  with approvals for what they would write. Every paid call with a known price is
+  held at its maximum cost before it is sent.
 - **Secrets stripped on the way in.** API keys, tokens, private keys and
-  database passwords are redacted before anything is stored; the originals
+  database passwords it recognises are redacted before anything is stored, by
+  default; the originals
   are kept encrypted for you alone.
 - **Guarded writes.** Text written as instructions to an AI is held by the
   write gate, odd content is quarantined, and owner-only sources stay hidden
@@ -165,7 +167,7 @@ Every client uses the same `https://<your-host>/mcp` address.
 ## Security and privacy
 
 - **Your data stays in your AWS account.** Notes, index and database live there. Only what an agent retrieves goes to that agent's model; with the default Cloudflare Tunnel, that traffic passes through Cloudflare. No vendor analytics or third-party telemetry; Memrain's own search telemetry, request and spend logs stay in your account.
-- **Secrets are stripped on the way in.** Pasted AWS keys, API tokens, private keys and database passwords are redacted before they are stored or embedded.
+- **Secrets are stripped on the way in.** Pasted AWS keys, API tokens, private keys and database passwords are redacted by default before they are stored or embedded. No pattern set is complete, so rotate a credential that leaked.
 - **Every agent has its own key.** Personal access tokens and OAuth clients you approve with a passkey, each scoped to its sources and tools, each with an optional daily cap, each revocable on its own. Details in [SECURITY.md](./SECURITY.md).
 
 To report a vulnerability, see [SECURITY.md](./SECURITY.md).

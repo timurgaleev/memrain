@@ -17,7 +17,8 @@ import type { JobRow } from "../src/core/jobs/types.ts";
 import type { ConverseFn, ConverseTurnInput } from "../src/core/llm/converse.ts";
 import type { ToolCallRequest, ToolCallResult } from "../src/mcp/dispatch.ts";
 import { AgentClaimLost, INTERRUPTED_TOOL_RESULT, repeatedToolCall, runAgent } from "../src/core/agent/runner.ts";
-import { DailyCapRefusal } from "../src/core/budget.ts";
+import { DailyCapRefusal, jobSpendUsd } from "../src/core/budget.ts";
+import { converseTurn } from "../src/core/llm/converse.ts";
 import { listMessages, listToolExecutions } from "../src/core/subagent_ledger.ts";
 import {
   AGENT_JOB_TIMEOUT_MS,
@@ -282,6 +283,36 @@ describe("runAgent", () => {
     expect(r.stop_reason).toBe("budget_exhausted");
     expect(s.calls).toHaveLength(0);
     expect(r.cost_usd).toBeCloseTo(0.2499, 9);
+  });
+
+  // Value: protects=one job never spends its limit twice; fails_when=a run that died after its call was sent, before the
+  // cost reached the job row, starts again from $0.
+  for (const died of ["after the answer was booked", "while it waited for the answer"]) it(`counts the call of a run that died ${died}`, async () => {
+    const e = storage.engine();
+    const job = await claimNew();
+    let sends = 0;
+    const client = { send: async () => {
+      sends++;
+      return { output: { message: { role: "assistant", content: [{ text: "ok" }] } }, usage: { inputTokens: 200, outputTokens: 3000 }, stopReason: "end_turn" };
+    } };
+    const converse: ConverseFn = (input) => converseTurn({ ...input, client: client as never });
+    // The runner names the job itself: who starts it need not.
+    const run = (j: JobRow, over: object = {}) => runAgent({
+      storage, job: j, task: "t", maxUsd: 0.025, maxTokens: 3000, tools: [], modelId: HAIKU,
+      converse, dispatch: counter().fn, ...ctxFor(j), ...over,
+    });
+    await expect(run(job, { recordUsage: async () => { throw new Error("process died"); } })).rejects.toThrow("process died");
+    expect(await jobCost(job.id)).toBe(0);
+    if (died.startsWith("while")) {
+      await e.query(`DELETE FROM mcp_spend_log`);
+      await e.query(`UPDATE mcp_spend_reservations SET status = 'pending', actual_cents = NULL, settled_at = NULL`);
+    }
+    const spent = await jobSpendUsd(e, job.id, "agent");
+    expect(spent).toBeGreaterThan(0.0125);
+    const again = await run(await reclaim(job));
+    expect(again.stop_reason).toBe("budget_exhausted");
+    expect(again.cost_usd).toBeCloseTo(spent, 6);
+    expect(sends).toBe(1);
   });
 
   it("ends on BudgetExhausted after a call that overran, with its cost on the job", async () => {

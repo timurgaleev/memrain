@@ -5,8 +5,8 @@
  *   - racing calls never hold past a path, daemon or daemon-source day cap,
  *     nor past an in-process run cap;
  *   - a call whose provider reports more than its hold (an estimate error)
- *     books the full actual, counts only the hold against every cap, pauses
- *     its path and is followed by refusals until the operator resumes it;
+ *     books the full actual, which every cap counts, pauses its path and is
+ *     followed by refusals until the operator resumes it;
  *   - a per-call cap, an unpriced model and an unbounded output refuse before
  *     the provider is reached;
  *   - a new paid path refuses while MEMRAIN_DAILY_BUDGET_USD is unset;
@@ -60,7 +60,7 @@ async function race(path: WalletPath, n: number): Promise<{ ok: number; refused:
 
 async function heldOrSpentCents(e: Engine, where: string): Promise<number> {
   const r = await e.query<{ c: string | number }>(
-    `SELECT COALESCE(SUM(spend_cents - COALESCE(overrun_cents, 0)), 0) AS c FROM mcp_spend_log WHERE ${where}`,
+    `SELECT COALESCE(SUM(spend_cents), 0) AS c FROM mcp_spend_log WHERE ${where}`,
   );
   return Number(r.rows[0]!.c);
 }
@@ -108,7 +108,9 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect((refusal.reason as WalletRefusal).scope).toBe("run");
   });
 
-  it("an underestimated call cannot push a capped counter past its cap, and pauses its path", async () => {
+  // Until 2026-12-31 a cap counted only the hold, so the next path could spend the difference once more
+  // while the owner's bill was already over the limit. Now the limits compare what was really charged.
+  it("an underestimated call counts in full against the day, and pauses its path", async () => {
     const path: WalletPath = { role: "under", dayCapUsd: 0.05 };
     let sent = 0;
     await runInWallet(path, () => trackedInvoke(TWO_CENTS, async (m) => {
@@ -121,7 +123,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     )).rows[0]!;
     expect(Number(row.spend_cents)).toBeCloseTo(20, 2);
     expect(Number(row.overrun_cents)).toBeCloseTo(18, 2);
-    expect(await roleDaySpendUsd(e, "under")).toBeCloseTo(0.02, 4);
+    expect(await roleDaySpendUsd(e, "under")).toBeCloseTo(0.2, 4);
     expect((await pausedSpendPaths(e)).map((p) => p.path)).toEqual(["under"]);
 
     const err = await runInWallet(path, () => trackedInvoke(TWO_CENTS, async (m) => {
@@ -134,8 +136,9 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
 
     expect(await resumeSpendPath(e, "under", "operator")).toBe(true);
     expect(await pausedSpendPaths(e)).toEqual([]);
-    await runInWallet(path, () => trackedInvoke(TWO_CENTS, billWorst));
-    expect(await roleDaySpendUsd(e, "under")).toBeCloseTo(0.04, 4);
+    // Resumed, it still has no room today.
+    expect(await runInWallet(path, () => trackedInvoke(TWO_CENTS, billWorst)).catch((x: unknown) => x)).toMatchObject({ scope: "role" });
+    expect(await roleDaySpendUsd(e, "under")).toBeCloseTo(0.2, 4);
   });
 
   it("a pause resolved by another process (admin, CLI) lets this process spend again", async () => {
@@ -162,8 +165,9 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
 
   it("a pause whose write failed is kept and written on the path's next call", async () => {
     let failPauseWrite = true;
-    const flaky = new Proxy(e, {
+    const flaky: Engine = new Proxy(e, {
       get(target, prop, recv) {
+        if (prop === "transaction") return (fn: (tx: Engine) => Promise<unknown>) => target.transaction(() => fn(flaky));
         if (prop === "query") {
           return (sql: string, params?: unknown[]) => {
             if (failPauseWrite && sql.includes("INSERT INTO spend_path_pauses")) {
@@ -187,13 +191,23 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(await resumeSpendPath(e, "flaky-pause", "operator")).toBe(true);
   });
 
-  it("an underestimated call inside a run counts only its hold against the run cap", async () => {
+  // The same change of policy as for the day, for a run.
+  it("an underestimated call inside a run counts in full against the run cap", async () => {
     await runInWallet({ role: "run-under", runCapUsd: 0.05 }, async () => {
       await trackedInvoke(TWO_CENTS, async (m) => m.report({ inputTokens: 0, outputTokens: 400_000 }));
-      // The path is paused now, so the run cannot spend the rest either.
-      const err = await trackedInvoke(TWO_CENTS, billWorst).catch((x: unknown) => x);
-      expect((err as WalletRefusal).scope).toBe("paused");
+      expect(await trackedInvoke(TWO_CENTS, billWorst).catch((x: unknown) => x)).toMatchObject({ scope: "paused" });
+      await resumeSpendPath(e, "run-under", "operator");
+      expect(await trackedInvoke(TWO_CENTS, billWorst).catch((x: unknown) => x)).toMatchObject({ scope: "run" });
     });
+  });
+
+  it("does not run a daemon's path inside another daemon's, whose limit would not see it", async () => {
+    let sent = 0;
+    const nested = runInWallet({ role: "outer", daemon: { name: "first", sourceId: "a", dayCapUsd: 0.02 } }, async () =>
+      runInWallet({ role: "inner", daemon: { name: "second", sourceId: "a", dayCapUsd: 0.05 } }, () =>
+        trackedInvoke(TWO_CENTS, async (m) => { sent++; await billWorst(m); })));
+    await expect(nested).rejects.toThrow("cannot run inside daemon 'first'");
+    expect(sent).toBe(0);
   });
 
   it("refuses a call whose maximum cost is over the per-call cap, before sending it", async () => {
@@ -221,9 +235,8 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(sent).toBe(false);
   });
 
-  it("refuses every paid call under a daily cap when no ledger is open to count it", async () => {
+  it("refuses every paid call when no ledger is open to count it", async () => {
     setSpendLedgerEngine(null);
-    process.env.MEMRAIN_DAILY_BUDGET_USD = "1";
     let sent = 0;
     const err = await trackedInvoke(TWO_CENTS, async (m) => { sent++; m.report({ inputTokens: 1, outputTokens: 1 }); })
       .catch((x: unknown) => x);

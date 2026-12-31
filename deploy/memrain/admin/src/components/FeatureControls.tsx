@@ -4,12 +4,14 @@ import { settingsApi } from "../api-settings.ts";
 import { automationApi } from "../api-automation.ts";
 import { useAsync, useNow, type AsyncState } from "../hooks.ts";
 import { factsLine, factsUnavailable } from "../lib/automation.ts";
+import { sourceName } from "../lib/collections.ts";
+import { tellApart } from "../lib/labels.ts";
 import { InfoTip } from "./InfoTip.tsx";
 import { errorSentence } from "../lib/error-text.ts";
 import { useConfirm, type Ask } from "./Confirm.tsx";
 import { Toast, type ToastSpec } from "./Toast.tsx";
 import { saveSetting } from "./TurnOnSetting.tsx";
-import { lockText, originLabel, plainLabel, type SettingsReport, type SettingView } from "../lib/settings.ts";
+import { afterRestart, lockText, originLabel, plainLabel, unchanged, type SettingsReport, type SettingView } from "../lib/settings.ts";
 import {
   DEFAULT_QUIET,
   LIMIT_KEY,
@@ -315,7 +317,7 @@ export function Control({ row, name, st, waiting = false, beforeOff }: { row: Ro
         {pending}
         {s.locked ? <><span className="setting-state state-value">{now || "Not chosen"}</span><Locked s={s} /></>
           : item.kind === "time"
-            ? <TimeControl key={now} now={now} name={name} busy={busy} disabled={st.busy !== null}
+            ? <TimeControl key={now} now={now} waits={afterRestart(s, now)} name={name} busy={busy} disabled={st.busy !== null}
                 onSave={(v) => void st.save(s, v, `${name} set to ${v}`)} />
             : (
               <ZoneControl key={now} now={now} name={name} busy={busy} disabled={st.busy !== null} offerBrowser={s.key === ZONE_KEY}
@@ -343,7 +345,7 @@ export function Control({ row, name, st, waiting = false, beforeOff }: { row: Ro
       <div className="feature-control">
         {pending}
         {s.locked ? <><span className="setting-state state-value">{now}</span><Locked s={s} /></>
-          : <DaysControl key={now} now={now} max={item.maxDays} name={name} busy={busy} disabled={st.busy !== null}
+          : <DaysControl key={now} now={now} waits={afterRestart(s, now)} max={item.maxDays} name={name} busy={busy} disabled={st.busy !== null}
               onSave={(v) => void st.save(s, v, `${name} set to ${v}`)} />}
       </div>
     );
@@ -357,6 +359,18 @@ export function Control({ row, name, st, waiting = false, beforeOff }: { row: Ro
         {s.locked ? <><span className="setting-state state-value">{now || "None"}</span><Locked s={s} /></>
           : <TextControl key={now} now={now} name={name} placeholder={item.placeholder} busy={busy} disabled={st.busy !== null}
               onSave={(v) => void st.save(s, v === "" ? null : v, v === "" ? `${name} cleared` : `${name} saved`)} />}
+      </div>
+    );
+  }
+
+  if (item.kind === "owner_source") {
+    const now = textValue(s).trim();
+    return (
+      <div className="feature-control">
+        {pending}
+        <OwnerSourceControl now={now} name={name} busy={busy} disabled={s.locked || st.busy !== null}
+          onSave={(v) => void st.save(s, v === "" ? null : v, v === "" ? "No place is chosen for these pages" : `These pages go into ${sourceName(v)}`)} />
+        {s.locked && <Locked s={s} />}
       </div>
     );
   }
@@ -398,31 +412,74 @@ export function TextControl({ id, now, name, placeholder, busy, disabled, onSave
   );
 }
 
+// One of the sources only the owner reads: the server's list, so a name that would not work cannot be picked.
+function OwnerSourceControl({ now, name, busy, disabled, onSave }: { now: string; name: string; busy: boolean; disabled: boolean; onSave: (v: string) => void }) {
+  const list = useAsync(() => automationApi.peopleSources(now), [now]);
+  const ids = list.data?.sources;
+  const nameOf = tellApart((ids ?? []).map((id) => ({ id })), (s) => sourceName(s.id), (s) => s.id);
+  if (!ids) {
+    return list.status === "error"
+      ? <span className="small">Memrain could not read the sources. <button type="button" className="btn-link" onClick={list.reload}>Try again</button></span>
+      : <span className="muted small">{now === "" ? "Loading…" : sourceName(now)}</span>;
+  }
+  const wrong = now !== "" && !ids.includes(now);
+  return (
+    <>
+      {(ids.length > 0 || now !== "") && (
+        <select aria-label={name} value={now} disabled={disabled} aria-invalid={wrong || undefined} onChange={(e) => onSave(e.target.value)}>
+          <option value="">Not chosen</option>
+          {wrong && <option value={now}>{now} (does not work)</option>}
+          {ids.map((id) => <option key={id} value={id}>{nameOf({ id })}</option>)}
+        </select>
+      )}
+      {busy && <span className="muted small">Saving…</span>}
+      {wrong && <span className="setting-error" role="status">No page is written: {list.data?.problem ?? `"${now}" is not a source only you read`}.</span>}
+      {ids.length === 0 && <span className="small">First mark a source “Only you” under <a href="#access">Rules</a>.</span>}
+    </>
+  );
+}
+
 // A number of days, saved when the field is left or Enter is pressed, only when it changed and is in range.
-function DaysControl({ now, max = 365, name, busy, disabled, onSave }: { now: string; max?: number; name: string; busy: boolean; disabled: boolean; onSave: (v: string) => void }) {
+function DaysControl({ now, waits, max = 365, name, busy, disabled, onSave }: { now: string; waits: string | null; max?: number; name: string; busy: boolean; disabled: boolean; onSave: (v: string) => void }) {
+  const id = useId();
   const [draft, setDraft] = useState(now);
-  const commit = () => { const v = draft.trim(); if (!disabled && v !== now && validDays(v, max)) onSave(String(Number(v))); };
+  const [problem, setProblem] = useState("");
+  const commit = () => {
+    const v = draft.trim();
+    if (disabled || v === now) return;
+    if (validDays(v, max)) onSave(String(Number(v)));
+    else setProblem(`Choose 1 to ${max} days. ${unchanged(now, waits)}`);
+  };
   return (
     <>
       <input type="number" aria-label={name} value={draft} disabled={disabled} min={1} max={max} step={1} inputMode="numeric"
-        aria-invalid={!validDays(draft, max) || undefined}
-        onChange={(e) => setDraft(e.target.value)} onBlur={commit}
+        aria-invalid={!validDays(draft, max) || undefined} aria-describedby={problem ? id : undefined}
+        onChange={(e) => { setDraft(e.target.value); setProblem(""); }} onBlur={commit}
         onKeyDown={(e) => { if (e.key === "Enter") commit(); }} />
       {busy && <span className="muted small">Saving…</span>}
+      {problem && <span id={id} className="setting-error" role="alert">{problem}</span>}
     </>
   );
 }
 
 // A time of day, saved when the field is left or Enter is pressed, only when it changed and is a whole HH:MM.
-function TimeControl({ now, name, busy, disabled, onSave }: { now: string; name: string; busy: boolean; disabled: boolean; onSave: (v: string) => void }) {
+function TimeControl({ now, waits, name, busy, disabled, onSave }: { now: string; waits: string | null; name: string; busy: boolean; disabled: boolean; onSave: (v: string) => void }) {
+  const id = useId();
   const [draft, setDraft] = useState(now);
-  const commit = () => { if (!disabled && draft !== now && validTime(draft)) onSave(draft); };
+  const [problem, setProblem] = useState("");
+  const commit = () => {
+    if (disabled || draft === now) return;
+    if (validTime(draft)) onSave(draft);
+    else setProblem(`Choose a time, such as 07:00. ${unchanged(now, waits)}`);
+  };
   return (
     <>
       <input type="time" aria-label={name} value={draft} disabled={disabled} step={60}
-        onChange={(e) => setDraft(e.target.value)} onBlur={commit}
+        aria-invalid={problem !== "" || undefined} aria-describedby={problem ? id : undefined}
+        onChange={(e) => { setDraft(e.target.value); setProblem(""); }} onBlur={commit}
         onKeyDown={(e) => { if (e.key === "Enter") commit(); }} />
       {busy && <span className="muted small">Saving…</span>}
+      {problem && <span id={id} className="setting-error" role="alert">{problem}</span>}
     </>
   );
 }

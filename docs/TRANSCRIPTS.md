@@ -4,6 +4,8 @@ Memrain stores chat history as `conversation` pages under
 `transcripts/<format>/<session>-p<n>`. Each session is redacted for
 credentials, split into parts small enough to embed and extract from, and
 written idempotently: re-importing an unchanged session writes nothing.
+Of two imports of one session that run at the same time, the one that began last stays; the
+other reports it under `sessions_older`.
 Transcripts get rules other writes do not: cookie values after a
 `Cookie:`/`Set-Cookie:` header or a curl `-b`/`--cookie` argument, a `.netrc`
 password, a password label with its value on the same line, the password half
@@ -61,7 +63,8 @@ Gemini CLI sessions.
   went on.
 - `--no-embed` writes the pages and leaves search indexing to the cycle's
   `mirror-pages` phase, which indexes and embeds a bounded batch per run.
-  Pages stay unsearchable until the cycle reaches them.
+  Pages stay unsearchable until the cycle reaches them; the standard AWS
+  setup runs it every six hours.
 - `--facts --max-cost-usd N` runs the paid fact extractor over the parts this
   run wrote, stopping at N dollars. It needs `MEMRAIN_FACTS_EXTRACTION=1`.
 

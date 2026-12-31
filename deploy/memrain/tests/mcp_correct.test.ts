@@ -7,20 +7,18 @@
  * Value: protects=a non-owner credential cannot change a fact or make a rule standing without the owner, and a
  * correction is one idempotent call; fails_when=a proposed rule touches its fact, an approval skips the fact step,
  * a replay writes twice, a rule leaks to another caller's pack, or instruction-like text is saved;
- * why_new=new tool and table; seam=dispatchTool over PGLite.
+ * why_new=new tool and table; seam=dispatchTool over each engine.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { Storage } from "../src/core/storage.ts";
+import { storageEngines } from "./helpers/storage-engines.ts";
+import type { Storage } from "../src/core/storage.ts";
 import { registerSource } from "../src/core/sources.ts";
 import { addFact } from "../src/core/facts.ts";
+import { putPage, renamePage } from "../src/core/pages.ts";
 import { dispatchTool } from "../src/mcp/dispatch.ts";
 import { ruleName } from "../src/core/rules/standing-rules.ts";
 import type { AuthInfo } from "../src/core/auth-info.ts";
 
-let tmp: string;
 let storage: Storage;
 const priorFailClosed = process.env["MEMRAIN_TENANT_FAIL_CLOSED"];
 
@@ -41,26 +39,25 @@ const factRow = async (id: number) =>
   (await storage.engine().query<{ forgotten_at: string | null; forgotten_cause: string | null }>(
     `SELECT forgotten_at::text AS forgotten_at, forgotten_cause FROM entity_facts WHERE id = $1`, [id])).rows[0]!;
 
-beforeAll(async () => {
-  delete process.env["MEMRAIN_TENANT_FAIL_CLOSED"];
-  tmp = mkdtempSync(join(tmpdir(), "memrain-mcp-correct-"));
-  storage = new Storage({ dbPath: join(tmp, "db") });
-  await storage.init();
-  await registerSource(storage.engine(), { id: "work", kind: "vault", pathPrefix: "work/" });
-});
+describe.each(storageEngines(process.env["MEMRAIN_TEST_POSTGRES_URL"]))("MCP correct on $name", ({ open }) => {
+  let close: () => Promise<void>;
 
-beforeEach(async () => {
-  await storage.engine().query(`DELETE FROM standing_rules`);
-});
+  beforeAll(async () => {
+    delete process.env["MEMRAIN_TENANT_FAIL_CLOSED"];
+    ({ storage, close } = await open());
+    await registerSource(storage.engine(), { id: "work", kind: "vault", pathPrefix: "work/" });
+  }, 120_000);
 
-afterAll(async () => {
-  await storage.close();
-  rmSync(tmp, { recursive: true, force: true });
-  if (priorFailClosed === undefined) delete process.env["MEMRAIN_TENANT_FAIL_CLOSED"];
-  else process.env["MEMRAIN_TENANT_FAIL_CLOSED"] = priorFailClosed;
-});
+  beforeEach(async () => {
+    await storage.engine().query(`DELETE FROM standing_rules`);
+  });
 
-describe("MCP correct", () => {
+  afterAll(async () => {
+    await close();
+    if (priorFailClosed === undefined) delete process.env["MEMRAIN_TENANT_FAIL_CLOSED"];
+    else process.env["MEMRAIN_TENANT_FAIL_CLOSED"] = priorFailClosed;
+  });
+
   it("the owner saves an active rule and replaces the wrong fact in one call; a replay writes nothing twice", async () => {
     const wrong = await fact("Alice-example is the CTO");
     const args = { rule: "Alice-example is VP Engineering; never call her the CTO.", fact_id: wrong, corrected_fact: "Alice-example is VP Engineering" };
@@ -131,6 +128,57 @@ describe("MCP correct", () => {
     expect(pack.body.rules.rules).toEqual([{ id: body.rule_id, scope: "me" }]);
     expect(pack.body.rules.text).toContain("Alice-example lives in a flat.");
     expect((await call("context_pack", { include_rules: true }, client("default"))).body.rules).toBeUndefined();
+  });
+
+  // Value: protects=a correction the owner still has to approve, when the person's page is renamed meanwhile;
+  // fails_when=the approval finds the fact on the new name and refuses, or a fact somebody moved to another person is
+  // replaced all the same; why_new=no test renames between the proposal and the approval; seam=none.
+  it("a waiting replacement follows its person's rename, but not a fact moved to somebody else", async () => {
+    await putPage(storage, { slug: "people/alice-example", type: "person", markdown_body: "Alice." });
+    const propose = async (text: string) => {
+      const id = await fact(`Alice-example drives a ${text}`);
+      const p = await call("correct", { rule: `Alice-example rides a bike, not a ${text}.`, fact_id: id, corrected_fact: `Alice-example rides a bike, not a ${text}` }, client("default", { clientId: "proposer" }));
+      expect(p.body.state).toBe("proposed");
+      return { id, rule: p.body.rule_id as string };
+    };
+    const [renamed, retargeted] = [await propose("van"), await propose("truck")];
+    await storage.engine().query(`UPDATE entity_facts SET entity_slug = 'people/bob-example' WHERE id = $1`, [retargeted.id]);
+    expect((await renamePage(storage, "people/alice-example", "people/alice-newname", { manual: true })).renamed).toBe(true);
+    const ok = await call("correct", { rule_id: renamed.rule, decision: "approve" });
+    expect(ok.body).toMatchObject({ state: "active", entity: "people/alice-newname", effect: { fact: "replaced" } });
+    expect((await factRow(renamed.id)).forgotten_at).not.toBeNull();
+    const no = await call("correct", { rule_id: retargeted.rule, decision: "approve" });
+    expect(no.body.effect.fact_error).toContain("no longer on the entity");
+    expect((await factRow(retargeted.id)).forgotten_at).toBeNull();
+  });
+
+  // Value: protects=a correction proposed while its person's page is being renamed; fails_when=the proposal is saved on
+  // the old name, where no approval can ever finish it; why_new=the rename test above starts after the proposal; seam=query
+  it("a proposal that meets a rename is refused with nothing saved, and the next try can be approved", async () => {
+    await putPage(storage, { slug: "people/carol-example", type: "person", markdown_body: "Carol." });
+    const id = Number((await addFact(storage, { entity_slug: "people/carol-example", fact: "Carol-example drives a van", visibility: "world", written_by: "test" })).id);
+    const args = { rule: "Carol-example rides a bike.", fact_id: id, corrected_fact: "Carol-example rides a bike" };
+    const agent = client("default", { clientId: "proposer" });
+    const e = storage.engine();
+    const query = e.query.bind(e);
+    let renamed = false;
+    (e as { query: unknown }).query = async (sql: string, params?: unknown[]) => {
+      const r = await query(sql, params);
+      if (!renamed && sql.includes("entity_slug, source_id, visibility FROM entity_facts WHERE id = $1")) {
+        renamed = true;
+        expect((await renamePage(storage, "people/carol-example", "people/carol-newname", { manual: true })).renamed).toBe(true);
+      }
+      return r;
+    };
+    try {
+      expect((await call("correct", args, agent)).body.error).toBe("conflict");
+    } finally {
+      (e as { query: unknown }).query = query;
+    }
+    expect((await e.query<{ n: number }>(`SELECT count(*)::int AS n FROM standing_rules`)).rows[0]!.n).toBe(0);
+    const again = await call("correct", args, agent);
+    expect((await call("correct", { rule_id: again.body.rule_id, decision: "approve" })).body)
+      .toMatchObject({ state: "active", entity: "people/carol-newname", effect: { fact: "replaced" } });
   });
 
   it("a non-owner cannot name a fact outside its write source or a private one", async () => {
@@ -217,6 +265,68 @@ describe("MCP correct", () => {
     const again = await call("correct", { rule_id: proposed.body.rule_id, decision: "approve" });
     expect(again.body).toMatchObject({ state: "proposed", effect: { fact: "pending" } });
     expect((await factRow(wrong)).forgotten_at).toBeNull();
+  });
+
+  // Value: protects=one copy of a corrected fact, when its person is renamed while the owner approves; fails_when=the
+  // approval saves the new fact under the old name, reports a failure, and the next approval saves a second one;
+  // why_new=the renames above come before the approval, and any step of it can meet one; seam=query, transaction
+  it("an approval that meets a rename at any step leaves one replacement fact, on the new name", async () => {
+    const e = storage.engine() as unknown as Record<"query" | "transaction", (...a: unknown[]) => Promise<any>>;
+    const [query, transaction] = [e.query.bind(e), e.transaction.bind(e)];
+    let refused = 0;
+    // Stop 0: the rename starts while the new fact is being saved, and waits for it.
+    for (let stop = 0, met = true; met || stop === 1; stop++) {
+      const [from, to, text] = [`people/dana-example-${stop}`, `people/dana-newname-${stop}`, `Dana-example-${stop} rides a bike`];
+      await putPage(storage, { slug: from, type: "person", markdown_body: "Dana." });
+      const wrong = Number((await addFact(storage, { entity_slug: from, fact: `Dana-example-${stop} drives a van`, visibility: "world", written_by: "test" })).id);
+      const proposed = await call("correct", { rule: `${text}.`, fact_id: wrong, corrected_fact: text }, client("default", { clientId: "proposer" }));
+      const approve = { rule_id: proposed.body.rule_id, decision: "approve" };
+      let steps = 0;
+      let within = false;
+      // Started from here, as another request would be: a rename called inside a transaction would join it.
+      let rename = () => {};
+      const renaming = new Promise<void>((go) => { rename = () => { met = true; go(); }; }).then(() => renamePage(storage, from, to, { manual: true }));
+      met = false;
+      const step = async <T>(r: T): Promise<T> => {
+        if (!within && ++steps === stop) {
+          Object.assign(e, { query, transaction });
+          rename();
+          await renaming;
+        }
+        return r;
+      };
+      Object.assign(e, {
+        query: async (...a: unknown[]) => step(await query(...a)),
+        transaction: async (fn: (tx: any) => Promise<unknown>) => {
+          within = true;
+          const r = await transaction((tx: any) => fn(new Proxy(tx, { get: (t, k) => k !== "query" ? t[k] : async (...a: unknown[]) => {
+            const rows = await t.query(...a);
+            if (stop === 0 && !met && String(a[0]).startsWith("SELECT 1 FROM entity_facts WHERE id")) {
+              rename();
+              await Bun.sleep(150);
+            }
+            return rows;
+          } })));
+          within = false;
+          return step(r);
+        },
+      });
+      let answer: Record<string, any>;
+      try {
+        answer = (await call("correct", approve)).body;
+      } finally {
+        Object.assign(e, { query, transaction });
+      }
+      if (met) expect((await renaming).renamed).toBe(true);
+      if (answer.state !== "active") {
+        refused++;
+        answer = (await call("correct", approve)).body;
+      }
+      expect(answer).toMatchObject({ state: "active", effect: { fact: "replaced" } });
+      const live = await query(`SELECT entity_slug, fact FROM entity_facts WHERE forgotten_at IS NULL AND fact LIKE $1`, [`Dana-example-${stop} %`]);
+      expect({ stop, live: live.rows }).toEqual({ stop, live: [{ entity_slug: met ? to : from, fact: text }] });
+    }
+    expect(refused).toBeGreaterThan(0);
   });
 
   it("a fact step taken over while its first runner still writes leaves one replacement fact", async () => {

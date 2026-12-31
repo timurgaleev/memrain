@@ -207,8 +207,10 @@ describe("image OCR", () => {
     await addFolderSource(e, { root, id: "svgs" });
     const embedFn = async (t: string) => deterministicEmbed(t);
     await syncFolderSource(storage, "svgs", { embedFn, env: {} });
-    // As an older version stored it.
-    await e.query(`UPDATE pages SET compiled_truth = jsonb_set(compiled_truth, '{source_file,format}', '"text"'), markdown_body = '<svg><script>x()</script></svg>' WHERE source_id = 'svgs'`);
+    // As an older version stored it: the markup, and no word on whether that is the whole file.
+    for (const [table, truth, body] of [["pages", "compiled_truth", "markdown_body"], ["page_versions", "compiled_truth_snapshot", "body_snapshot"]]) {
+      await e.query(`UPDATE ${table} SET ${truth} = jsonb_set(${truth} - 'truncated', '{source_file,format}', '"text"'), ${body} = '<svg><script>x()</script></svg>' WHERE source_id = 'svgs'`);
+    }
     await syncFolderSource(storage, "svgs", { embedFn, env: {} });
     const row = (await e.query<{ body: string; format: string }>(`SELECT markdown_body AS body, compiled_truth->'source_file'->>'format' AS format FROM pages WHERE source_id = 'svgs'`)).rows[0]!;
     expect(row).toEqual({ body: "Chart", format: "svg" });

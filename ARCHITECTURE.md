@@ -99,7 +99,7 @@ ingress configured before the rename to Memrain keeps working.
 | `http/admin*.ts` | The admin panel: passkey sign-in (WebAuthn), setup links, recovery codes, and the API behind its pages: Home, Ask, Library, To review, My settings, Connected accounts, Apps, Who can read what, Features, Spend and System. |
 | `http/body_limit.ts` + `core/path_guard.ts` | 1 MiB POST body cap (`MEMRAIN_MAX_BODY_BYTES`). The `index` tool's `path` form is confined to `MEMRAIN_VAULT_PATHS` / `MEMRAIN_CODE_PATHS`, symlinks resolved, with a dotfile / `.env` / `.git` / `.ssh` / credentials deny-list inside the roots. |
 | `core/write-requests.ts` | Retry-safe writes: a `request_id` claims a `write_requests` row keyed by caller grant, tool and id, so a retry replays the stored result. |
-| `core/budget.ts` | The spend ledger and wallet: every paid call (Titan or Claude) is held at its maximum cost before it is sent, then settled; day caps per brain, client, daemon and path. See [Scheduler and spend wallet](#scheduler-and-spend-wallet). |
+| `core/budget.ts` | The spend ledger and wallet: every paid call (Titan or Claude) with a known price is held at its maximum cost before it is sent, then settled; day caps per brain, client, daemon and path. See [Scheduler and spend wallet](#scheduler-and-spend-wallet). |
 | `core/transcripts/*` | Transcript import behind `memrain transcripts ingest`: ChatGPT, Claude.ai, Codex rollout and Claude Code session adapters; only what was said is kept, secrets are redacted, long sessions split at message boundaries. |
 | `core/doctor-*.ts` + `commands/doctor.ts` | The checks behind `memrain doctor` and the `run_doctor` tool. Read-only. |
 
@@ -222,7 +222,8 @@ Three loops run inside the server process.
   `MEMRAIN_CYCLE_SKIP_PHASES` and `MEMRAIN_CYCLE_MAX_USD_PER_DAY` narrow it.
 - **Jobs worker** (`core/jobs/*`, on by default). Runs jobs that a command, a
   hook or an agent queues: imports, webhooks, connector syncs, agent jobs.
-- **Daemon scheduler** (`core/daemons/*`, off until `MEMRAIN_DAEMONS=1`).
+- **Daemon scheduler** (`core/daemons/*`, `MEMRAIN_DAEMONS=1`; on in a new
+  AWS install).
   See [Scheduler and spend wallet](#scheduler-and-spend-wallet).
 
 `MEMRAIN_MAINTENANCE=1` turns off every background write.
@@ -231,9 +232,10 @@ Three loops run inside the server process.
 
 Around the brain sit connectors that read outside accounts, background
 daemons under hard spend caps, trust tiers with a write gate, the **Ask**
-chat, open loops and notifications. Connectors, daemons, Ask, the digest and
-the Telegram bot stay off until the operator switches them on. Two parts are
-always on: trust tiers are recorded on new writes, and the write gate checks
+chat, open loops and notifications. A new AWS install starts with a
+$1.00 daily AI cap and with connectors, the daemon scheduler and Ask on; an
+upgrade keeps its settings. The digest and the Telegram bot stay off until the
+operator switches them on. Two parts are always on: trust tiers are recorded on new writes, and the write gate checks
 outside text in `flag` mode.
 
 ### Connectors
@@ -268,13 +270,37 @@ outside text in `flag` mode.
   `loops_sweep` and the morning digest (`MEMRAIN_DIGEST=1`).
   `memrain daemons enable|disable|pause|resume|status` steer them, and five
   failed runs in a row pause a daemon.
-- **Wallet.** Every paid call is held in the spend ledger at its maximum cost
-  before it is sent and settled afterwards, so a cap counts calls in flight.
+- **Wallet.** Every paid call with a known price is held in the spend ledger
+  at its maximum cost before it is sent and settled afterwards, so a cap counts
+  calls in flight. With no cap set the hold is written all the same, without a
+  ceiling, and a model without a known price is allowed: a row "cost unknown"
+  is written before its request. With a cap that model is refused. A call that
+  cannot be held is refused, also inside an Ask turn. Each attempt is allowed,
+  held and charged on one UTC day, the one it starts on, so work that runs past
+  midnight is checked again against the new day, and so is a call that waited
+  for a free slot. Every enclosing limit (day, cycle, client, daemon, run) is
+  asked for the call's full maximum at once. A hold is released only when
+  the request was never sent or the provider rejected it before running it
+  (invalid, no access, not found, throttled). After any other failure, and for
+  an answer without its token counts, it stays for the rest of the UTC day.
+  Positive costs round up to the ledger's smallest unit, $0.000001. The nightly
+  purge closes holds that ran out; a charge that arrives later still settles
+  them. A paid call is refused inside an open database transaction, whose
+  rollback would erase its hold, and a daemon's path does not run inside
+  another daemon's. A job picked up again counts the calls of the attempt that
+  died. A batch is priced once, when it is sent, and that price is kept on its
+  job; a request it left unanswered keeps its own maximum on hold and is not
+  sent again before the next UTC day. A batch Bedrock refused, also because it
+  was busy, was not sent. Collecting batches never sends one: a
+  send Bedrock never confirmed is given up after 25 hours, and its requests go
+  out under the limits of that day. A search whose paid step the brain day
+  refuses sends no further paid step: it answers with word matches, or without
+  the skipped step.
   Caps stack and the lowest wins: the brain day (`MEMRAIN_DAILY_BUDGET_USD`),
   the cycle day, each daemon's day and run caps, each feature's budget and
   per-client caps. Paid daemons, connectors and Ask do not call a model at all
-  without the brain day cap. A path whose call costs more than its hold is
-  paused until `memrain spend resume <path>`.
+  without the brain day cap. A call that costs more
+  than its hold counts in full, and its path is paused until `memrain spend resume <path>`.
 - **Approvals.** What an autonomous writer would change can be held for the
   owner on the To review page.
 

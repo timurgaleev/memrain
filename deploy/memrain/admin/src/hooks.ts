@@ -11,7 +11,8 @@ export interface AsyncState<T> {
   error: unknown;
   /** ms epoch of the last successful load; null before the first. */
   updatedAt: number | null;
-  reload: () => void;
+  /** Reads it again; done once this answer is there or a newer read took its place. */
+  reload: () => Promise<void>;
 }
 
 /**
@@ -41,7 +42,7 @@ export function useAsync<T>(
     ctrl.current = c;
     const mine = ++seq.current;
     setState((s) => (s.data === null ? { ...s, status: "loading" } : s));
-    fnRef.current(c.signal).then(
+    return fnRef.current(c.signal).then(
       (data) => {
         if (mine !== seq.current) return;
         setState({ status: "ok", data, error: null, updatedAt: Date.now() });

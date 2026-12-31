@@ -433,6 +433,27 @@ describe("Telegram per person through the bot", () => {
     }
   });
 
+  // Value: protects=a note kept once when its job runs again after a crash, with the words its writer changed since;
+  // fails_when=the second run is refused for its missing version until the job fails, or writes the first text back.
+  it("a note's job that runs again leaves the saved page alone, whatever the write setting", async () => {
+    const saved = process.env["MEMRAIN_REQUIRE_WRITE_PRECONDITION"];
+    try {
+      for (const [i, setting] of ["off", "refuse"].entries()) {
+        process.env["MEMRAIN_REQUIRE_WRITE_PRECONDITION"] = setting;
+        const note = { memberId: "bob", updateId: 91_010 + i, text: "buy hose", at: "2025-12-02T10:00:00Z" };
+        const slug = `telegram/2025-12-02-${note.updateId}`;
+        expect(await writeTelegramNote(storage, note)).toEqual({ outcome: "saved", slug });
+        await putPage(storage, { slug, title: "Hose", type: "note", markdown_body: "buy a green hose", compiled_truth: { telegram_update_id: note.updateId }, source_id: "person-bob" });
+        expect(await writeTelegramNote(storage, note)).toEqual({ outcome: "saved", slug });
+        expect((await e.query<{ b: string }>(`SELECT markdown_body AS b FROM pages WHERE slug = $1`, [slug])).rows[0]!.b).toBe("buy a green hose");
+      }
+    } finally {
+      if (saved === undefined) delete process.env["MEMRAIN_REQUIRE_WRITE_PRECONDITION"];
+      else process.env["MEMRAIN_REQUIRE_WRITE_PRECONDITION"] = saved;
+      await e.query(`DELETE FROM pages WHERE slug LIKE 'telegram/2025-12-02-9101%'`);
+    }
+  });
+
   // Value: protects=a member disabled while her question or note waits getting no model call, no page and no
   // send, and her chat working again once re-enabled; fails_when=a queued job runs for a disabled member, or a
   // member disabled mid-answer still gets the reply.
@@ -645,7 +666,7 @@ describe("Telegram per person through the bot", () => {
     const versions = async () => (await e.query<{ n: number }>(`SELECT count(*)::int AS n FROM page_versions WHERE slug = $1`, [slug])).rows[0]!.n;
     const before = await versions();
     // A job revived after it wrote but before it finished re-puts the same page: no change, no new page.
-    await setUpdateState(e, p!.update_id as number, "answering");
+    await e.query(`UPDATE telegram_updates SET state = 'answering' WHERE update_id = $1`, [p!.update_id]);
     expect(await run(p!)).toMatchObject({ outcome: "saved" });
     expect(await versions()).toBe(before);
     expect((await pagesIn("person-alice")).filter((s) => s === slug)).toHaveLength(1);
@@ -700,8 +721,18 @@ describe("Telegram per person through the bot", () => {
     it("the owner links and confirms only owner chats and unlinks any chat", async () => {
       const link = await admin("/link", {});
       expect(link.status).toBe(200);
-      const code = codeOf(((await link.json()) as Record<string, unknown>).deep_link);
+      const made = (await link.json()) as { deep_link: string; mark: string };
+      const code = codeOf(made.deep_link);
+      // The status names a used link by its own mark, so the page hides that link and no newer one.
+      const used = async () => ((await (await admin("", null)).json()) as { used_links: string[] }).used_links;
+      expect(made.mark).toMatch(/^[0-9a-f]{12}$/);
+      expect(code).not.toContain(made.mark);
+      expect(await used()).not.toContain(made.mark);
       const check = checkIn(await hook(message(411, `/start ${code}`)))!;
+      expect(await used()).toContain(made.mark);
+      const next = (await (await admin("/link", {})).json()) as { mark: string };
+      expect(await used()).toContain(made.mark);
+      expect(await used()).not.toContain(next.mark);
       expect(await chatRow(411)).toMatchObject({ state: "unconfirmed", member_id: null });
       expect((await admin("/chats/confirm", { chat_id: "411" })).status).toBe(400);
       expect((await admin("/chats/confirm", { chat_id: "411", check })).status).toBe(200);

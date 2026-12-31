@@ -23,48 +23,6 @@ export function SetAsideList({ load, bringBack }: {
 }) {
   const titleId = useId();
   const [kind, setKind] = useState<SetAsideKind>("judge");
-  const [items, setItems] = useState<SetAsideItem[] | null>(null);
-  const [next, setNext] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [message, setMessage] = useState("");
-
-  const fetchPage = useCallback(async (k: SetAsideKind, cursor: string | null) => {
-    setBusy(true);
-    setError("");
-    try {
-      const page = await load(k, cursor);
-      setItems((prev) => (cursor === null || prev === null ? page.items : [...prev, ...page.items]));
-      setNext(page.next_cursor);
-    } catch (e) {
-      setError(errorSentence(e));
-    } finally {
-      setBusy(false);
-    }
-  }, [load]);
-
-  useEffect(() => {
-    setItems(null);
-    setMessage("");
-    void fetchPage(kind, null);
-  }, [kind, fetchPage]);
-
-  const back = async (item: SetAsideItem) => {
-    setBusy(true);
-    setError("");
-    setMessage("");
-    try {
-      await bringBack(item.id);
-      setItems((prev) => prev?.filter((i) => i.id !== item.id) ?? null);
-      setMessage(`"${item.subject}" is back on your list.`);
-    } catch (e) {
-      setError(e instanceof Error && e.message === "already_open" ? "That item is already back on your list." : "Could not bring it back. Reload and try again.");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const now = Date.now();
   return (
     <section className="panel mt-4" aria-labelledby={titleId}>
       <div className="panel-head">
@@ -83,10 +41,61 @@ export function SetAsideList({ load, bringBack }: {
           ))}
         </div>
       </div>
+      {/* Its own rows, cursor and requests per tab: a late answer for the tab just left lands nowhere. */}
+      <SetAsideRows key={kind} kind={kind} load={load} bringBack={bringBack} />
+    </section>
+  );
+}
+
+function SetAsideRows({ kind, load, bringBack }: {
+  kind: SetAsideKind;
+  load: (kind: SetAsideKind, cursor: string | null) => Promise<SetAsidePage>;
+  bringBack: (id: number) => Promise<unknown>;
+}) {
+  const [items, setItems] = useState<SetAsideItem[] | null>(null);
+  const [next, setNext] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [message, setMessage] = useState("");
+
+  const fetchPage = useCallback(async (cursor: string | null) => {
+    setBusy(true);
+    setError("");
+    try {
+      const page = await load(kind, cursor);
+      setItems((prev) => (cursor === null || prev === null ? page.items : [...prev, ...page.items]));
+      setNext(page.next_cursor);
+    } catch (e) {
+      setError(errorSentence(e));
+    } finally {
+      setBusy(false);
+    }
+  }, [kind, load]);
+
+  useEffect(() => { void fetchPage(null); }, [fetchPage]);
+
+  const back = async (item: SetAsideItem) => {
+    setBusy(true);
+    setError("");
+    setMessage("");
+    try {
+      await bringBack(item.id);
+      setItems((prev) => prev?.filter((i) => i.id !== item.id) ?? null);
+      setMessage(`"${item.subject}" is back on your list.`);
+    } catch (e) {
+      setError(e instanceof Error && e.message === "already_open" ? "That item is already back on your list." : "Could not bring it back. Reload and try again.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const now = Date.now();
+  return (
+    <>
       {message && <p className="hint" role="status">{message}</p>}
       {error && <p className="error-text" role="alert">{error}</p>}
       {items === null ? (
-        error ? <button className="btn btn-secondary btn-sm" onClick={() => void fetchPage(kind, null)}>Retry</button> : <div className="skeleton" aria-busy="true" aria-label="Loading"><span /><span /></div>
+        error ? <button className="btn btn-secondary btn-sm" onClick={() => void fetchPage(null)}>Retry</button> : <div className="skeleton" aria-busy="true" aria-label="Loading"><span /><span /></div>
       ) : items.length === 0 && next === null ? (
         <div className="empty-note">{EMPTY[kind]}</div>
       ) : (
@@ -118,8 +127,8 @@ export function SetAsideList({ load, bringBack }: {
         </div>
       )}
       {next !== null && (
-        <button className="btn btn-secondary btn-sm" disabled={busy} onClick={() => void fetchPage(kind, next)}>Show more</button>
+        <button className="btn btn-secondary btn-sm" disabled={busy} onClick={() => void fetchPage(next)}>Show more</button>
       )}
-    </section>
+    </>
   );
 }

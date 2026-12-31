@@ -356,7 +356,7 @@ export const COMMAND_FLAGS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
     new Set([
       "--access-ttl", "--bound-slug-prefixes", "--client", "--client-file", "--dry-run",
       "--expect-operator", "--expect-source", "--expect-version",
-      "--expected-revision", "--federated-read", "--grant", "--grant-types", "--json",
+      "--expected-revision", "--federated-read", "--grant", "--grant-types", "--id", "--json",
       "--label", "--limit", "--member", "--min-trust", "--profile", "--purge", "--reads", "--redirect-uris", "--refresh-ttl", "--replaces", "--scopes", "--since", "--source",
       "--takes-holders", "--tenant-mode", "--token",
       "--token-endpoint-auth-method", "--token-file", "--ttl",

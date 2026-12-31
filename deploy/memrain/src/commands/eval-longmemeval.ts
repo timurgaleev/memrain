@@ -52,6 +52,7 @@ import {
   type LmeModels,
 } from "../eval/longmemeval/harness.ts";
 import { bedrockBoundary } from "../eval/longmemeval/bedrock.ts";
+import { withSpendLedger } from "./with-storage.ts";
 
 export const EX_TEMPFAIL = 75;
 
@@ -136,7 +137,7 @@ export async function runEvalLongMemEval(opts: EvalLongMemEvalOptions): Promise<
       console.log(JSON.stringify({ dataset: loaded.dataset, ...(opts.retrievalOnly ? { mode: "retrieval-only" } : {}), ...estimate }, null, 2));
       return 0;
     }
-    const result = await runLongMemEval({
+    const run = () => runLongMemEval({
       questions: loaded.questions,
       dataset: loaded.dataset,
       outDir: opts.out!,
@@ -147,6 +148,8 @@ export async function runEvalLongMemEval(opts: EvalLongMemEvalOptions): Promise<
       ...(opts.retrievalOnly ? { retrievalOnly: true, embedCacheDir: opts.cacheDir ?? defaultCacheDir() } : {}),
       log: (line) => console.error(`[longmemeval] ${line}`),
     });
+    // A paid run counts against the owner's daily limit, in the owner's brain; one behind a test's own boundary opens none.
+    const result = opts.bedrock ? await run() : await withSpendLedger(run);
     console.log(JSON.stringify({ outcome: result.outcome, ...(result.message ? { message: result.message } : {}), ...result.summary }, null, 2));
     if (result.outcome === "complete") return 0;
     console.error(`memrain eval longmemeval: stopped (${result.outcome}): ${result.message ?? ""}`);

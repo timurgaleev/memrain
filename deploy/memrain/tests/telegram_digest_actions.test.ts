@@ -19,9 +19,13 @@ import type { SonnetFn } from "../src/core/llm/sonnet.ts";
 import { registerSource } from "../src/core/sources.ts";
 import { putPage } from "../src/core/pages.ts";
 import { setOwnerReadsMembers } from "../src/core/member-isolation.ts";
-import { markConnected, newHookSecrets, saveBotToken, setBotSwitches } from "../src/core/telegram/store.ts";
+import { holdUpdate, leaseClock, markConnected, newHookSecrets, saveBotToken, setBotSwitches, takeRedraw } from "../src/core/telegram/store.ts";
+import { tryAcquireDbLock } from "../src/core/db-lock.ts";
+import { DeferJobError } from "../src/core/jobs/types.ts";
 import { runTelegramUpdateJob } from "../src/core/telegram/job.ts";
+import { REPLIES } from "../src/core/telegram/reply.ts";
 import { itemsMeant, namesTime, parseIntent, withoutWhen } from "../src/core/telegram/intent.ts";
+import { publicBase } from "../src/core/digest/destinations.ts";
 import { actorFor, asksDay, cleanEntities, digestMarkup, parseCallbackData, spliceEntities, visibleItems, type MessageEntity } from "../src/core/telegram/actions.ts";
 import { listLoops } from "../src/core/loops/store.ts";
 import { runDigestJob, SendPacer } from "../src/core/digest/job.ts";
@@ -38,6 +42,8 @@ const ENV: NodeJS.ProcessEnv = {
 const DAY = "2026-12-11";
 const WINDOW = `${DAY}T07:00@Europe/Berlin`;
 const noSleep = async () => {};
+/** Where the owner's notes go. */
+const NOTE_SOURCE: string | null = null;
 
 interface Call { method: string; body: Record<string, unknown> }
 
@@ -56,6 +62,9 @@ function asTelegram(html: string): { text: string; entities: MessageEntity[] } {
   }
   return { text, entities: entities.sort((a, b) => a.offset - b.offset) };
 }
+/** The data of the Undo a sent or redrawn message offers. */
+const undoOf = (body: Record<string, unknown>): string => (body.reply_markup as { inline_keyboard: Array<Array<{ callback_data: string }>> } | undefined)
+  ?.inline_keyboard.flat().map((b) => b.callback_data).find((d) => /^[ru]:/.test(d)) ?? "";
 /** What each entity covers: the same after a redraw as before it. */
 const covered = (t: { text: string; entities: readonly MessageEntity[] }) => t.entities.map((e) => `${e.type}:${t.text.slice(e.offset, e.offset + e.length)}`);
 /** A Bot API stand-in: sendMessage answers with a fresh message id; `webhook` is what getWebhookInfo says. */
@@ -140,8 +149,12 @@ describe("intent and button data", () => {
   // huge number is accepted.
   it("reads one action and one id from callback data", () => {
     expect(parseCallbackData("n:42")).toEqual({ kind: "not_needed", loopId: 42 });
-    expect(parseCallbackData("u:7")).toEqual({ kind: "undo", updateId: 7 });
-    for (const bad of ["x:1", "n:1;d:2", "n:", "n:-1", "n:99999999999999999", " n:1"]) expect(parseCallbackData(bad)).toBeNull();
+    expect(parseCallbackData("u:7:1798700000123")).toEqual({ kind: "undo", updateId: 7, answer: "2026-12-31T06:53:20.123Z" });
+    expect(parseCallbackData("r:42:1798700000123")).toEqual({ kind: "reopen", loopId: 42, answer: "2026-12-31T06:53:20.123Z" });
+    // A button from before an Undo named its answer: under the digest it redraws the item, under a reply it says where to go.
+    expect(parseCallbackData("r:42")).toEqual({ kind: "reopen", loopId: 42, answer: null });
+    expect(parseCallbackData("u:7")).toEqual({ kind: "undo", updateId: 7, answer: null });
+    for (const bad of ["x:1", "n:1;d:2", "n:", "n:-1", "n:99999999999999999", " n:1", "u:7:99", "n:1:1798700000123", "r:1:99", "r:1:17987000001234"]) expect(parseCallbackData(bad)).toBeNull();
   });
 
   // Value: protects=buttons offered only for items the owner may change; fails_when=an item in a source someone else
@@ -182,7 +195,7 @@ describe("intent and button data", () => {
       .toEqual([{ type: "bold", offset: 0, length: 12 }, { type: "italic", offset: 0, length: 4 }]);
   });
 
-  // Value: protects=entities from a callback being untrusted input; fails_when=a link, a mention, a negative or
+  // Value: protects=entities from a callback being untrusted input; fails_when=a link that leaves this Memrain, a mention, a negative or
   // fractional offset, or one past the text's end is passed on to editMessageText.
   it("keeps only plain, in-range entities", () => {
     const raw = [
@@ -190,11 +203,19 @@ describe("intent and button data", () => {
       { type: "italic", offset: -1, length: 2 }, { type: "italic", offset: 1.5, length: 1 }, { type: "italic", offset: 2, length: 9 },
       { type: "italic", offset: 2, length: 0 }, "bold", null, { type: "italic", offset: 4, length: 1, extra: "x" },
     ];
-    expect(cleanEntities(raw, "abcde")).toEqual([{ type: "bold", offset: 0, length: 3 }, { type: "italic", offset: 4, length: 1 }]);
-    expect(cleanEntities("nope", "abcde")).toEqual([]);
-    expect(cleanEntities(Array.from({ length: 500 }, () => ({ type: "bold", offset: 0, length: 1 })), "abcde")).toHaveLength(200);
+    expect(cleanEntities(raw, "abcde", ORIGIN)).toEqual([{ type: "bold", offset: 0, length: 3 }, { type: "italic", offset: 4, length: 1 }]);
+    expect(cleanEntities("nope", "abcde", ORIGIN)).toEqual([]);
+    expect(cleanEntities(Array.from({ length: 500 }, () => ({ type: "bold", offset: 0, length: 1 })), "abcde", ORIGIN)).toHaveLength(200);
+    const linked = (url: unknown, base: string | null = ORIGIN) => cleanEntities([{ type: "text_link", offset: 0, length: 3, url }], "abcde", base).length;
+    expect([`${ORIGIN}/app/#promises/owe`, `${ORIGIN}/admin/#promises`].map((u) => linked(u))).toEqual([1, 1]);
+    for (const url of [`${ORIGIN}.evil.test/app/`, `https://me@brain.example.test/app/`, `${ORIGIN}/s/x`, "javascript:alert(1)", "tg://user?id=1", undefined]) expect([url, linked(url)]).toEqual([url, 0]);
+    expect(linked(`${ORIGIN}/app/`, null)).toBe(0);
+    // A public address no browser can read gives no links, instead of stopping the edit.
+    for (const base of ["https://brain.example.test:99999", "https://brain.example.test:"]) expect([base, publicBase({ MEMRAIN_PUBLIC_URL: base })]).toEqual([base, null]);
+    expect(linked(`${ORIGIN}/app/`, publicBase({ MEMRAIN_PUBLIC_URL: "https://brain.example.test:99999" }))).toBe(0);
+    expect(publicBase({ MEMRAIN_PUBLIC_URL: "https://brain.example.test:8443/" })).toBe("https://brain.example.test:8443");
     // A boundary inside an emoji's surrogate pair would make Telegram refuse the edit.
-    expect(cleanEntities([{ type: "bold", offset: 1, length: 1 }, { type: "bold", offset: 0, length: 1 }, { type: "italic", offset: 0, length: 2 }], "😀x"))
+    expect(cleanEntities([{ type: "bold", offset: 1, length: 1 }, { type: "bold", offset: 0, length: 1 }, { type: "italic", offset: 0, length: 2 }], "😀x", ORIGIN))
       .toEqual([{ type: "italic", offset: 0, length: 2 }]);
   });
 });
@@ -221,6 +242,11 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       env: ENV, fetch: tg.fetch, sendRetryDelaysMs: [1], ...(llm ? { intentLlm: llm } : {}),
       ...(chat_ ? { chat: { ...chat_, embedFn: null, embedQuery: deterministicEmbedQuery } } : {}),
     });
+  /** The hold of a run that died or froze runs out: the next run may take its update. */
+  const expireClaims = () => e.query(`UPDATE cycle_locks SET ttl_expires_at = now() - interval '1 second', last_refreshed_at = now() - interval '1 hour' WHERE id LIKE 'telegram:%'`);
+  const over = <T extends object>(o: T, patch: Partial<Record<keyof T, unknown>>): T => new Proxy(o, {
+    get: (t, k) => { const v = k in patch ? patch[k as keyof T] : t[k as keyof T]; return typeof v === "function" && !(k in patch) ? v.bind(t) : v; },
+  });
   const delivery = async (recipient: string, chat: number) => (await e.query<{ message_id: unknown; loop_ids: unknown }>(
     `SELECT message_id, loop_ids FROM digest_deliveries WHERE recipient = $1 AND chat_id = $2 AND day = $3::date`, [recipient, chat, DAY])).rows[0]!;
   const asIds = (v: unknown) => (Array.isArray(v) ? v : String(v).replace(/[{}]/g, "").split(",")).map(Number);
@@ -317,21 +343,29 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect((await state("ORA_LATER")).status).toBe("open");
     const reply = tg.sent()[0]!.body;
     expect(String(reply.text).split("\n")[0]).toBe("\u041F\u043E\u043D\u044F\u043B — \u043E\u0442\u043C\u0435\u0442\u0438\u043B \u043A\u0430\u043A \u043D\u0435\u043D\u0443\u0436\u043D\u043E\u0435: 1, 2, 3.");
-    expect(reply.reply_markup).toEqual({ inline_keyboard: [[{ text: "\u041E\u0442\u043C\u0435\u043D\u0438\u0442\u044C", callback_data: `u:${u}` }]] });
+    expect(reply.reply_markup).toEqual({ inline_keyboard: [[{ text: "\u041E\u0442\u043C\u0435\u043D\u0438\u0442\u044C", callback_data: undoOf(reply) }]] });
+    expect(undoOf(reply)).toMatch(new RegExp(`^u:${u}:\\d{13}$`));
     // The waiting list shows why each one closed.
     const dropped = await listLoops(e, undefined, { status: "dropped" });
     expect(dropped.filter((l) => l.closed_by === "owner_not_needed").map((l) => l.id).sort()).toEqual([...ownerItems].sort());
 
     // An Undo pressed (or forged) in another chat does nothing.
     const elsewhere = fakeTelegram();
-    await job("21", null, { callback: { id: "cb0", data: `u:${u}`, message_id: 777, text: "x" } }, elsewhere);
+    await job("21", null, { callback: { id: "cb0", data: undoOf(reply), message_id: 777, text: "x" } }, elsewhere);
     expect((await state("ORA_A")).status).toBe("dropped");
     expect(elsewhere.of("answerCallbackQuery")[0]!.body.text).toBe("This button no longer works.");
+
+    // An Undo from before buttons said which answer they take back changes nothing, and says where to bring an item back.
+    const old = fakeTelegram();
+    await job("11", null, { callback: { id: "cb0b", data: `u:${u}`, message_id: 777, text: String(reply.text) } }, old);
+    expect((await state("ORA_A")).status).toBe("dropped");
+    expect(String(old.of("answerCallbackQuery")[0]!.body.text)).toContain("What Memrain set aside, Bring back");
+    expect(old.of("editMessageText")).toEqual([]);
 
     // Undo puts exactly them back.
     const undo = fakeTelegram();
     const bold = [{ type: "bold", offset: 0, length: 5 }];
-    await job("11", null, { callback: { id: "cb1", data: `u:${u}`, message_id: 777, text: String(reply.text), entities: bold } }, undo);
+    await job("11", null, { callback: { id: "cb1", data: undoOf(reply), message_id: 777, text: String(reply.text), entities: bold } }, undo);
     for (const key of ["ORA_A", "ORA_B", "ORA_C"]) expect((await state(key)).status).toBe("open");
     expect(undo.of("answerCallbackQuery")[0]!.body.text).toBe("Back on the list.");
     const undone = undo.of("editMessageText")[0]!.body;
@@ -339,6 +373,426 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(String(undone.text).endsWith("\n\n↩ Back on the list.")).toBe(true);
     expect(undone.entities).toEqual(bold);
     expect(undone.parse_mode).toBeUndefined();
+  });
+
+  // Value: protects=a reply that waited out a rate limit going out with its Undo; fails_when=only its text is kept;
+  // why_new=the rate limit case in telegram_member sends an answer, which has no button; seam=none
+  it("sends a rate-limited reply again with its Undo", async () => {
+    const said = { update_id: update, text: "I don't need to answer 1", reply_to: { message_id: digestMessage, text: digestText } };
+    const model = intentModel({ intent: "digest_feedback", action: "not_needed", items: [1], lang: "en" });
+    const limited = fakeTelegram();
+    let refused: Record<string, unknown> = {};
+    const fetch: FetchFn = async (url, init) => {
+      if (!url.endsWith("/sendMessage")) return limited.fetch(url, init);
+      refused = JSON.parse(String(init.body)) as Record<string, unknown>;
+      return Response.json({ ok: false, error_code: 429, parameters: { retry_after: 90 } }, { status: 429 });
+    };
+    await expect(job("11", null, said, { ...limited, fetch }, model.llm)).rejects.toBeInstanceOf(DeferJobError);
+    const again = fakeTelegram();
+    await job("11", null, said, again, model.llm);
+    expect(undoOf(refused)).toStartWith(`u:${said.update_id}:`);
+    expect(again.sent()[0]!.body).toMatchObject({ text: refused.text, reply_markup: refused.reply_markup });
+    expect(model.prompts).toHaveLength(1);
+    await job("11", null, { callback: { id: "cb0c", data: undoOf(again.sent()[0]!.body), message_id: 777, text: "x" } }, fakeTelegram());
+    expect((await state("ORA_A")).status).toBe("open");
+  });
+
+  // Value: protects=what a person answered after a run that stopped before its reply was sent; fails_when=the next run reads the
+  // message again, or builds the reply from the items as they are by then, so that its Undo takes the later answer back;
+  // why_new=the rate limit case above keeps its reply only once Telegram refused it
+  it("repeats the reply saved with the change after a stop, and its Undo leaves a later answer alone", async () => {
+    const said = { update_id: update, text: "I don't need to answer all these emails", reply_to: { message_id: digestMessage, text: digestText } };
+    const model = intentModel({ intent: "digest_feedback", action: "not_needed", items: "all", lang: "en" });
+    const first = fakeTelegram();
+    let kept: string | null = null;
+    const fetch: FetchFn = async (url, init) => {
+      if (url.endsWith("/sendMessage")) kept = (await e.query<{ pending_reply: string | null }>(`SELECT pending_reply FROM telegram_updates WHERE update_id = $1`, [said.update_id])).rows[0]!.pending_reply;
+      return first.fetch(url, init);
+    };
+    await job("11", null, said, { ...first, fetch }, model.llm);
+    const reply = first.sent()[0]!.body;
+    const stopped = (pending: string | null) => e.query(`UPDATE telegram_updates SET state = 'answering', pending_reply = $2 WHERE update_id = $1`, [said.update_id, pending]);
+    await stopped(kept);
+    await e.query(`UPDATE open_loops SET status = 'done', closed_by = 'owner_done', closed_at = now() + interval '1 second' WHERE id = $1`, [ids.ORA_A]);
+    const again = fakeTelegram();
+    await job("11", null, said, again, model.llm);
+    expect(again.sent()[0]!.body).toMatchObject({ text: reply.text, reply_markup: reply.reply_markup });
+    expect(model.prompts).toHaveLength(1);
+
+    // A change without its reply, as the release before kept it: neither read again nor offered to be taken back.
+    await stopped(null);
+    const bare = fakeTelegram();
+    await job("11", null, said, bare, model.llm);
+    expect(bare.sent()[0]!.body.text).toBe("Your answer about these items is saved.");
+    expect(bare.sent()[0]!.body.reply_markup).toBeUndefined();
+    expect(model.prompts).toHaveLength(1);
+
+    await job("11", null, { callback: { id: "cb0d", data: undoOf(again.sent()[0]!.body), message_id: 777, text: "x" } }, fakeTelegram());
+    expect((await state("ORA_A")).status).toBe("done");
+    for (const key of ["ORA_B", "ORA_C"]) expect((await state(key)).status).toBe("open");
+    await e.query(`UPDATE open_loops SET status = 'open', closed_by = NULL, closed_at = NULL WHERE id = $1`, [ids.ORA_A]);
+  });
+
+  // Value: protects=an answer a person took back, when the worker that lost the job wakes up late; fails_when=the late run applies
+  // the message again, sends a second reply, or moves the finished update back to answering, whether its signal says it
+  // lost the job or not; why_new=the case above stops a run, it never has two at once; seam=intentLlm, the model stand-in.
+  it("a run that lost the job changes nothing once another finished it", async () => {
+    for (const told of [true, false]) {
+      const said = { update_id: update, text: "I don't need to answer all these emails", reply_to: { message_id: digestMessage, text: digestText } };
+      const model = intentModel({ intent: "digest_feedback", action: "not_needed", items: "all", lang: "en" });
+      let resume = () => {}, asked = () => {};
+      const go = new Promise<void>((r) => { resume = r; });
+      const begun = new Promise<void>((r) => { asked = r; });
+      const lost = new AbortController();
+      const late = fakeTelegram();
+      const orphan = runTelegramUpdateJob(db.storage, { chat_id: "11", member_id: null, link_id: "l11", ...said }, {
+        env: ENV, fetch: late.fetch, sendRetryDelaysMs: [1], intentLlm: async (input) => { asked(); await go; return model.llm(input); },
+      }, lost.signal);
+      await begun;
+      if (told) lost.abort(new Error("lost the claim"));
+      await expireClaims();
+      const current = fakeTelegram();
+      await job("11", null, said, current, model.llm);
+      expect((await state("ORA_A")).status).toBe("dropped");
+      await job("11", null, { callback: { id: "cb0f", data: undoOf(current.sent()[0]!.body), message_id: 777, text: "x" } }, fakeTelegram());
+      expect((await state("ORA_A")).status).toBe("open");
+      resume();
+      const end = await orphan.catch((err: Error) => err.message);
+      for (const key of ["ORA_A", "ORA_B", "ORA_C"]) expect((await state(key)).status).toBe("open");
+      expect(late.sent()).toHaveLength(0);
+      expect((await e.query(`SELECT state, pending_reply FROM telegram_updates WHERE update_id = $1`, [said.update_id])).rows).toEqual([{ state: "answered", pending_reply: null }]);
+      expect(end).toEqual(told ? "lost the claim" : { update_id: said.update_id, skipped: "answered" });
+    }
+  });
+
+  // Value: protects=a later press, when an earlier press runs a second time or late; fails_when=a button's change is saved apart
+  // from its answer, so the next run of it changes the item again; why_new=no other test runs one press twice.
+  it("a button press run twice acts once", async () => {
+    await e.query(`UPDATE open_loops SET status = 'open', closed_at = NULL, closed_by = NULL WHERE id = $1`, [ids.ORA_A]);
+    const press = { update_id: update, callback: { id: "cb0g", data: `d:${ids.ORA_A}`, message_id: digestMessage, text: digestText, entities: digest.entities } };
+    // The first run stops at the first call to Telegram: its change is saved by then.
+    const stopped: FetchFn = () => new Promise(() => {});
+    void runTelegramUpdateJob(db.storage, { chat_id: "11", member_id: null, link_id: "l11", ...press }, { env: ENV, fetch: stopped });
+    for (let i = 0; i < 200 && (await state("ORA_A")).status === "open"; i++) await Bun.sleep(20);
+    expect((await state("ORA_A")).status).toBe("done");
+    // Its person puts the item back meanwhile.
+    await e.query(`UPDATE open_loops SET status = 'open', closed_at = NULL, closed_by = NULL WHERE id = $1`, [ids.ORA_A]);
+    await expireClaims();
+    const again = fakeTelegram();
+    expect(await job("11", null, press, again)).toMatchObject({ outcome: "button", toast: "Done ✓" });
+    expect((await state("ORA_A")).status).toBe("open");
+    // The stopped run left the old buttons: this one draws the message as the items stand now, once.
+    expect(again.of("editMessageText")).toHaveLength(1);
+    expect(again.of("editMessageText")[0]!.body).toMatchObject({ message_id: digestMessage, text: digestText, reply_markup: { inline_keyboard: ownerItems.map((_, i) => expect.arrayContaining([expect.objectContaining({ text: `${i + 1} ✓ Done` })])) } });
+    const third = fakeTelegram();
+    expect(await job("11", null, press, third)).toMatchObject({ skipped: "answered" });
+    expect(third.calls).toHaveLength(0);
+  });
+
+  // Value: protects=the marks and the Undo after a press whose server stopped; fails_when=the retry of a press, or of an Undo under
+  // a reply, sends no redraw; why_new=the case above puts the item back, so its redraw shows no mark; seam=none
+  it("draws the buttons a stopped run left undrawn", async () => {
+    const stops = async (press: Record<string, unknown>) => {
+      let told = () => {};
+      const begun = new Promise<void>((r) => { told = r; });
+      void runTelegramUpdateJob(db.storage, { chat_id: "11", member_id: null, link_id: "l11", ...press }, { env: ENV, fetch: () => { told(); return new Promise(() => {}); } });
+      await begun;
+      await expireClaims();
+      const again = fakeTelegram();
+      await job("11", null, press, again);
+      return again.of("editMessageText").map((c) => c.body);
+    };
+    const [marked] = await stops({ update_id: ++update, callback: { id: "cb0h", data: `d:${ids.ORA_A}`, message_id: digestMessage, text: digestText, entities: digest.entities } });
+    expect((await state("ORA_A")).status).toBe("done");
+    expect(String(marked!.text)).toContain("1. ✓ Reply owed: ORA_A");
+    expect(undoOf(marked!)).toStartWith(`r:${ids.ORA_A}:`);
+    await job("11", null, { callback: { id: "cb0i", data: undoOf(marked!), message_id: digestMessage, text: String(marked!.text) } }, fakeTelegram());
+
+    const said = fakeTelegram();
+    await job("11", null, { text: "I don't need to answer 1", reply_to: { message_id: digestMessage, text: digestText } }, said,
+      intentModel({ intent: "digest_feedback", action: "not_needed", items: [1], lang: "en" }).llm);
+    const [undone] = await stops({ update_id: ++update, callback: { id: "cb0j", data: undoOf(said.sent()[0]!.body), message_id: 777, text: "x" } });
+    expect((await state("ORA_A")).status).toBe("open");
+    expect(undone).toMatchObject({ message_id: 777, text: "x\n\n↩ Back on the list.", reply_markup: { inline_keyboard: [] } });
+  });
+
+  // Value: protects=one reply, one page, one paid answer and the person's later change, wherever a run of a message stops and
+  // another run of it starts; fails_when=two runs work on one message at the same time, or a run whose hold ended still writes
+  // or sends; why_new=the cases around it stop a run at one place each, and every fix there left the next place open;
+  // seam=leaseClock, the clock a send's start is measured by.
+  it("one run works on a message at a time, wherever the first one stops", async () => {
+    const clock = leaseClock.now;
+    const sonnetFn = () => { let turns = 0; const fn: SonnetFn = async () => { turns++; return { text: JSON.stringify({ answer: "In the shed.", citations: [], gaps: [] }), modelId: "eu.anthropic.claude-haiku-5-5", usage: { inputTokens: 1, outputTokens: 1 } }; }; return { fn, turns: () => turns }; };
+    const reopen = () => e.query(`UPDATE open_loops SET status = 'open', closed_at = NULL, closed_by = NULL WHERE id = $1`, [ids.ORA_A]);
+    const digestOn = () => e.query(`UPDATE telegram_bot SET owner_digest = true WHERE id = 1`);
+    const at = "2026-12-11T08:00:00Z";
+    const slugOf = (id: number) => `telegram/2026-12-11-${id}`;
+    /** One message of each kind, what its person does after it was handled, and what must still hold then. */
+    const kinds: Record<string, { payload: () => Record<string, unknown>; reset?: () => Promise<unknown>; later: (id: number) => Promise<unknown>; kept: (id: number) => Promise<unknown>; is: unknown }> = {
+      note: {
+        payload: () => ({ text: "/note Buy a hose", at }),
+        later: (id) => putPage(db.storage, { slug: slugOf(id), type: "note", title: "Hose", markdown_body: "Buy a green hose", ...(NOTE_SOURCE ? { source_id: NOTE_SOURCE } : {}) }),
+        kept: async (id) => (await e.query(`SELECT p.markdown_body AS body, (SELECT count(*)::int FROM page_versions v WHERE v.slug = p.slug) AS versions FROM pages p WHERE p.slug = $1`, [slugOf(id)])).rows,
+        is: [{ body: "Buy a green hose", versions: 2 }],
+      },
+      question: { payload: () => ({ text: "/ask Where is the hose?", at }), reset: () => e.query(`UPDATE telegram_chats SET thread_id = NULL WHERE chat_id = 11`), later: async () => {}, kept: async () => null, is: null },
+      command: { payload: () => ({ text: "/digest off" }), reset: digestOn, later: digestOn, kept: async () => (await e.query(`SELECT owner_digest AS on FROM telegram_bot WHERE id = 1`)).rows, is: [{ on: true }] },
+      button: { payload: () => ({ callback: { id: "cb0p", data: `d:${ids.ORA_A}`, message_id: digestMessage, text: digestText, entities: digest.entities } }), reset: reopen, later: reopen, kept: async () => (await state("ORA_A")).status, is: "open" },
+      feedback: { payload: () => ({ text: "I don't need to answer 1", reply_to: { message_id: digestMessage, text: digestText } }), reset: reopen, later: reopen, kept: async () => (await state("ORA_A")).status, is: "open" },
+    };
+    const start = (id: number, payload: Record<string, unknown>, tg: ReturnType<typeof fakeTelegram>, sonnet: ReturnType<typeof sonnetFn>, stop?: { at: number; reached: (where: string) => void; go: Promise<void> }) => {
+      let calls = 0;
+      const pause = async (where: string) => { if (stop !== undefined && ++calls === stop.at) { stop.reached(where); await stop.go; } };
+      const engine = over(e, {
+        query: async (sql: string, params?: unknown[]) => { const r = await e.query(sql, params); await pause("a query"); return r; },
+        transaction: async (fn: (tx: Engine) => Promise<unknown>) => { const r = await e.transaction(fn); await pause("a transaction"); return r; },
+      });
+      const model = intentModel({ intent: "digest_feedback", action: "not_needed", items: [1], lang: "en" });
+      return runTelegramUpdateJob(over(db.storage, { engine: () => engine }), { update_id: id, chat_id: "11", member_id: null, link_id: "l11", ...payload }, {
+        env: ENV, sendRetryDelaysMs: [1],
+        fetch: async (url, init) => {
+          const method = url.split("/").at(-1)!;
+          if (method === "sendChatAction") return tg.fetch(url, init);
+          await pause(`before ${method}`);
+          const r = await tg.fetch(url, init);
+          await pause(`after ${method}`);
+          return r;
+        },
+        intentLlm: async (input) => { const r = await model.llm(input); await pause("the reading"); return r; },
+        chat: { sonnetFn: async (c) => { const r = await sonnet.fn(c); await pause("the answer"); return r; }, embedFn: null, embedQuery: deterministicEmbedQuery },
+      }).then((r) => ({ ...r }), (err: unknown) => err instanceof DeferJobError ? { deferred: true } : { error: String(err) }) as Promise<Record<string, unknown>>;
+    };
+    try {
+      for (const [kind, k] of Object.entries(kinds)) for (const died of [false, true]) for (let stopAt = 1; ; stopAt++) {
+        await k.reset?.();
+        const id = ++update;
+        const payload = k.payload();
+        const tg = fakeTelegram();
+        const sonnet = sonnetFn();
+        let where = "";
+        let go = () => {}, reached = () => {};
+        const resumed = new Promise<void>((r) => { go = r; });
+        const stopped = new Promise<void>((r) => { reached = r; });
+        const first = start(id, payload, tg, sonnet, { at: stopAt, reached: (w) => { where = w; reached(); }, go: resumed });
+        await Promise.race([stopped, first]);
+        if (where === "") break;
+        const begun = tg.sent().length + (where === "before sendMessage" ? 1 : 0);
+        const answering = kind === "question" && (await e.query(`SELECT 1 FROM telegram_updates WHERE update_id = $1 AND state = 'answering' AND pending_reply IS NULL`, [id])).rows.length > 0;
+        const seen = { kind, died, stopAt, where };
+        if (died) {
+          await expireClaims();
+          leaseClock.now = () => clock() + 61_000;
+        }
+        const second = await start(id, payload, tg, sonnet);
+        if (died) expect({ ...seen, deferred: second.deferred, error: second.error }).toEqual({ ...seen, deferred: undefined, error: undefined });
+        else if (second.deferred === true) expect({ ...seen, sent: tg.sent().length }).toEqual({ ...seen, sent: where === "before sendMessage" ? begun - 1 : begun });
+        if (second.deferred !== true) await k.later(id);
+        go();
+        const end = await first;
+        expect({ ...seen, error: end.error }).toEqual({ ...seen, error: undefined });
+        if (second.deferred === true) {
+          expect({ ...seen, first: end.skipped ?? end.deferred }).toEqual({ ...seen, first: undefined });
+          await k.later(id);
+        }
+        // Whatever comes after changes nothing more.
+        const third = await start(id, payload, tg, sonnet);
+        const replies = tg.sent().length;
+        expect({ ...seen, third: third.skipped, kept: await k.kept(id), turns: sonnet.turns() <= 1 }).toEqual({ ...seen, third: "answered", kept: k.is, turns: true });
+        // Only a process that died once its send had begun leaves open whether the reply arrived.
+        const most = kind === "button" ? 0 : died && begun > 0 ? 2 : 1;
+        expect({ ...seen, replies: replies <= most && replies >= Math.min(most, 1) }).toEqual({ ...seen, replies: true });
+        if (!(died && answering)) expect({ ...seen, texts: tg.sent().map((c) => c.body.text).filter((t) => t === REPLIES.error) }).toEqual({ ...seen, texts: [] });
+        leaseClock.now = clock;
+      }
+      // A question whose job was stopped before its turn began is answered by the next run, not with "try again".
+      const lost = new AbortController();
+      const stopped = over(e, { transaction: async (fn: (tx: Engine) => Promise<unknown>) => { const r = await e.transaction(fn); lost.abort(new Error("lost the job")); return r; } });
+      const [id, tg, sonnet] = [++update, fakeTelegram(), sonnetFn()];
+      const asked = kinds.question!.payload();
+      await kinds.question!.reset!();
+      await expect(runTelegramUpdateJob(over(db.storage, { engine: () => stopped }), { update_id: id, chat_id: "11", member_id: null, link_id: "l11", ...asked }, { env: ENV, fetch: tg.fetch }, lost.signal)).rejects.toThrow("lost the job");
+      expect(await start(id, asked, tg, sonnet)).toMatchObject({ outcome: "answered" });
+      expect([sonnet.turns(), tg.sent().map((c) => c.body.text === REPLIES.error)]).toEqual([1, [false]]);
+    } finally {
+      leaseClock.now = clock;
+      await reopen();
+      update++;
+    }
+  });
+
+  // Value: protects=a reply Telegram took being sent once while its worker lives, and a slow database costing no attempt;
+  // fails_when=the save after the send fails and the next run sends again, or slow leases use up the attempts without one send;
+  // why_new=the case above has a database that always answers; seam=leaseClock.
+  it("a reply Telegram took is not sent again when saving that fails at first, and slow leases cost no attempt", async () => {
+    const tg = fakeTelegram();
+    let failures = 2;
+    const broken = over(e, { query: async (sql: string, params?: unknown[]) => {
+      if (tg.sent().length > 0 && params?.[1] === "answered" && failures > 0 && failures--) throw Object.assign(new Error("connection reset"), { code: "ECONNRESET" });
+      return e.query(sql, params);
+    } });
+    const said = { chat_id: "11", member_id: null, link_id: "l11", text: "/help" };
+    expect(await runTelegramUpdateJob(over(db.storage, { engine: () => broken }), { update_id: ++update, ...said }, { env: ENV, fetch: tg.fetch, sendRetryDelaysMs: [1] })).toMatchObject({ outcome: "answered" });
+    expect([failures, tg.sent().length]).toEqual([0, 1]);
+
+    // A run that wakes up while the next one is sending leaves the reply to it.
+    const waits = () => { let open = () => {}; const gate = new Promise<void>((done) => { open = done; }); return { open, gate }; };
+    const [woken, sending, sent] = [waits(), waits(), waits()];
+    const out = fakeTelegram();
+    const id = ++update;
+    let begun = false;
+    const frozen = over(e, { transaction: async (fn: (tx: Engine) => Promise<unknown>) => { const done = await e.transaction(fn); begun = true; await woken.gate; return done; } });
+    const first = runTelegramUpdateJob(over(db.storage, { engine: () => frozen }), { update_id: id, ...said }, { env: ENV, fetch: out.fetch }).catch((err: unknown) => err);
+    while (!begun) await Bun.sleep(5);
+    await expireClaims();
+    const second = runTelegramUpdateJob(db.storage, { update_id: id, ...said }, { env: ENV, fetch: async (url, init) => { sending.open(); await sent.gate; return out.fetch(url, init); } });
+    await sending.gate;
+    woken.open();
+    expect(await first).toBeInstanceOf(DeferJobError);
+    sent.open();
+    expect(await second).toMatchObject({ outcome: "answered" });
+    expect(out.sent()).toHaveLength(1);
+
+    const clock = leaseClock.now;
+    let late = 0;
+    leaseClock.now = () => clock() + late;
+    const slow = (ms: number) => over(e, { transaction: async (fn: (tx: Engine) => Promise<unknown>) => {
+      let leased = false;
+      const r = await e.transaction((tx) => fn(over(tx, { query: (sql: string, params?: unknown[]) => { leased ||= sql.includes("INSERT INTO telegram_send_leases"); return tx.query(sql, params); } })));
+      if (leased) late += ms;
+      return r;
+    } });
+    try {
+      for (const [ms, runs] of [[6_000, 1], [31_000, 2]] as const) {
+        const replies = fakeTelegram();
+        const next = ++update;
+        for (let i = 1; i < runs; i++) {
+          expect(await runTelegramUpdateJob(over(db.storage, { engine: () => slow(ms) }), { update_id: next, ...said }, { env: ENV, fetch: replies.fetch, sendRetryDelaysMs: [1] }).catch((err: unknown) => err)).toBeInstanceOf(DeferJobError);
+          expect(replies.sent()).toHaveLength(0);
+        }
+        expect(await runTelegramUpdateJob(runs === 1 ? over(db.storage, { engine: () => slow(ms) }) : db.storage, { update_id: next, ...said }, { env: ENV, fetch: replies.fetch, sendRetryDelaysMs: [1] })).toMatchObject({ outcome: "answered" });
+        expect(replies.sent()).toHaveLength(1);
+      }
+    } finally {
+      leaseClock.now = clock;
+      update++;
+    }
+  });
+
+  // Value: protects=the one paid answer to a question; fails_when=a job stopped just before the turn uses it up, or one failed
+  // write throws the finished answer away, and the person reads "something went wrong"; why_new=the cases above stop
+  // between database calls and never inside one, and their database always answers; seam=none
+  it("a question keeps its answer when its job stops just before the turn, or saving the answer fails at first", async () => {
+    let turns = 0;
+    const chat = { sonnetFn: (async () => { turns++; return { text: JSON.stringify({ answer: "In the shed.", citations: [], gaps: [] }), modelId: "eu.anthropic.claude-haiku-5-5", usage: { inputTokens: 1, outputTokens: 1 } }; }) as SonnetFn, embedFn: null, embedQuery: deterministicEmbedQuery };
+    const inside = (before: (sql: string) => void) => over(db.storage, { engine: () => over(e, {
+      transaction: (fn: (tx: Engine) => Promise<unknown>) => e.transaction((tx) => fn(over(tx, { query: async (sql: string, params?: unknown[]) => { before(sql); return tx.query(sql, params); } }))),
+    }) });
+    const asked = { chat_id: "11", member_id: null, link_id: "l11", text: "/ask Where is the hose?" };
+    const said = (tg: ReturnType<typeof fakeTelegram>) => tg.sent().map((c) => c.body.text === REPLIES.error);
+    // A question in a thread is read with it first, a model call of its own.
+    const newThread = () => e.query(`UPDATE telegram_chats SET thread_id = NULL WHERE chat_id = 11`);
+
+    await newThread();
+    const [tg, lost, id] = [fakeTelegram(), new AbortController(), ++update];
+    const stops = inside((sql) => { if (sql.includes("SET state = 'answering'")) lost.abort(new Error("lost the job")); });
+    await expect(runTelegramUpdateJob(stops, { update_id: id, ...asked }, { env: ENV, fetch: tg.fetch, chat }, lost.signal)).rejects.toThrow("lost the job");
+    expect([turns, said(tg)]).toEqual([0, []]);
+    expect(await runTelegramUpdateJob(db.storage, { update_id: id, ...asked }, { env: ENV, fetch: tg.fetch, chat })).toMatchObject({ outcome: "answered" });
+    expect([turns, said(tg)]).toEqual([1, [false]]);
+
+    const out = fakeTelegram();
+    let failures = 2;
+    turns = 0;
+    await newThread();
+    const fails = inside((sql) => { if (turns > 0 && failures > 0 && sql.includes("UPDATE telegram_updates SET pending_reply")) { failures--; throw Object.assign(new Error("connection reset"), { code: "ECONNRESET" }); } });
+    expect(await runTelegramUpdateJob(fails, { update_id: ++update, ...asked }, { env: ENV, fetch: out.fetch, chat, sendRetryDelaysMs: [1] })).toMatchObject({ outcome: "answered" });
+    expect([failures, turns, said(out)]).toEqual([0, 1, [false]]);
+
+    // Saved, and then the database fails once while the right to send is taken: the queue runs the job again.
+    const later = fakeTelegram();
+    failures = 1;
+    turns = 0;
+    await newThread();
+    const unsent = inside((sql) => { if (failures > 0 && sql.includes("INSERT INTO telegram_send_leases")) { failures--; throw Object.assign(new Error("connection reset"), { code: "ECONNRESET" }); } });
+    await expect(runTelegramUpdateJob(unsent, { update_id: ++update, ...asked }, { env: ENV, fetch: later.fetch, chat, sendRetryDelaysMs: [1] })).rejects.toThrow("connection reset");
+    expect(await runTelegramUpdateJob(db.storage, { update_id: update, ...asked }, { env: ENV, fetch: later.fetch, chat })).toMatchObject({ outcome: "answered" });
+    expect([turns, said(later)]).toEqual([1, [false]]);
+    update++;
+  });
+
+  // Value: protects=a message whose worker is gone being taken over in time; fails_when=the setting for the long background
+  // work also holds a message or a redraw, until the queue gives the job up; why_new=no test sets it here; seam=none
+  it("a long wait set for other locks does not hold a message or a redraw", async () => {
+    const before = process.env.MEMRAIN_LOCK_STEAL_GRACE_SECONDS;
+    process.env.MEMRAIN_LOCK_STEAL_GRACE_SECONDS = "1200";
+    const ended = new AbortController();
+    const id = ++update;
+    try {
+      const held = [await holdUpdate(e, id, ended.signal), await takeRedraw(e, "11", 4_242), await tryAcquireDbLock(e, "test:other", 1)];
+      ended.abort();
+      expect(held.every((h) => h !== null)).toBe(true);
+      const again = async (seconds: number) => {
+        await e.query(`UPDATE cycle_locks SET ttl_expires_at = now() - interval '1 second', last_refreshed_at = now() - $1 * interval '1 second' WHERE id LIKE 'telegram:%' OR id = 'test:other'`, [seconds]);
+        return [await holdUpdate(e, id, ended.signal), await takeRedraw(e, "11", 4_242), await tryAcquireDbLock(e, "test:other", 1)].map((h) => h !== null);
+      };
+      expect(await again(50)).toEqual([false, false, false]);
+      expect(await again(61)).toEqual([true, true, false]);
+    } finally {
+      if (before === undefined) delete process.env.MEMRAIN_LOCK_STEAL_GRACE_SECONDS;
+      else process.env.MEMRAIN_LOCK_STEAL_GRACE_SECONDS = before;
+      await e.query(`DELETE FROM cycle_locks WHERE id LIKE 'telegram:%' OR id = 'test:other'`);
+      update++;
+    }
+  });
+
+  // Value: protects=the digest showing what was pressed, when two buttons are pressed quickly; fails_when=the redraw of the
+  // first press, made before the second changed its item, reaches Telegram last and brings the old buttons back;
+  // why_new=every other case presses one button at a time; seam=none
+  it("two presses on one digest leave the buttons as the items stand", async () => {
+    for (const key of ["ORA_A", "ORA_B"]) await e.query(`UPDATE open_loops SET status = 'open', closed_at = NULL, closed_by = NULL WHERE id = $1`, [ids[key]]);
+    const tg = fakeTelegram();
+    let go = () => {}, reached = () => {};
+    const resumed = new Promise<void>((r) => { go = r; });
+    const drawing = new Promise<void>((r) => { reached = r; });
+    let held = false;
+    const slow: FetchFn = async (url, init) => {
+      if (url.endsWith("/editMessageText") && !held) { held = true; reached(); await resumed; }
+      return tg.fetch(url, init);
+    };
+    const press = (key: string, id: string) => job("11", null, { update_id: ++update, callback: { id, data: `d:${ids[key]}`, message_id: digestMessage, text: digestText, entities: digest.entities } }, { ...tg, fetch: slow });
+    const first = press("ORA_A", "cb0q");
+    await drawing;
+    const second = press("ORA_B", "cb0r");
+    await Promise.race([second, Bun.sleep(400)]);
+    go();
+    expect(await Promise.all([first, second])).toMatchObject([{ toast: "Done ✓" }, { toast: "Done ✓" }]);
+    const last = tg.of("editMessageText").at(-1)!.body;
+    expect(String(last.text)).toContain("1. ✓ Reply owed: ORA_A");
+    expect(String(last.text)).toContain("2. ✓ Reply owed: ORA_B");
+    for (const key of ["ORA_A", "ORA_B"]) await e.query(`UPDATE open_loops SET status = 'open', closed_at = NULL, closed_by = NULL WHERE id = $1`, [ids[key]]);
+  });
+
+  // Value: protects=a later choice about the digest, when an earlier command runs a second time; fails_when=the choice is saved
+  // apart from its reply, so the next run makes it again; why_new=no test runs one command twice.
+  it("a digest command run twice does not undo a later one", async () => {
+    const wanted = async () => (await e.query<{ on: boolean }>(`SELECT owner_digest AS on FROM telegram_bot WHERE id = 1`)).rows[0]!.on;
+    const before = await wanted();
+    const off = { update_id: ++update, text: "/digest off" };
+    // The first run stops at the first call to Telegram: its choice is saved by then.
+    void runTelegramUpdateJob(db.storage, { chat_id: "11", member_id: null, link_id: "l11", ...off }, { env: ENV, fetch: () => new Promise(() => {}) });
+    for (let i = 0; i < 200 && (await e.query(`SELECT 1 FROM telegram_send_leases WHERE chat_id = 11`)).rows.length === 0; i++) await Bun.sleep(20);
+    expect(await wanted()).toBe(false);
+    await job("11", null, { update_id: ++update, text: "/digest on" }, fakeTelegram());
+    const again = fakeTelegram();
+    // That run still holds the message; once its hold ran out, the next one says it again (it died, so the reply may arrive twice).
+    const wait = await job("11", null, off, again).catch((err: unknown) => err);
+    expect(wait).toBeInstanceOf(DeferJobError);
+    expect(again.sent()).toHaveLength(0);
+    await expireClaims();
+    await job("11", null, off, again);
+    expect(again.sent()).toHaveLength(1);
+    expect(await wanted()).toBe(true);
+    await e.query(`UPDATE telegram_bot SET owner_digest = $1 WHERE id = 1`, [before]);
   });
 
   // Value: protects=only the items a reply speaks of closing; fails_when=a reply that names nothing closes everything, a
@@ -350,9 +804,8 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const say = async (text: string, items: unknown, reply: { message_id: number; text: string } = { message_id: digestMessage, text: digestText }) => {
       const tg = fakeTelegram();
       const model = intentModel({ intent: "digest_feedback", action: "done", items, lang: "en" });
-      const u = update;
       await job("11", null, { text, reply_to: reply }, tg, model.llm);
-      return { u, text: String(tg.sent()[0]!.body.text), markup: tg.sent()[0]!.body.reply_markup, prompt: model.prompts[0]! };
+      return { undo: undoOf(tg.sent()[0]!.body), text: String(tg.sent()[0]!.body.text), markup: tg.sent()[0]!.body.reply_markup, prompt: model.prompts[0]! };
     };
     try {
       // The model names nothing, or says "all" for a message that does not.
@@ -371,7 +824,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const answered = await say("done 1", [1], { message_id: 901, text: question.text });
       expect(answered.text).toStartWith("Got it — marked done: 1.");
       expect(await open()).toBe("done,open,open");
-      await job("11", null, { callback: { id: "cb7", data: `u:${answered.u}`, message_id: 777, text: "x" } }, fakeTelegram());
+      await job("11", null, { callback: { id: "cb7", data: answered.undo, message_id: 777, text: "x" } }, fakeTelegram());
 
       expect((await say("I answered all these emails", "all")).text).toStartWith("Got it — marked done: 1, 2.");
       expect(await open()).toBe("done,done,open");
@@ -394,9 +847,8 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const later = async (text: string, answer: Record<string, unknown>, reply = { message_id: digestMessage, text: digestText }) => {
       const tg = fakeTelegram();
       const model = intentModel({ intent: "digest_feedback", action: "later", lang: "en", items: null, until: null, when: null, ...answer });
-      const u = update;
       await runTelegramUpdateJob(db.storage, { update_id: update++, chat_id: "11", member_id: null, link_id: "l11", text, reply_to: reply }, { env: ENV, fetch: tg.fetch, sendRetryDelaysMs: [1], intentLlm: model.llm, now });
-      return { u, text: String(tg.sent()[0]!.body.text), prompt: model.prompts[0]! };
+      return { undo: undoOf(tg.sent()[0]!.body), text: String(tg.sent()[0]!.body.text), prompt: model.prompts[0]! };
     };
     const until = async (key: string) => {
       const v = (await e.query<{ at: unknown; status: string }>(`SELECT snoozed_until AS at, status FROM open_loops WHERE id = $1`, [ids[key]])).rows[0]!;
@@ -409,7 +861,13 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       // The day starts at midnight in the reader's own zone (Berlin), before that morning's digest.
       expect(await until("ORA_B")).toEqual(["open", "2126-12-24T23:00:00.000Z"]);
       expect(await until("ORA_A")).toEqual(["open", null]);
-      await job("11", null, { callback: { id: "l1", data: `u:${two.u}`, message_id: 777, text: "x" } }, fakeTelegram());
+      // Moved to another day since: the first reply's Undo takes nothing back, the second one's does.
+      const moved = await later("2 rather on New Year's Day", { items: [2], until: "2127-01-01", when: "on New Year's Day" });
+      const first = fakeTelegram();
+      await job("11", null, { callback: { id: "l0", data: two.undo, message_id: 777, text: "x" } }, first);
+      expect(first.of("answerCallbackQuery")[0]!.body.text).toBe("Nothing to undo.");
+      expect(await until("ORA_B")).toEqual(["open", "2126-12-31T23:00:00.000Z"]);
+      await job("11", null, { callback: { id: "l1", data: moved.undo, message_id: 777, text: "x" } }, fakeTelegram());
       expect(await until("ORA_B")).toEqual(["open", null]);
 
       // No day named: a week. No item named: asked, with the day kept in the example.
@@ -439,6 +897,13 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const drawn = tap.of("editMessageText")[0]!.body;
       expect(String(drawn.text)).toContain("1. ⏰ Reply owed: ORA_A");
       expect((drawn.reply_markup as { inline_keyboard: Array<Array<{ text: string }>> }).inline_keyboard[0]!.map((b) => b.text)).toEqual(["1 ↩ Undo"]);
+      // The message as it was before, on another device: its button does not move the day.
+      const stored = (await e.query<{ at: string }>(`UPDATE open_loops SET snoozed_until = snoozed_until + interval '30 days' WHERE id = $1 RETURNING snoozed_until::text AS at`, [ids.ORA_A])).rows[0]!.at;
+      const stale = fakeTelegram();
+      await runTelegramUpdateJob(db.storage, { update_id: update++, chat_id: "11", member_id: null, link_id: "l11",
+        callback: { id: "l4", data: `l:${ids.ORA_A}`, message_id: digestMessage, text: digestText, entities: digest.entities } }, { env: ENV, fetch: stale.fetch, sendRetryDelaysMs: [1] });
+      expect(String(stale.of("answerCallbackQuery")[0]!.body.text)).toMatch(/^This one comes back on \d+ \w+(?: \d{4})? already\. For another day, tap Undo first\.$/);
+      expect((await e.query<{ at: string }>(`SELECT snoozed_until::text AS at FROM open_loops WHERE id = $1`, [ids.ORA_A])).rows[0]!.at).toBe(stored);
       // Another chat cannot put it off with this digest's message.
       const other = fakeTelegram();
       await job("21", null, { callback: { id: "l3", data: `l:${ids.ORA_B}`, message_id: digestMessage, text: "x" } }, other);
@@ -576,6 +1041,21 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(meant("3 is done", [3])).toEqual([3]);
   });
 
+  // Value: protects=the digest's "See all" staying a link after a button press; fails_when=the redraw drops links;
+  // why_new=the digest of this file has none; seam=none
+  it("keeps the See all link when a button redraws the digest", async () => {
+    const line = "\n\n3 open promises without a name or date are not listed here. ";
+    const text = `${digestText}${line}See all`;
+    const link = { type: "text_link", offset: digestText.length + line.length, length: "See all".length, url: `${ORIGIN}/app/#promises/owe` };
+    const tg = fakeTelegram();
+    await job("11", null, { callback: { id: "sa1", data: `n:${ids.ORA_B}`, message_id: digestMessage, text, entities: [...digest.entities, link] } }, tg);
+    const edit = tg.of("editMessageText")[0]!.body;
+    // The mark before item 2 moved the text after it by two.
+    expect((edit.entities as MessageEntity[]).at(-1)).toEqual({ ...link, type: "text_link", offset: link.offset + 2 });
+    await job("11", null, { callback: { id: "sa2", data: undoOf(edit), message_id: digestMessage, text } }, fakeTelegram());
+    expect((await state("ORA_B")).status).toBe("open");
+  });
+
   // Value: protects=a button acting on its own digest item, the digest redrawn, and a second press on a closed item
   // answered without an error; fails_when=the press is not applied, the digest keeps stale buttons, or the second
   // press throws or changes the loop again.
@@ -591,7 +1071,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const after = { text: String(edit.text), entities: edit.entities as MessageEntity[] };
     expect(covered(after)).toEqual(covered(digest));
     expect(covered(after)).toContain("italic:since 9 Dec");
-    expect((edit.reply_markup as { inline_keyboard: unknown[][] }).inline_keyboard[1]).toEqual([{ text: "2 ↩ Undo", callback_data: `r:${ids.ORA_B}` }]);
+    expect((edit.reply_markup as { inline_keyboard: unknown[][] }).inline_keyboard[1]).toEqual([{ text: "2 ↩ Undo", callback_data: expect.stringMatching(new RegExp(`^r:${ids.ORA_B}:\\d{13}$`)) }]);
 
     const again = fakeTelegram();
     const r = await job("11", null, { callback: { id: "cb3", data: `d:${ids.ORA_B}`, message_id: digestMessage, ...after } }, again);
@@ -599,14 +1079,36 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(again.of("answerCallbackQuery")[0]!.body.text).toBe("That item changed already.");
     expect((await state("ORA_B")).status).toBe("dropped");
 
+    // Closed by an app before the reason was stored, it keeps its Undo.
+    await e.query(`UPDATE open_loops SET closed_by = 'owner' WHERE id = $1`, [ids.ORA_B]);
+    const old = fakeTelegram();
+    await job("11", null, { callback: { id: "cb3b", data: `d:${ids.ORA_B}`, message_id: digestMessage, ...after } }, old);
+    expect((old.of("editMessageText")[0]!.body.reply_markup as { inline_keyboard: unknown[][] }).inline_keyboard[1]).toEqual([{ text: "2 ↩ Undo", callback_data: expect.stringMatching(new RegExp(`^r:${ids.ORA_B}:\\d{13}$`)) }]);
+
     // Its Undo button reopens it.
     const undo = fakeTelegram();
-    await job("11", null, { callback: { id: "cb4", data: `r:${ids.ORA_B}`, message_id: digestMessage, ...after } }, undo);
+    await job("11", null, { callback: { id: "cb4", data: undoOf(old.of("editMessageText")[0]!.body), message_id: digestMessage, ...after } }, undo);
     expect((await state("ORA_B")).status).toBe("open");
     expect(undo.of("answerCallbackQuery")[0]!.body.text).toBe("Back on the list.");
     const reopened = undo.of("editMessageText")[0]!.body;
     expect(String(reopened.text)).toBe(digestText);
     expect(reopened.entities).toEqual(digest.entities);
+
+    // Answered again since, on another device: neither that Undo nor one from before buttons named their answer takes the
+    // new one back; the item is redrawn as it stands.
+    await job("11", null, { callback: { id: "cb4a", data: `d:${ids.ORA_B}`, message_id: digestMessage, text: digestText, entities: digest.entities } }, fakeTelegram());
+    for (const data of [undoOf(old.of("editMessageText")[0]!.body), `r:${ids.ORA_B}`]) {
+      const late = fakeTelegram();
+      await job("11", null, { callback: { id: "cb4b", data, message_id: digestMessage, ...after } }, late);
+      expect(late.of("answerCallbackQuery")[0]!.body.text).toBe("That item changed already.");
+      expect(await state("ORA_B")).toMatchObject({ status: "done", closed_by: "owner_done" });
+      const drawn = late.of("editMessageText")[0]!.body;
+      expect(String(drawn.text)).toContain("2. ✓ Reply owed: ORA_B");
+      await job("11", null, { callback: { id: "cb4c", data: undoOf(drawn), message_id: digestMessage, ...after } }, fakeTelegram());
+      expect((await state("ORA_B")).status).toBe("open");
+      await job("11", null, { callback: { id: "cb4d", data: `d:${ids.ORA_B}`, message_id: digestMessage, text: digestText } }, fakeTelegram());
+    }
+    await e.query(`UPDATE open_loops SET status = 'open', closed_at = NULL, closed_by = NULL WHERE id = $1`, [ids.ORA_B]);
   });
 
   // Value: protects=a press acting only on the digest it sits under, in that chat; fails_when=the owner's other chat

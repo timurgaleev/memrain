@@ -9,7 +9,7 @@ import { buildHash } from "../lib/route.ts";
 import { parseChronicle } from "../lib/tool-result.ts";
 import { chatApi, type AnswerExtras } from "./chat-api.ts";
 import { answerOutcome, exampleQuestions, outcomeCopy } from "./copy.ts";
-import type { AnswerStatus, ChatMessage, Citation, ModelsReport, ThreadSummary, TraceEvent } from "./events.ts";
+import type { AnswerStatus, ChatMessage, Citation, LiveShares, ModelsReport, ThreadSummary, TraceEvent } from "./events.ts";
 import { CitationChip } from "./CitationChip.tsx";
 import { CostBadge } from "./CostBadge.tsx";
 import { Feedback } from "./Feedback.tsx";
@@ -46,7 +46,14 @@ const FixContext = createContext<AskFix | null>(null);
 export function ChatView({ threadId, fix = null }: { threadId: string | null; fix?: AskFix | null }) {
   const now = useNow(30_000);
   const models = useAsync((s) => chatApi.models(s), []);
-  const extras = useAsync((s) => chatApi.extras(s), []).data ?? NO_EXTRAS;
+  const asked = useAsync((s) => chatApi.extras(s), []);
+  const extras = asked.data ?? NO_EXTRAS;
+  // What the server could not say is asked again until it answers.
+  useEffect(() => {
+    if (extras.feedback !== null && extras.share !== null) return;
+    const t = setTimeout(() => void asked.reload(), 30_000);
+    return () => clearTimeout(t);
+  }, [extras]);
   const threads = useAsync((s) => chatApi.threads(s), []);
   const thread = useAsync((s) => chatApi.thread(threadId ?? "", s), [threadId], { enabled: threadId !== null });
   // While the model list loads nothing is sent; if it cannot load, sending is
@@ -178,8 +185,7 @@ export function ChatView({ threadId, fix = null }: { threadId: string | null; fi
         <div className="page-head-text">
           <h1 className="page-title">Ask</h1>
           <PageIntro>
-            Ask a question and get an answer written only from your own pages, with numbered sources you can open. You see
-            each search step and what the answer cost.
+            Ask a question and get an answer written only from your own pages, with numbered sources you can open.
           </PageIntro>
         </div>
         <button
@@ -258,7 +264,9 @@ export function ChatView({ threadId, fix = null }: { threadId: string | null; fi
                   durationMs={null}
                   trace={m.trace}
                   savedSlug={saved[m.id] ?? m.saved_slug}
+                  shares={m.shares}
                   onSaved={markSaved}
+                  onShares={thread.reload}
                   extras={extras}
                 />
               ))}
@@ -418,6 +426,8 @@ function Outcome({ code, pages, onRetry, live = false }: { code: string; pages: 
       <p className="chat-outcome-detail">
         {c.detail}
         {c.spendLink && <> <a href="#spend">Open Spend</a> for today's totals and limits.</>}
+        {c.spendCheck && (fix ? <> If it stays so, <a href="#spend">check the daily limit</a>.</> : <> If it stays so, ask the owner to check the daily limit.</>)}
+        {c.spendStop && (fix ? <> <a href="#spend">Open Spend</a> to see which one.</> : <> Ask the owner to look at the Spend page.</>)}
         {c.enableHint && !fix && <> Ask the owner to turn it on.</>}
         {c.limitHint && !fix && <> Ask the owner to set one.</>}
       </p>
@@ -445,7 +455,10 @@ function AnswerView(p: {
   durationMs: number | null;
   trace: TraceEvent[];
   savedSlug: string | null;
+  shares?: LiveShares | null;
   onSaved: (messageId: string, slug: string) => void;
+  /** Reads the conversation again, for how many links the answer has now. */
+  onShares?: () => void;
   onRetry?: () => void;
   /** False when the stream failed after this answer arrived: the server may not have kept it. */
   canSave?: boolean;
@@ -477,7 +490,7 @@ function AnswerView(p: {
           <div className="chat-a-foot">
             <CostBadge costUsd={p.costUsd} model={p.model} durationMs={p.durationMs} />
             {kept && <SaveAnswer messageId={p.messageId} savedSlug={p.savedSlug} onSaved={p.onSaved} />}
-            {kept && p.extras.share && <ShareButton messageId={p.messageId} />}
+            {kept && (p.extras.share === true || p.shares) && <ShareButton messageId={p.messageId} live={p.shares ?? null} canShare={p.extras.share === true} onChanged={p.onShares} />}
           </div>
         </>
       ) : (

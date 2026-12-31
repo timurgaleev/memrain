@@ -7,11 +7,14 @@ import { fmtAgo, fmtTime } from "../lib/format.ts";
 import { withReauth } from "../lib/passkey-ceremony.ts";
 import {
   linkCopyText,
+  otherPlaceText,
   replaceLinkText,
   voicenotesEventLine,
+  voicenotesOutcome,
   webhookSourceChoices,
   type SourceView,
   type VoicenotesEventView,
+  type VoicenotesOutcome,
   type WebhookStatusView,
   type WebhooksReport,
 } from "../lib/automation.ts";
@@ -120,6 +123,7 @@ function WebhookCard({ status: w, sources, preferred, overlapMinutes, onChanged,
               {ids.length === 0 && <option value="">No source of your own</option>}
               {ids.map((s) => <option key={s} value={s}>{s}</option>)}
             </select>
+            {w.source_id !== null && chosen !== "" && w.source_id !== chosen && <p className="hint">{otherPlaceText(w.source_id)}</p>}
           </div>
           <button className="btn btn-primary" type="submit" disabled={busy || chosen === ""}>
             {busy ? "Making it…" : "Make a link"}
@@ -157,11 +161,13 @@ function WebhookCard({ status: w, sources, preferred, overlapMinutes, onChanged,
 
 /** The latest events' outcomes: a request the URL took is not a filed note until its job says so. */
 function VoicenotesEvents({ now }: { now: number }) {
-  const events = useAsync<{ events: VoicenotesEventView[] }>(() => automationApi.voicenotesEvents(), [], { intervalMs: 30_000 });
+  const events = useAsync<{ events: VoicenotesEventView[] } & VoicenotesOutcome>(() => automationApi.voicenotesEvents(), [], { intervalMs: 30_000 });
   if (events.error) return <p className="hint">The latest recordings could not be loaded.</p>;
   const list = events.data?.events ?? [];
   if (list.length === 0) return <p className="hint">No recording yet. Make one and it shows here once it is filed.</p>;
   return (
+    <>
+    {voicenotesOutcome(events.data!).map((note) => <p key={note} className="notice" role="status">{note}</p>)}
     <ul className="account-list" aria-label="Latest VoiceNotes recordings">
       {list.slice(0, 5).map((e) => {
         const line = voicenotesEventLine(e);
@@ -173,5 +179,6 @@ function VoicenotesEvents({ now }: { now: number }) {
         );
       })}
     </ul>
+    </>
   );
 }

@@ -13,6 +13,9 @@ import type { Hit, RerankOutcome, StageInput } from "../src/core/search/stages/t
 import { classifyQuerySuggestions } from "../src/core/search/query-intent.ts";
 import type { Engine } from "../src/core/engine/interface.ts";
 import type { SourceKind } from "../src/core/sources.ts";
+import { useStubLedger } from "./helpers/stub-ledger.ts";
+
+useStubLedger();
 
 const noDb = { query: async () => { throw new Error("no database here"); } } as unknown as Engine;
 

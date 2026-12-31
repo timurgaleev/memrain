@@ -32,8 +32,8 @@ const problems = (list: unknown[]) => ({
 const chat = { link_id: "a", state: "approved", member_id: null, member_name: null, chat_id: "42", label: "Owner chat", requested_at: NOW, approved_at: NOW, last_message_at: NOW };
 const TELEGRAM = {
   bot: { configured: true, bot_username: "acme_bot", enabled: true, notify: true, connected: true, connected_at: NOW, last_update_at: NOW, last_error: null },
-  webhook: { state: "ok", pending_update_count: 0 }, chats: [chat], chats_total: 1, chats_next_cursor: null,
-  vault: { ready: true, reason: null }, public_url: true, member_link: true,
+  webhook: { state: "ok", pending_update_count: 0 }, chats: [chat], chats_total: 1, chats_next_cursor: null, used_links: [],
+  vault: { ready: true, reason: null }, public_url: true,
 };
 
 export async function adminSystemChecks(check: Check, shots: string): Promise<void> {
@@ -79,9 +79,11 @@ export async function adminSystemChecks(check: Check, shots: string): Promise<vo
   await check("Problems: each one opens the page that holds its fix, with your digest and what was set aside below", "app#notifications", async (page) => {
     await page.route("**/admin/api/notifications?*", (r) => r.fulfill({ json: problems([
       problem(1, "telegram_webhook_lost", ""), problem(2, "client_secret_ending", "microsoft"), problem(3, "write_gate_hold", ""), problem(4, "webhook_failing", ""), problem(5, "email_bouncing", ""),
+      problem(6, "folder_stopped", "offline:team-drive"),
     ]) }));
     await page.reload();
     await page.getByRole("heading", { level: 1, name: /^Problems/ }).waitFor();
+    await page.getByText("Folder team-drive", { exact: false }).first().waitFor();
     for (const [name, href] of [["Open Services", "#services"], ["Open Connected accounts", "#connections/providers"], ["Open To review", "#approvals"], ["Open My settings", "#me"]] as const) {
       assert.equal(await page.getByRole("link", { name, exact: true }).first().getAttribute("href"), href);
     }

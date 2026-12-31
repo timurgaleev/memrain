@@ -16,6 +16,7 @@
  * Filling writes only to the personal source, at tier member: pasted text
  * through the normal page write, an export through the transcript importer.
  */
+import { randomUUID } from "node:crypto";
 import type { Engine } from "./engine/interface.ts";
 import type { Storage } from "./storage.ts";
 import { dispatchTool } from "../mcp/dispatch.ts";
@@ -158,7 +159,8 @@ export async function pasteNote(storage: Storage, g: OnboardingGrant, input: { t
     throw new OnboardingError("folder_closed", 409, "A folder rule closes the notes/ folder to you. Ask the brain owner for access.");
   }
   for (let i = 1; i <= SLUG_ATTEMPTS; i++) {
-    const slug = i === 1 ? base : `${base}-${i}`;
+    // The last try is a free name: titles without Latin letters all start from the same one.
+    const slug = i === 1 ? base : i < SLUG_ATTEMPTS ? `${base}-${i}` : `${base}-${randomUUID().slice(0, 8)}`;
     const res = await dispatchTool(storage, {
       name: "page_put",
       arguments: { slug, title, markdown_body: text, type: "note", expected_version: 0, written_by: "app-onboarding", reason: "pasted in /app" },

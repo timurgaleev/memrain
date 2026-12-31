@@ -11,7 +11,6 @@ import { PageViewPage } from "./library/PageView.tsx";
 import { EntityPage } from "./library/Entity.tsx";
 import { GraphPage } from "./library/Graph.tsx";
 import { TimelinePage } from "./library/Timeline.tsx";
-import { SearchRankingCard } from "./pages/SearchRanking.tsx";
 import { SpendPage } from "./pages/Spend.tsx";
 import { AgentsPage } from "./pages/Agents";
 import { RequestLogPage } from "./pages/RequestLog";
@@ -45,10 +44,13 @@ import { eventLabel, isPreAuthRoute, listOf } from "./lib/passkey.ts";
 import { buildHash, parseHash } from "./lib/route.ts";
 import { adminSession, takeReturn, toSignIn } from "./lib/return-to.ts";
 import { DigestItemPage } from "./pages/DigestItem.tsx";
+import { PromisesPage } from "./pages/Promises.tsx";
 import type { Route, RouteName } from "./lib/route.ts";
 import { NAV, navPlace } from "./lib/nav.ts";
 import type { PendingApproval } from "./lib/consent.ts";
 import { fmtTime } from "./lib/format.ts";
+import { FEATURE_TEXT } from "./lib/feature-text.ts";
+import { featureHref } from "./lib/features.ts";
 
 /** The page list with how many pages of each type there are; without the numbers a type is typed in. */
 function CountedPages({ only }: { only: string | null }) {
@@ -286,7 +288,7 @@ export function App() {
         {page === "activity" && <StatusPage />}
         {page === "ask" && <AskPage threadId={route.param} />}
         {page === "office" && <OfficePage />}
-        {page === "search" && <SearchPage query={route.param}><SearchRankingCard /></SearchPage>}
+        {page === "search" && <SearchPage query={route.param}><p className="muted small">For apps, the order of results is set under <a href={featureHref("rerank")}>{FEATURE_TEXT.rerank.name}</a> on Features.</p></SearchPage>}
         {page === "meetings" && <MeetingsPage />}
         {page === "pages" && <CountedPages key={route.param} only={route.param} />}
         {page === "page" && <PageViewPage slug={route.param} quote={route.quote ?? null} />}
@@ -306,10 +308,11 @@ export function App() {
         {page === "services" && <ServicesPage />}
         {page === "approvals" && <ApprovalsPage />}
         {page === "access" && <AccessPage />}
-        {page === "collections" && <CollectionsPage />}
+        {page === "collections" && <CollectionsPage start={route.param} />}
         {page === "me" && <MySettingsPage />}
         {page === "features" && <FeaturesPage param={route.param} />}
         {page === "digest" && <DigestItemPage param={route.param} />}
+        {page === "promises" && <PromisesPage param={route.param} />}
         {page === "settings" && <SettingsPage key={route.param ?? ""} param={route.param} />}
     </AppShell>
     <CommandPalette open={paletteOpen} onClose={closePalette} />

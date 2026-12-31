@@ -57,6 +57,13 @@ export async function runApplyMigrations(
         `apply-migrations: --down ${opts.down} reverts a migration; stop every app process, then add --yes`,
       );
     }
+    // The down file of 278 or 279 refuses its switch when it is stored; one in the environment only the command can see.
+    if (opts.down === 278 && (process.env["MEMRAIN_LOOPS_EXTRACT_TELEGRAM"] ?? process.env["MEMEX_LOOPS_EXTRACT_TELEGRAM"]) !== undefined) {
+      throw new Error("apply-migrations: the environment has a switch of its own for notes to the Telegram bot, and the release before 278 has one, MEMRAIN_LOOPS_EXTRACT_VOICE, for them and VoiceNotes. In this order: 1. set MEMRAIN_LOOPS_EXTRACT to 0, so nothing is read; 2. if either is off, set MEMRAIN_LOOPS_EXTRACT_VOICE to 0; 3. Check with memrain config get MEMRAIN_LOOPS_EXTRACT_VOICE; 4. only then clear MEMRAIN_LOOPS_EXTRACT_TELEGRAM and MEMEX_LOOPS_EXTRACT_TELEGRAM");
+    }
+    if (opts.down === 279 && (process.env["MEMRAIN_LOOPS_EXTRACT_FIREFLIES"] ?? process.env["MEMEX_LOOPS_EXTRACT_FIREFLIES"]) !== undefined) {
+      throw new Error("apply-migrations: the environment has a switch of its own for Fireflies meetings, and the release before 279 has one, MEMRAIN_LOOPS_EXTRACT_MEETINGS, for Teams and Fireflies. In this order: 1. set MEMRAIN_LOOPS_EXTRACT to 0, so nothing is read; 2. if either is off, set MEMRAIN_LOOPS_EXTRACT_MEETINGS to 0; 3. check with memrain config get MEMRAIN_LOOPS_EXTRACT_MEETINGS; 4. only then clear MEMRAIN_LOOPS_EXTRACT_FIREFLIES and MEMEX_LOOPS_EXTRACT_FIREFLIES");
+    }
     const storage = opts.storage ?? new Storage(loadConfig());
     try {
       // Behind a pooler this is the direct engine, or a refusal before any SQL.

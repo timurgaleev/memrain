@@ -1,3 +1,4 @@
+import { lastSegment } from "./format.ts";
 import { isSlug, safeHref } from "./href.ts";
 import type { SafeHref } from "./href.ts";
 
@@ -222,10 +223,16 @@ function tableCells(line: string): string[] {
   return cells;
 }
 
+const FRONT_MATTER_RE = /^---[ \t]*\r?\n[A-Za-z_][\w-]*:/;
+const FRONT_MATTER_END_RE = /\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/;
+
+/** Whether the text stops inside the block that withoutFrontMatter drops. */
+export const endsInFrontMatter = (text: string): boolean => FRONT_MATTER_RE.test(text) && !FRONT_MATTER_END_RE.test(text);
+
 /** Drops the block of "key: value" lines between --- marks that some imports put on top of a page; Raw still shows it. */
 function withoutFrontMatter(text: string): string {
-  if (!/^---[ \t]*\n[A-Za-z_][\w-]*:/.test(text)) return text;
-  const end = /\n(?:---|\.\.\.)[ \t]*(?:\n|$)/.exec(text);
+  if (!FRONT_MATTER_RE.test(text)) return text;
+  const end = FRONT_MATTER_END_RE.exec(text);
   return end ? text.slice(end.index + end[0].length) : text;
 }
 
@@ -326,9 +333,84 @@ function parseBlocks(lines: string[], depth: number): Block[] {
   return blocks;
 }
 
-export function parseMarkdown(src: string): { blocks: Block[]; truncated: boolean } {
+/** `max`: where the text is cut; the page view reads a long page in parts and shows all it has. */
+export function parseMarkdown(src: string, max = MARKDOWN_MAX_CHARS): { blocks: Block[]; truncated: boolean } {
   const text = typeof src === "string" ? src : "";
-  const truncated = text.length > MARKDOWN_MAX_CHARS;
-  const capped = truncated ? text.slice(0, MARKDOWN_MAX_CHARS) : text;
+  const truncated = text.length > max;
+  const capped = truncated ? text.slice(0, max) : text;
   return { blocks: parseBlocks(withoutFrontMatter(capped.replace(/\r\n?/g, "\n")).split("\n"), 0), truncated };
+}
+
+/**
+ * The blocks a page shows. `title` is the heading the page already has: a first heading that repeats it is left out.
+ */
+export function pageBlocks(source: string, title?: string, max?: number): { blocks: Block[]; truncated: boolean } {
+  const p = parseMarkdown(source, max);
+  const first = p.blocks[0];
+  const repeats = title !== undefined && first?.t === "heading" && plainInline(first.c).trim().toLowerCase() === title.trim().toLowerCase();
+  return repeats ? { ...p, blocks: p.blocks.slice(1) } : p;
+}
+
+/** An image is named, never fetched. */
+export const imageText = (alt: string): string => `[image: ${alt || "untitled"}]`;
+
+/**
+ * The text components/Markdown.tsx puts on the page for these blocks, to the character. `starts` names the texts that
+ * begin a paragraph, a list item, a table cell or a code block.
+ */
+export function visibleText(blocks: Block[]): { texts: string[]; starts: number[] } {
+  const texts: string[] = [];
+  const starts: number[] = [];
+  const inline = (nodes: Inline[]): void => {
+    for (const n of nodes) {
+      if ("c" in n) inline(n.c);
+      else texts.push(n.t === "wikilink" ? n.label : n.t === "image" ? imageText(n.alt) : n.v);
+    }
+  };
+  const part = (nodes: Inline[]) => { starts.push(texts.length); inline(nodes); };
+  const walk = (b: Block): void => {
+    switch (b.t) {
+      case "heading": case "para": return part(b.c);
+      case "code": return part([{ t: "code", v: b.v }]);
+      case "list": return b.items.forEach(part);
+      case "quote": return b.c.forEach(walk);
+      case "table": return [b.head, ...b.rows].flat().forEach(part);
+    }
+  };
+  blocks.forEach(walk);
+  return { texts, starts };
+}
+
+/** What a reader sees of inline nodes. */
+export const plainInline = (nodes: Inline[]): string =>
+  nodes.map((n) => (n.t === "text" || n.t === "code" ? n.v : n.t === "wikilink" ? n.label : n.t === "image" ? "" : plainInline(n.c))).join("");
+
+/** A bare [[folder/page]] link reads as its last part. */
+const shortLinks = (nodes: Inline[]): Inline[] => nodes.map((n) =>
+  n.t === "wikilink" && n.label === n.slug ? { ...n, label: lastSegment(n.slug, 80) } : "c" in n ? { ...n, c: shortLinks(n.c) } : n);
+
+function plainBlocks(blocks: Block[]): string {
+  const line = (c: Inline[]) => plainInline(shortLinks(c));
+  return blocks.map((b) => {
+    switch (b.t) {
+      case "heading": case "para": return line(b.c);
+      case "code": return b.v;
+      case "list": return b.items.map(line).join(" ");
+      case "quote": return plainBlocks(b.c);
+      case "table": return [b.head, ...b.rows].flat().map(line).join(" ");
+      case "hr": return "";
+    }
+  }).join(" ");
+}
+
+/** The frame the server puts around text from outside, for the AI that reads it (src/core/trust-frame.ts). */
+const TRUST_FRAME_RE = /^<(external_content|flagged_content)(?: [a-z]+="[a-z_]+")+>\n(?:\[memrain: [^\]\n]*\]\n)?([\s\S]*)\n<\/\1>$/;
+const UNESCAPED: Record<string, string> = { "&lt;": "<", "&gt;": ">", "&amp;": "&" };
+
+/** The start of a stored text on one line, without its Markdown signs. */
+export function plainSnippet(stored: string, max = 400): string {
+  const framed = TRUST_FRAME_RE.exec(stored);
+  const text = framed ? (framed[2] as string).replace(/&(?:lt|gt|amp);/g, (e) => UNESCAPED[e] as string) : stored;
+  const oneLine = (s: string) => s.replace(/\s+/g, " ").trim().slice(0, max);
+  return oneLine(plainBlocks(parseMarkdown(text).blocks)) || oneLine(text);
 }

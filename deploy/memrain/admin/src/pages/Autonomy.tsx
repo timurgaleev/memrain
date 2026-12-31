@@ -85,7 +85,7 @@ export function AutonomyPage({ jobs = null }: { jobs?: { kind: string | null } |
           <div className="page-actions">
             {report.data.paused_all ? (
               <button className="btn btn-primary" disabled={busy} onClick={() => control("resume", "all")}>Resume all background tasks</button>
-            ) : (
+            ) : schedulerState(report.data) !== "off" && (
               <button className="btn btn-danger" disabled={busy} onClick={() => control("pause", "all")}>Pause all background tasks</button>
             )}
           </div>
@@ -103,15 +103,16 @@ export function AutonomyPage({ jobs = null }: { jobs?: { kind: string | null } |
         {(r) => (
           <>
             <div className="status-line" role="status">
-              <span className={`dot dot-${!r.scheduler.enabled_here ? "idle" : r.scheduler.leader?.live ? "ok" : "warn"}`} aria-hidden="true" />
-              {!r.scheduler.enabled_here
-                ? "Background tasks are off on this server; nothing runs on a schedule here."
-                : r.scheduler.leader
-                  ? <span title={`Scheduler ${r.scheduler.leader.holder}`}>
-                    {r.scheduler.leader.live ? "Background work is running" : "Background work isn't answering"}
-                    {r.scheduler.leader.tick_age_s === null ? "" : ` (last check ${r.scheduler.leader.tick_age_s} s ago)`}
-                  </span>
-                  : "Background work hasn't started yet."}
+              <span className="status-cell">
+                <span className={`dot dot-${r.scheduler.leader?.live ? "ok" : r.scheduler.enabled_here ? "warn" : "idle"}`} aria-hidden="true" />
+                <span title={r.scheduler.enabled_here && r.scheduler.leader ? `Scheduler ${r.scheduler.leader.holder}` : undefined}>
+                  {!r.scheduler.enabled_here
+                    ? schedulerState(r) === "live" ? "Background tasks are off on this server; another one runs them." : "Background tasks are off on this server; nothing runs on a schedule here."
+                    : r.scheduler.leader
+                      ? `${r.scheduler.leader.live ? r.paused_all ? "The scheduler is answering" : "Background work is running" : "Background work isn't answering"}${r.scheduler.leader.tick_age_s === null ? "" : ` (last check ${r.scheduler.leader.tick_age_s} s ago)`}`
+                      : "Background work hasn't started yet."}
+                </span>
+              </span>
               {r.paused_all && <span className="warn-text"> · All background tasks paused{r.paused_all.by ? ` by ${r.paused_all.by}` : ""}{r.paused_all.reason ? `: ${r.paused_all.reason}` : ""}</span>}
             </div>
             {!r.scheduler.enabled_here && <TurnOnSetting settingKey="MEMRAIN_DAEMONS" label="Turn on background tasks" />}
@@ -186,6 +187,9 @@ export function AutonomyPage({ jobs = null }: { jobs?: { kind: string | null } |
   );
 }
 
+/** Whether some server runs the tasks now, is meant to and does not answer, or none is. */
+const schedulerState = (r: DaemonsReport) => (r.scheduler.leader?.live ? "live" : r.scheduler.enabled_here ? "waiting" : "off");
+
 const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 const two = (n: string) => n.padStart(2, "0");
 
@@ -230,7 +234,8 @@ function DaemonLine({ d, report, now, busy, onControl }: {
   busy: boolean;
   onControl: (action: Control, daemon: string) => void;
 }) {
-  const view = daemonView(d, report.paused_all);
+  const scheduler = schedulerState(report);
+  const view = daemonView(d, report.paused_all, scheduler);
   // The digest's own switch wins over the task's: your digest's state says what the task's row cannot.
   const digest = d.name === "digest" ? report.digest : undefined;
   const lastRun = digest?.last_sent_at ?? d.last_run_at;
@@ -253,7 +258,7 @@ function DaemonLine({ d, report, now, busy, onControl }: {
         {lastRun ? fmtAgo(lastRun, now) : "never"}
         {d.last_outcome && <div className="muted small">{runOutcome(d.last_outcome)}</div>}
       </td>
-      <td data-label="Next run">{runs && d.next_window ? fmtWindow(d.next_window) : "—"}</td>
+      <td data-label="Next run">{runs && scheduler === "live" && d.next_window ? fmtWindow(d.next_window) : "—"}</td>
       <td className="row-actions">
         {d.paused ? (
           <button className="btn btn-secondary btn-sm" disabled={busy} aria-label={`Resume ${workName(d.name)}`} onClick={() => onControl("resume", d.name)}>Resume</button>

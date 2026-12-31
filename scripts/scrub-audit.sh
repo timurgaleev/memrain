@@ -110,17 +110,25 @@ declare -A CATEGORY_LOW_COUNT=()
 total_high=0
 total_low=0
 
-while IFS='|' read -r pattern severity category description; do
+while IFS= read -r line; do
   # Skip comment / blank lines.
-  trimmed="${pattern#"${pattern%%[![:space:]]*}"}"
+  trimmed="${line#"${line%%[![:space:]]*}"}"
   case "$trimmed" in ''|'#'*) continue ;; esac
 
-  pattern="${pattern%%#*}"
-  pattern="${pattern#"${pattern%%[![:space:]]*}"}"
-  pattern="${pattern%"${pattern##*[![:space:]]}"}"
-  [ -z "$pattern" ] && continue
+  # pattern|severity|category|description, read from the right: a pattern may hold a '|' itself.
+  if ! [[ "${line%%#*}" =~ ^[[:space:]]*(.*[^[:space:]])[[:space:]]*\|(HIGH|LOW|INFO)\|([^|]*)\|(.*)$ ]]; then
+    echo "[scrub-audit] ERROR: cannot read the pattern line: $line" >&2
+    exit 2
+  fi
+  pattern="${BASH_REMATCH[1]}" severity="${BASH_REMATCH[2]}" category="${BASH_REMATCH[3]}" description="${BASH_REMATCH[4]}"
 
-  matches="$(grep -EInH "$pattern" "${SCAN_FILES[@]}" 2>/dev/null || true)"
+  # grep: 0 = hits, 1 = none, anything else = it could not search.
+  ec=0
+  matches="$(grep -EInH -e "$pattern" "${SCAN_FILES[@]}")" || ec=$?
+  if [ "$ec" -gt 1 ]; then
+    echo "[scrub-audit] ERROR: grep failed for pattern: $pattern" >&2
+    exit 2
+  fi
   [ -z "$matches" ] && continue
 
   count=$(printf '%s\n' "$matches" | wc -l | tr -d ' ')

@@ -3,12 +3,13 @@ import { dirname, join, resolve } from "node:path";
 import { chromium, type BrowserContextOptions, type Locator, type Page } from "playwright";
 import { account, automation, automationRoute, GITHUB, MICROSOFT, OWNER, scenario, SLACK } from "./automation-server.ts";
 import { ANSWER, chat, chatRoute, chatScenario, MODELS, OK_SCRIPT } from "./chat-server.ts";
-import { team, teamRoute, teamScenario } from "./team-server.ts";
+import { sharing, sharingRoute } from "./team-server.ts";
 import { collections, collectionsRoute, legacyScenario, switchedScenario } from "./collections-server.ts";
 import { NAV } from "../src/lib/nav.ts";
 import { cards, cardsRoute } from "./cards-server.ts";
 import { droppedArgs } from "./panel-args.ts";
-import { overviewRoute, tourAutomation, tourCollections, tourTeam } from "./tour-data.ts";
+import { longPageRoute } from "./long-page.ts";
+import { overviewRoute, tourAutomation, tourCollections, tourSharing } from "./tour-data.ts";
 import { cronText } from "../src/pages/Autonomy.tsx";
 import { FEATURE_GROUPS, advancedHref, featureHref } from "../src/lib/features.ts";
 import { accountPickerChecks } from "./ui-account-pickers.ts";
@@ -85,13 +86,14 @@ const resetSettings = (budget = true, features = false) => {
 const featureRows = () => [
   settingRow({ key: "MEMRAIN_CYCLE", label: "Cycle", default: "on (=0 off)", domain: "cycle", class: "infra", locked: true, lockReason: "env_only" }),
   settingRow({ key: "MEMRAIN_EMBED_GAPS", label: "Embed gaps", default: "on", domain: "cycle", risk: "step_up", paid: true }),
-  ...["CLIENT_SECRET_ENDING", "CONNECTOR_STALLED", "JOBS_FAILING", "SOURCE_UNREAD", "TELEGRAM_WEBHOOK", "WEBHOOK_FAILING"].map((a) => settingRow({ key: `MEMRAIN_ALERT_${a}`, label: `Alert ${a}`, default: "on (=0 off)" })),
+  ...["CLIENT_SECRET_ENDING", "CONNECTOR_STALLED", "FOLDER_STOPPED", "JOBS_FAILING", "SOURCE_UNREAD", "TELEGRAM_WEBHOOK", "WEBHOOK_FAILING"].map((a) => settingRow({ key: `MEMRAIN_ALERT_${a}`, label: `Alert ${a}`, default: "on (=0 off)" })),
   settingRow({ key: "MEMRAIN_OAUTH_REQUIRE_LOGIN", label: "OAuth require login", default: "on (=0 off)", domain: "security", risk: "guard", guardAllowed: ["1"] }),
   settingRow({ key: "MEMRAIN_CHAT_SHARE", label: "Chat share", default: "off (=1 on)", domain: "chat" }),
   settingRow({ key: "MEMRAIN_SEARCH_MODE", label: "Search mode", type: "string", default: "conservative", domain: "search", risk: "step_up", paid: true }),
   settingRow({ key: "MEMRAIN_DIGEST", label: "Digest", default: "off (=1 on)", domain: "cycle", origin: "env", value: "1", locked: true, lockReason: "environment" }),
   ...["DIGEST_ADVICE", "LOOPS_REPLY_JUDGE", "CONTEXTUAL_LLM", "FACTS_EXTRACTION", "DEEP_SYNTH", "REFLECTIONS", "PATTERNS", "DRIFT", "ENRICH_THIN", "AUTO_THINK", "AUTO_CHRONICLE", "AGENT_ENABLED"]
     .map((k) => settingRow({ key: `MEMRAIN_${k}`, label: k, default: "off (=1 on)", domain: "facts", risk: "step_up", paid: true })),
+  settingRow({ key: "MEMRAIN_AUTO_THINK_QUESTIONS", label: "Auto think questions", type: "string", default: "unset", domain: "facts" }),
   settingRow({ key: "MEMRAIN_CHAT_ANSWER_MAX_USD", label: "Chat answer max", type: "string", default: "0.02", domain: "chat", risk: "step_up" }),
   settingRow({ key: "MEMRAIN_DIGEST_TIME", label: "Digest time", type: "string", default: "07:00", domain: "cycle", apply: "live" }),
   settingRow({ key: "MEMRAIN_DIGEST_TIMEZONE", label: "Digest time zone", type: "string", default: "Europe/Berlin", domain: "cycle", apply: "live" }),
@@ -158,6 +160,8 @@ async function shoot(page: Page, name: string): Promise<void> {
   }
 }
 const historyRequests: number[] = [];
+/** What the panel's own search answers, when a check sets it. */
+let searchAnswer: ((args: Record<string, unknown>) => unknown) | null = null;
 /** The first day each chronicle_since asked for. */
 const sinceAsked: string[] = [];
 /** What the promise counts route answers (core/loops/counts.ts). */
@@ -242,8 +246,8 @@ const server = Bun.serve({
     if (chatted) return chatted;
     const automated = await automationRoute(request);
     if (automated) return automated;
-    const teamed = await teamRoute(request);
-    if (teamed) return teamed;
+    const shared = await sharingRoute(request);
+    if (shared) return shared;
     if (path === "/admin/api/agents") {
       const usage = { requests_today: 0, total_requests: 0, last_used_at: null };
       return Response.json({ count: 2, sources: [{ id: "default", name: "Main notes" }, { id: "acme", name: "Acme" }, { id: "shared", name: "Shared docs" }], agents: [
@@ -309,7 +313,7 @@ const server = Bun.serve({
     }
     if (path === "/admin/api/tool") {
       const { name, arguments: args } = await request.json() as { name: string; arguments: Record<string, unknown> };
-      const dropped = droppedArgs(name, args);
+      const dropped = droppedArgs(name, args) ?? longPageRoute(name, args);
       if (dropped) return dropped;
       let data: unknown;
       switch (name) {
@@ -340,7 +344,8 @@ const server = Bun.serve({
           data = { links: args.slug === "people/alice" ? [{ source_slug: "people/alice", target_slug: "projects/orion", type: "works_at", direction: "outbound" }] : [] };
           break;
         case "resolve_slugs": data = { hits: [] }; break;
-        case "search": data = { hits: args.q !== "delivery" ? [] : [
+        case "search": if (searchAnswer) { data = await searchAnswer(args); break; }
+          data = { hits: args.q !== "delivery" ? [] : [
           { chunkId: 1, sourcePath: "page://mail/delivery", title: "Delivery moves to Friday, with a subject long enough to need a second line on a phone", content: "The delivery moves to Friday.", source_url: MAIL_URL },
           { chunkId: 2, sourcePath: "page://drive/plan", title: "Delivery plan", content: "Delivery plan for the season.", source_url: "https://docs.google.com/document/d/1/edit" },
           { chunkId: 3, sourcePath: "page://notes/delivery", title: "Delivery notes", content: "Own notes on the delivery." },
@@ -453,8 +458,8 @@ async function beside(name: Locator, button: Locator): Promise<void> {
 }
 // Connections keeps its accounts, the connect forms and the rest under tabs; an account's details and actions open under Manage.
 const openTab = (page: Page, name: string) => page.getByRole("tab", { name, exact: true }).click();
-// The page tour's busier brain: several members, groups, collections and accounts.
-const busyBrain = () => { automation.reset(tourAutomation()); team.reset(tourTeam()); collections.reset(tourCollections()); };
+// The page tour's busier brain: more collections, apps and accounts.
+const busyBrain = () => { automation.reset(tourAutomation()); sharing.reset(tourSharing()); collections.reset(tourCollections()); };
 async function manage(page: Page, label: string): Promise<void> {
   const button = page.getByRole("button", { name: `Manage ${label}`, exact: true });
   if (await button.getAttribute("aria-expanded") !== "true") await button.click();
@@ -485,7 +490,9 @@ try {
     jobsFail = true;
     await page.clock.runFor(15_000);
     await page.getByText("temporary job failure", { exact: true }).waitFor();
-    assert.equal(await page.getByText("Nothing failed and nothing waits.", { exact: false }).count(), 1);
+    // What it read before stays, as what was so then: nobody knows whether anything failed since.
+    await page.getByText("Nothing had failed and nothing was waiting then.", { exact: false }).waitFor();
+    assert.equal(await page.getByText("Nothing failed and nothing waits.", { exact: false }).count(), 0);
     jobsFail = false;
     const response = page.waitForResponse((r) => r.url().endsWith("/admin/api/jobs/watch"));
     await page.clock.runFor(15_000);
@@ -647,12 +654,23 @@ try {
     assert.equal(await closedStreams(1), 1);
   });
   await check("A spent daily limit says when it resets and links to Spend", "ask", async (page) => {
-    await fresh(page, chatScenario({ script: [{ event: "answer", data: { ...ANSWER, status: "budget", answer: "", citations: [], gaps: [], cost_usd: null } }, { event: "done", data: {} }] }));
+    await fresh(page, chatScenario({ script: [{ event: "answer", data: { ...ANSWER, status: "budget", code: "budget_exhausted", answer: "", citations: [], gaps: [], cost_usd: null } }, { event: "done", data: {} }] }));
     await ask(page, "Anything?");
     await page.getByText("Today's chat spending limit is used up", { exact: true }).waitFor();
     await page.getByText("00:00 UTC", { exact: false }).waitFor();
     assert.equal(await page.getByRole("link", { name: "Open Spend" }).getAttribute("href"), "#spend");
     assert.equal(await page.getByRole("button", { name: "Try again" }).count(), 0);
+  });
+  const unchecked = () => chatScenario({ script: [{ event: "answer", data: { ...ANSWER, status: "error", code: "spend_unchecked", answer: "", citations: [], gaps: [], cost_usd: null } }, { event: "done", data: {} }] });
+  await check("Ask that could not check spending says so and points the owner at the limit", "ask", async (page) => {
+    await fresh(page, unchecked());
+    await ask(page, "Anything?");
+    await page.getByText("Memrain could not check spending for the next step", { exact: true }).waitFor();
+    await page.getByText("Try again in a minute.", { exact: false }).waitFor();
+    assert.equal(await page.getByText("No model was asked").count(), 0);
+    assert.equal(await page.getByRole("link", { name: "check the daily limit" }).getAttribute("href"), "#spend");
+    await page.getByRole("button", { name: "Try again" }).waitFor();
+    await shoot(page, "ask-spend-unchecked");
   });
   await check("A refused answer lists the pages it looked at", "ask", async (page) => {
     await fresh(page, chatScenario({ script: [
@@ -797,6 +815,148 @@ try {
     await fits(page);
     await shoot(page, "original-search");
   });
+  // Value: protects=a reader sees that a search failed instead of "No results", and never a late batch of an older search;
+  // fails_when=the hint object is dropped, or "More results" of a changed search still lands in the list.
+  const searchHits = (n: number, name: string) => Array.from({ length: n }, (_, i) => ({ chunkId: `${name}-${i}`, sourcePath: `page://notes/${name}-${i}`, title: `${name} ${i}`,
+    content: i === 0 ? "<external_content trust=\"external\">\n## Plan\n\nMove to **March**, see [[projects/garden-fence]] &amp; `a_b.ts`\n</external_content>" : "Plan text." }));
+  await check("Search says when it did not finish, and tries again", "app#search/plan", async (page) => {
+    await page.getByText("The search did not finish. Try again").waitFor();
+    assert.equal(await page.getByText("No results").count(), 0);
+    await fits(page);
+    await shoot(page, "search-incomplete");
+    searchAnswer = () => ({ hits: searchHits(2, "plan") });
+    await page.getByRole("button", { name: "Try again" }).click();
+    await page.getByText("Plan Move to March, see garden-fence & a_b.ts").waitFor();
+    await fits(page);
+    await shoot(page, "search-plain");
+    searchAnswer = () => ({ hits: [], hint: { status: "retrieval_healthy" } });
+    await page.getByRole("button", { name: "Search", exact: true }).click();
+    await page.getByText("No results for “plan”.").waitFor();
+    searchAnswer = () => ({ hits: [], hint: { status: "grant_sources_empty" } });
+    await page.getByRole("button", { name: "Search", exact: true }).click();
+    await page.getByText("There is no source to search yet.").waitFor();
+    searchAnswer = null;
+  }, { before: () => { searchAnswer = () => ({ hits: [], hint: { status: "retrieval_degraded", reasons: ["vector_arm_failed"] } }); } });
+  await check("Search drops a late batch of the search it replaced, and a failed batch can be asked again", "app#search/plan", async (page) => {
+    await page.getByText("all 19", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "More results" }).click();
+    await page.getByText("The search did not finish.", { exact: true }).waitFor();
+    assert.equal(await page.locator(".hits > li").count(), 20);
+    let send = (): void => {};
+    let asked = 0;
+    searchAnswer = (args) => args.kind === "meeting" ? { hits: searchHits(20, "meeting") }
+      : args.offset === undefined ? { hits: searchHits(20, "all") }
+      : new Promise((done) => { asked++; send = () => done({ hits: searchHits(5, "late") }); });
+    const more = page.getByRole("button", { name: "More results" });
+    await page.getByRole("button", { name: "Try again" }).click();
+    await page.getByRole("button", { name: "Loading…" }).waitFor();
+    await page.getByLabel("Only meetings").check();
+    await page.getByText("meeting 19", { exact: true }).waitFor();
+    send();
+    await more.waitFor();
+    await page.waitForTimeout(100);
+    assert.equal(await page.getByText("late 0", { exact: true }).count(), 0);
+    assert.equal(await page.locator(".hits > li").count(), 20);
+    // The same words searched again start over as well.
+    await page.getByLabel("Only meetings").uncheck();
+    await page.getByText("all 19", { exact: true }).waitFor();
+    await more.click();
+    while (asked < 2) await page.waitForTimeout(20);
+    await page.getByRole("button", { name: "Search", exact: true }).click();
+    await more.waitFor();
+    send();
+    await page.waitForTimeout(100);
+    assert.equal(await page.locator(".hits > li").count(), 20);
+    searchAnswer = null;
+  }, { before: () => { searchAnswer = (args) => args.offset === undefined ? { hits: searchHits(20, "all") } : { hits: [], hint: { status: "retrieval_degraded", reasons: ["keyword_timeout"] } }; } });
+  await check("Search says when it found by words only", "app#search/plan", async (page) => {
+    const limit = "Today's limit for paid searches is reached, so only word matches are shown.";
+    await page.getByText(limit).waitFor();
+    assert.equal(await page.getByText("did not finish").count(), 0);
+    await fits(page);
+    await shoot(page, "search-words-only");
+    searchAnswer = () => ({ hits: [], search_notice: limit, hint: { status: "retrieval_degraded", reasons: ["spend_limit_reached"] } });
+    await page.getByRole("button", { name: "Search", exact: true }).click();
+    await page.getByText("No page has the words “plan”.").waitFor();
+    await page.getByText(limit).waitFor();
+    await shoot(page, "search-words-only-empty");
+    // The limit is reached between two pages: words rank another way, so the list starts again at its first page, once.
+    let asked: unknown[] = [];
+    const words = { search_notice: limit, meta: { degraded: ["spend_limit_reached"] } };
+    searchAnswer = (args) => {
+      asked.push(args.offset);
+      if (asked.length === 1) return { hits: searchHits(20, "all") };
+      return args.offset === undefined ? { hits: searchHits(20, "word"), ...words } : { hits: [...searchHits(20, "word").slice(18), ...searchHits(3, "next")], ...words };
+    };
+    await page.getByRole("button", { name: "Search", exact: true }).click();
+    await page.getByText("all 19", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "More results" }).click();
+    await page.getByText("word 19", { exact: true }).waitFor();
+    await page.getByText("The order of the results changed, so the list starts again.").waitFor();
+    assert.equal(await page.locator(".hits > li").count(), 20);
+    await page.getByText(limit).waitFor();
+    await fits(page);
+    await shoot(page, "search-starts-again");
+    await page.getByRole("button", { name: "More results" }).click();
+    await page.getByText("next 2", { exact: true }).waitFor();
+    assert.equal(await page.locator(".hits > li").count(), 23);
+    assert.deepEqual(asked, [undefined, 20, undefined, 20]);
+    // A first page that needs no paid step never shows the change: the second difference does not start over once more.
+    asked = [];
+    searchAnswer = (args) => { asked.push(args.offset); return args.offset === undefined ? { hits: searchHits(20, "all") } : { hits: searchHits(3, "next"), ...words }; };
+    await page.getByRole("button", { name: "Search", exact: true }).click();
+    await page.getByText("all 19", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "More results" }).click();
+    await page.getByText("The order of the results changed, so the list starts again.").waitFor();
+    await page.getByRole("button", { name: "More results" }).click();
+    await page.getByText("next 2", { exact: true }).waitFor();
+    assert.deepEqual(asked, [undefined, 20, undefined, 20]);
+    await page.getByText(limit).waitFor();
+    searchAnswer = null;
+  }, { before: () => { searchAnswer = () => ({ hits: searchHits(2, "plan"), search_notice: "Today's limit for paid searches is reached, so only word matches are shown.", meta: { degraded: ["spend_limit_reached"] } }); } });
+  // Value: protects=every match reaches the reader although one batch came back in part; fails_when=the offset moves past a
+  // batch that did not finish, its rows stand twice after the retry, or lost access still offers more results.
+  await check("Search asks an unfinished batch again from the same place", "app#search/plan", async (page) => {
+    const offsets: unknown[] = [];
+    let part = true;
+    await page.getByText("all 19", { exact: true }).waitFor();
+    searchAnswer = (args) => {
+      offsets.push(args.offset);
+      return part ? { hits: searchHits(3, "next"), hint: { reasons: ["vector_arm_failed"] } } : { hits: searchHits(20, "next") };
+    };
+    await page.getByRole("button", { name: "More results" }).click();
+    await page.getByText("The search did not finish.", { exact: true }).waitFor();
+    assert.equal(await page.locator(".hits > li").count(), 23);
+    await fits(page);
+    await shoot(page, "search-later-incomplete");
+    part = false;
+    await page.getByRole("button", { name: "Try again" }).click();
+    await page.getByText("next 19", { exact: true }).waitFor();
+    assert.deepEqual(offsets, [20, 20]);
+    assert.equal(await page.locator(".hits > li").count(), 40);
+    assert.equal(await page.getByText("did not finish").count(), 0);
+    // Access went away: what was found before leaves the page, also while the search asked again fails.
+    let failed = false;
+    await page.route("**/admin/api/tool", (route) => {
+      const { arguments: args } = route.request().postDataJSON() as { arguments: Record<string, unknown> };
+      if (args.offset !== undefined || failed) return route.continue();
+      failed = true;
+      return route.abort();
+    });
+    searchAnswer = () => ({ hits: [], hint: { status: "grant_sources_empty" } });
+    await page.getByRole("button", { name: "More results" }).click();
+    await page.getByRole("button", { name: "Retry" }).waitFor();
+    assert.equal(await page.locator(".hits > li").count(), 0);
+    assert.equal(await page.getByRole("button", { name: "Loading…" }).count(), 0);
+    await shoot(page, "search-access-lost");
+    await page.getByRole("button", { name: "Retry" }).click();
+    await page.getByText("There is no source to search yet.").waitFor();
+    assert.equal(await page.getByRole("button", { name: "More results" }).count(), 0);
+    assert.equal(await page.getByText("tiny fraction").count(), 0);
+    await page.getByRole("button", { name: "Cost of a search" }).click();
+    await page.getByText("Word matches are free. Other costs depend on the search settings.").waitFor();
+    searchAnswer = null;
+  }, { before: () => { searchAnswer = () => ({ hits: searchHits(20, "all") }); } });
   const cited = [{ n: 1, slug: "mail/delivery", title: "Delivery moves to Friday, with a subject that is far too long for a chip", source_url: MAIL_URL }, { n: 2, slug: "notes/history", title: "History fixture" }];
   const stored = { ...THREAD, messages: THREAD.messages.map((m) => (m.role === "assistant" ? { ...m, citations: cited } : m)) };
   await check("Link to the original: beside each citation of a stored and of a fresh answer", "ask#ask/t1", async (page) => {
@@ -821,7 +981,7 @@ try {
       const body = route.request().postDataJSON() as { action: string };
       sent.push(body);
       const later = body.action === "later";
-      return route.fulfill({ json: { item: { ...digestItem, can_change: true, can_undo: later, postponed_until: later ? "2026-12-31" : null }, result: "done" } });
+      return route.fulfill({ json: { item: { ...digestItem, can_change: true, can_undo: later, postponed_until: later ? "2026-12-31" : null, answer: later ? "2026-12-17T08:00:00.000Z" : null }, result: "done" } });
     });
     const twoWeeks = page.getByRole("button", { name: "In 2 weeks", exact: true });
     await twoWeeks.waitFor();
@@ -834,8 +994,85 @@ try {
     await shoot(page, "digest-item-later");
     await page.getByRole("button", { name: /Undo/ }).click();
     await twoWeeks.waitFor();
-    assert.deepEqual(sent, [{ action: "later", days: 14 }, { action: "reopen" }]);
+    assert.deepEqual(sent, [{ action: "later", days: 14 }, { action: "reopen", answer: "2026-12-17T08:00:00.000Z" }]);
   }, { timezoneId: "Europe/Berlin" });
+  await check("Morning digest item: a link to another item takes the first one's buttons away while it loads, and when it cannot be read", "app#digest/item/AAAAAAAAAAAAAAAA", async (page) => {
+    const acted: string[] = [];
+    let answer: ((ok: boolean) => Promise<void>) | null = null;
+    await page.route("**/admin/api/digest/item/*", async (route) => {
+      const ref = route.request().url().split("/").at(-1)!;
+      if (route.request().method() === "POST") {
+        acted.push(ref);
+        return route.fulfill({ json: { item: { ...digestItem, can_change: true }, result: "done" } });
+      }
+      if (ref.startsWith("A")) return route.fulfill({ json: { item: { ...digestItem, name: "First item", can_change: true } } });
+      answer = (ok) => route.fulfill(ok ? { json: { item: { ...digestItem, name: "Second item", can_change: true } } } : { status: 404, json: { error: "not_found" } });
+    });
+    await page.reload();
+    const done = page.getByRole("button", { name: /Done/ });
+    for (const [ref, ok] of [["BBBBBBBBBBBBBBBB", false], ["CCCCCCCCCCCCCCCC", true]] as const) {
+      await page.evaluate(() => { window.location.hash = "#digest/item/AAAAAAAAAAAAAAAA"; });
+      await page.getByText("First item").waitFor();
+      await done.waitFor();
+      answer = null;
+      await page.evaluate((r) => { window.location.hash = `#digest/item/${r}`; }, ref);
+      await page.waitForTimeout(150);
+      assert.ok(answer, "the second item was asked for");
+      assert.deepEqual([await page.getByText("First item").count(), await done.count()], [0, 0]);
+      await (answer as (ok: boolean) => Promise<void>)(ok);
+      if (!ok) {
+        await page.getByRole("alert").waitFor();
+        assert.equal(await done.count(), 0);
+      }
+    }
+    await page.getByText("Second item").waitFor();
+    await done.click();
+    await page.getByText("Done. Undo if that was wrong.").waitFor();
+    assert.deepEqual(acted, ["CCCCCCCCCCCCCCCC"]);
+  });  await check("Set aside: a tab shows its own items only, whichever answer comes first", "notifications&tour=1", async (page) => {
+    const held = new Map<string, () => Promise<void>>();
+    const row = (id: number, kind: string, subject: string) => ({ id, kind, name: null, subject, closed_at: "2026-11-08T09:00:00Z", back_on: null, reason: null, closed_by: "you" });
+    let hold = false;
+    await page.route("**/admin/api/loops/set-aside?*", async (route) => {
+      const q = new URL(route.request().url()).searchParams;
+      const kind = q.get("kind")!, more = q.get("cursor") !== null;
+      const send = () => route.fulfill({ json: { items: [row(kind === "done" ? 1 : more ? 3 : 2, kind, `${more ? "Older" : "First"} ${kind}`)], next_cursor: more ? null : `next-${kind}` } });
+      if (hold) held.set(`${kind}${more ? "+" : ""}`, send);
+      else await send();
+    });
+    let bringBack: (() => Promise<void>) | null = null;
+    await page.route("**/admin/api/loops/set-aside/bring-back", (route) => { bringBack = () => route.fulfill({ json: { ok: true } }); });
+    const panel = page.locator("section").filter({ has: page.getByRole("group", { name: "Show" }) });
+    const tab = (name: string) => panel.getByRole("group", { name: "Show" }).getByRole("button", { name, exact: true });
+    await tab("Done").click();
+    await panel.getByText("First done").waitFor();
+    hold = true;
+    await tab("Not needed").click();
+    await tab("Done").click();
+    await page.waitForTimeout(100);
+    // The tab in view answers first, the one left later.
+    await held.get("done")!();
+    await panel.getByText("First done").waitFor();
+    await held.get("not_needed")!();
+    await page.waitForTimeout(150);
+    assert.deepEqual(await panel.locator("tbody th").allTextContents(), ["First done"]);
+    // Show more and Bring back of a tab just left change nothing in the next one.
+    await panel.getByRole("button", { name: "Show more" }).click();
+    hold = false;
+    await tab("Not needed").click();
+    await panel.getByText("First not_needed").waitFor();
+    await held.get("done+")!();
+    await page.waitForTimeout(150);
+    assert.deepEqual(await panel.locator("tbody th").allTextContents(), ["First not_needed"]);
+    await panel.getByRole("button", { name: "Bring back" }).click();
+    await tab("Done").click();
+    await panel.getByText("First done").waitFor();
+    await (bringBack as unknown as () => Promise<void>)();
+    await page.waitForTimeout(150);
+    assert.deepEqual([await panel.locator("tbody th").allTextContents(), await panel.getByText("is back on your list").count()], [["First done"], 0]);
+    await panel.getByRole("button", { name: "Show more" }).click();
+    await panel.getByText("Older done").waitFor();
+  });
   await check("Set aside: the Later tab says when each item comes back", "notifications&tour=1", async (page) => {
     await page.route("**/admin/api/loops/set-aside?*", (route) => route.fulfill({ json: { next_cursor: null, items: new URL(route.request().url()).searchParams.get("kind") !== "later" ? [] : [
       { id: 42, kind: "later", name: "Cora Lind", subject: "Offer for the pilot", closed_at: null, back_on: "2026-12-31", reason: null, closed_by: "you" },
@@ -1873,6 +2110,13 @@ try {
     st.pausedSpend = [{ path: "brainstorm", reason: "overspend", model: "m-small", heldUsd: 0.02, actualUsd: 0.05, pausedAt: "2026-11-09T09:00:00Z" }];
     automation.reset(st);
     await page.getByText("Background work is running", { exact: false }).waitFor();
+    const taskList = "**/admin/api/daemons";
+    await page.route(taskList, async (r) => { const res = await r.fetch(); await r.fulfill({ response: res, json: { ...(await res.json()), paused_all: { by: "you", reason: null, until: null } } }); });
+    await page.reload();
+    await page.getByText("The scheduler is answering", { exact: false }).waitFor();
+    assert.equal(await page.getByText("Background work is running", { exact: false }).count(), 0);
+    await page.unroute(taskList);
+    await page.reload();
     await page.getByText("Paused by you", { exact: true }).waitFor();
     await page.getByRole("button", { name: "Pause briefing" }).click();
     await page.getByRole("button", { name: "Resume Brainstorm" }).click();
@@ -1921,7 +2165,7 @@ try {
   await check("Approvals shows a trust proposal's two facts as text and accepts it", "approvals", async (page) => {
     const st = scenario();
     st.proposals = [{
-      id: 5, action: "supersede_fact", guard: "replaces", source_id: "default", entity_slug: "people/alice", dimension: null, target_id: 40, related_id: 41,
+      id: 5, action: "supersede_fact", guard: "replaces", source_id: "default", entity_slug: "people/alice", dimension: null, target_id: 40, related_id: 41, fence: null, removes: false, changes: [], copies: null, in_use: true,
       old_tier: "owner", new_tier: "agent", old_fact: "Alice works at Acme",
       new_fact: 'Alice works at Globex <img src=x onerror="window.pwned=1">', status: "pending",
       created_at: "2026-11-09T08:00:00Z", decided_at: null, decided_by: null,
@@ -1930,11 +2174,97 @@ try {
     await page.getByText("Alice works at Globex <img", { exact: false }).waitFor();
     assert.equal(await page.locator("img").count(), 0);
     await page.getByText("An AI agent wants to replace a fact you wrote.", { exact: true }).waitFor();
-    assert.equal(await page.locator(".hold-actions").first().getByRole("button").first().textContent(), "Keep the current fact");
+    assert.equal(await page.locator(".hold-actions").first().getByRole("button").first().textContent(), "Keep the current one");
+    await page.getByText("If you accept, the proposed fact replaces the current one, which goes out of use.", { exact: true }).waitFor();
+    await page.getByText("If you keep the current one, the proposed fact goes out of use. Until you choose, both are found.", { exact: true }).waitFor();
     await page.getByRole("button", { name: "Accept the change, trust proposal 5" }).click();
     await page.getByText("Accepted: the change it asked for is applied.", { exact: false }).waitFor();
     assert.deepEqual(automation.posts, [{ path: "/admin/api/trust/proposals/5/decide", body: { decision: "accept" } }]);
     assert.equal(await page.evaluate(() => (window as unknown as { pwned?: number }).pwned), undefined);
+  });
+  await check("To review says when accepting removes a fact, names the changed fields when the words stay, and reaches every proposal", "approvals&tour=1", async (page) => {
+    const st = scenario();
+    const row = (id: number, over: Record<string, unknown> = {}) => ({
+      id, action: "supersede_fact", guard: "page_row", source_id: "default", entity_slug: `projects/p${id}`, dimension: null, target_id: null, related_id: null, fence: "facts", row_num: 1,
+      old_tier: "owner", new_tier: "agent", old_fact: `Text ${id}.`, new_fact: `New text ${id}.`, removes: false, changes: [], copies: null, in_use: true, status: "pending",
+      created_at: "2026-11-09T08:00:00Z", decided_at: null, decided_by: null, ...over,
+    });
+    st.proposals = [
+      row(1, { new_fact: "Text 1.", removes: true }),
+      row(2, { fence: "takes", new_fact: "Text 2.", removes: true }),
+      row(3, { new_fact: "Text 3.", changes: [{ field: "confidence", from: "1", to: "0.4" }, { field: "validUntil", from: null, to: "2026-01-31" }] }),
+      row(4, { status: "accepted", old_fact: null, new_fact: null, decided_at: "2026-11-09T09:00:00Z", decided_by: "admin" }),
+      row(5),
+      row(6, { fence: "takes", old_fact: "Original text", new_fact: "Replacement text", removes: true, changes: [{ field: "weight", from: "1", to: "0.3" }] }),
+      row(7, { action: "forget", guard: "remote_forget", fence: null, target_id: 7, new_fact: null, removes: true, copies: 2 }),
+      row(8, { guard: "ontology", fence: null, target_id: 8, related_id: 9, dimension: "home", changes: [{ field: "confidence", from: "1", to: "0.4" }] }),
+      row(9, { action: "forget", guard: "remote_forget", fence: null, target_id: 9, new_fact: null, removes: true, copies: 0, in_use: false }),
+      row(10, { status: "rejected", fence: "takes", old_fact: null, new_fact: null, decided_at: "2026-11-09T09:00:00Z", decided_by: "admin" }),
+      ...Array.from({ length: 215 }, (_, i) => row(i + 11)),
+    ];
+    automation.reset(st);
+    await page.reload();
+    const list = page.locator("section", { has: page.getByRole("heading", { name: /^Changes to facts you trust/ }) }).last();
+    const rows = list.locator(".hold-row");
+    await rows.nth(0).getByText("An AI agent wants to remove a fact you wrote.", { exact: true }).waitFor();
+    await rows.nth(0).getByText("If you accept, the fact is crossed out on its page and no longer used. The page keeps it, struck through, as your own entry.", { exact: true }).waitFor();
+    await rows.nth(0).getByText("If you keep the current one, nothing changes.", { exact: true }).waitFor();
+    assert.equal(await rows.nth(0).locator("blockquote").count(), 1, "the same words are not shown as a proposal");
+    await rows.nth(1).getByText("If you accept, the opinion is crossed out on its page and no longer used.", { exact: false }).waitFor();
+    await rows.nth(2).getByText("The text stays the same. This changes:", { exact: true }).waitFor();
+    assert.deepEqual(await rows.nth(2).locator(".hold-changes li").allTextContents(), ["How sure: 1 → 0.4", "Ends on: not set → 2026-01-31"]);
+    await rows.nth(3).getByText("The text is not kept after the decision.", { exact: true }).waitFor();
+    // Everything a strike stores is on the card: the new words and the new weight too.
+    assert.deepEqual(await rows.nth(5).locator("blockquote").allTextContents(), ["Original text", "Replacement text"]);
+    assert.deepEqual(await rows.nth(5).locator(".hold-changes li").allTextContents(), ["How sure: 1 → 0.3"]);
+    await rows.nth(6).getByText("If you accept, Memrain forgets this fact and all matching copies, including any added before you accept, and does not take it in again in this folder. There are 2 other copies now.", { exact: true }).waitFor();
+    await rows.nth(7).getByText("If you accept, the proposed fact becomes the current one. The one you have now stays in the history, with an end date.", { exact: true }).waitFor();
+    assert.deepEqual(await rows.nth(7).locator(".hold-changes li").allTextContents(), ["How sure: 1 → 0.4"]);
+    await rows.nth(8).getByText("This fact is already out of use. If you accept, Memrain forgets all matching copies, including any added before you accept, and does not take it in again in this folder.", { exact: true }).waitFor();
+    if (shots !== "") for (const width of [1280, 820, 375]) {
+      await page.setViewportSize({ width, height: 900 });
+      await rows.first().evaluate((e) => e.scrollIntoView());
+      await page.screenshot({ path: join(shots, `proposals-${width}.png`) });
+    }
+    assert.equal(await rows.count(), 50);
+    await list.getByRole("button", { name: "Show more" }).click();
+    await list.getByText("New text 60.", { exact: true }).waitFor();
+    await list.getByLabel("Find changes").fill("text 225.");
+    await page.clock.runFor(400);
+    await list.getByText("New text 225.", { exact: true }).waitFor();
+    assert.equal(await rows.count(), 1);
+    assert.ok(automation.proposalAsks.some((x) => x.includes("q=text+225.")), "the server searches the whole list");
+  });
+  await check("a yes that stores nothing says so, in the answer and in the history", "app#approvals", async (page) => {
+    const st = scenario();
+    const row = (id: number, families: string[]) => ({
+      id, kind: "fact", source_id: "notes", slug: `people/p${id}`, origin: "agent", families, payload: { fact: `Text ${id}`, written_by_principal: "client:bot" },
+      status: "held", seen_count: 1, created_at: "2026-11-09T08:00:00Z", decided_at: null, decided_by: null, gone: true,
+    });
+    st.rowHolds = [row(32, ["instruction_override"]), { ...row(33, ["instruction_override"]), gone: false }];
+    automation.reset(st);
+    await page.reload();
+    const nothing = "Nothing was stored: its page changed since, or the same entry is already there.";
+    await page.getByRole("button", { name: "Save anyway held fact 32" }).click();
+    await page.getByRole("alert").getByText(nothing, { exact: true }).waitFor();
+    for (const width of [1280, 820, 390]) {
+      await page.setViewportSize({ width, height: 900 });
+      const lines = await page.getByRole("button", { name: "Dismiss" }).evaluate((el) => {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        return range.getClientRects().length;
+      });
+      if (lines !== 1) throw new Error(`Dismiss breaks into ${lines} lines at ${width}`);
+      if (shots !== "") await page.screenshot({ path: join(shots, `held-nothing-stored-${width}.png`) });
+    }
+    await page.getByRole("button", { name: "Save anyway held fact 33" }).click();
+    await page.getByText("Saved as written, still marked as text to be careful with.", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "All", exact: true }).first().click();
+    await page.locator(".hold-row").getByText(nothing, { exact: false }).waitFor();
+    if (shots !== "") for (const width of [1280, 820, 390]) {
+      await page.setViewportSize({ width, height: 900 });
+      await page.screenshot({ path: join(shots, `held-history-${width}.png`), fullPage: true });
+    }
   });
   await check("To review reaches the oldest held fact, and finds it by a word", "approvals", async (page) => {
     const st = scenario();
@@ -2065,7 +2395,7 @@ try {
     await page.getByRole("button", { name: "Revoke" }).waitFor();
     await row.getByRole("button", { name: "Permissions" }).click();
     const dialog = page.getByRole("dialog", { name: "Permissions: ci-token" });
-    for (const text of ["acme, shared", "team-docs", "world", "alice", "Everyday tools", "You and people who sign in", "2.5"]) {
+    for (const text of ["Acme, Shared", "Team docs", "world", "alice", "Everyday tools", "You and people who sign in", "2.5"]) {
       await dialog.getByText(text, { exact: true }).waitFor();
     }
     assert.equal(await dialog.locator("input, select, textarea").count(), 0);
@@ -2076,9 +2406,18 @@ try {
     await page.getByLabel("Find a source").fill("src-117");
     await page.getByRole("button", { name: "Only you for Src 117: off. Turn on", exact: true }).waitFor();
     assert.equal(await page.getByRole("button", { name: /^Only you for / }).count(), 1);
-  }, { before: () => team.reset({ ...teamScenario(), sharing: { team_group: "team", groups: [], sources:
+  }, { before: () => sharing.reset({ sources:
     Array.from({ length: 120 }, (_, i) => ({ id: `src-${i + 1}`, kind: "other", federated: false, archived: false, owner_only: false, holders: [] })),
-  } }) });
+  }) });
+  await check("Access: an address book is always yours, with no switch that would be refused, and the reason behind the (i)", "access", async (page) => {
+    assert.equal(await page.getByRole("button", { name: "Only you for Contacts: always on" }).isDisabled(), true);
+    await page.getByRole("button", { name: "About Only you for Contacts", exact: true }).waitFor();
+    await page.getByRole("button", { name: "Only you for Notes: off. Turn on", exact: true }).waitFor();
+    await shoot(page, "access-address-book");
+  }, { before: () => sharing.reset({ sources: [
+    { id: "notes", kind: "other", federated: true, archived: false, owner_only: false, holders: [] },
+    { id: "contacts", kind: "contacts", federated: true, archived: false, owner_only: true, always_owner_only: true, holders: [] },
+  ] }) });
   await check("Access on a 375 px phone: the source table stacks, switches are 44 px, no sideways scroll", "access&tour=1", async (page) => {
     const sw = page.getByRole("button", { name: /^Only you for Cal: off/ });
     await sw.waitFor();
@@ -2276,11 +2615,11 @@ try {
       await dialog.getByRole("button", { name: "Cancel" }).click();
       await dialog.waitFor({ state: "detached" });
     }
-    assert.deepEqual(team.posts, []);
-  }, { before: () => team.reset({ ...teamScenario(), sharing: { team_group: "team", groups: [], sources: [
+    assert.deepEqual(sharing.posts, []);
+  }, { before: () => sharing.reset({ sources: [
     { id: "docs", kind: "other", federated: false, archived: false, owner_only: true, holders: [] },
     { id: "notes", kind: "other", federated: true, archived: false, owner_only: false, holders: [] },
-  ] } }) });
+  ] }) });
   await check("A source flag saves the preview it showed; a changed one is refused and previewed again", "access", async (page) => {
     let previews = 0;
     await page.route("**/admin/api/sources/*/readers*", (route) => {
@@ -2305,9 +2644,9 @@ try {
     await save.click();
     await dialog.waitFor({ state: "detached" });
     assert.deepEqual(saves, [{ expected_preview: "fp-1" }, { expected_preview: "fp-2" }]);
-  }, { before: () => team.reset({ ...teamScenario(), sharing: { team_group: "team", groups: [], sources: [
+  }, { before: () => sharing.reset({ sources: [
     { id: "notes", kind: "other", federated: true, archived: false, owner_only: false, holders: [] },
-  ] } }) });
+  ] }) });
   await check("Collections keeps its intro to one line and its explanations behind (i) tips", "collections", async (page) => {
     const intro = page.locator(".page-intro");
     await intro.waitFor();
@@ -2363,9 +2702,9 @@ try {
     await page.getByRole("dialog").waitFor({ state: "detached" });
     for (let i = 0; i < 100 && reads === before; i++) await Bun.sleep(20);
     assert.equal(reads, before + 1);
-  }, { before: () => team.reset({ ...teamScenario(), sharing: { team_group: "team", groups: [], sources: [
+  }, { before: () => sharing.reset({ sources: [
     { id: "notes", kind: "other", federated: true, archived: false, owner_only: false, holders: [] },
-  ] } }) });
+  ] }) });
   await check("Emptying Stay signed in goes back to the server's own time; a typo changes nothing", "security", async (page) => {
     const days = page.getByRole("spinbutton", { name: "Stay signed in for days" });
     await days.focus();
@@ -2573,7 +2912,7 @@ try {
     await shoot(page, "settings-system");
     await page.setViewportSize({ width: 1280, height: 900 });
     await restart.click();
-    await page.getByRole("dialog").getByText("You and every other admin are signed out.", { exact: false }).waitFor();
+    await page.getByRole("dialog").getByText("You are signed out on every device.", { exact: false }).waitFor();
     await page.getByRole("button", { name: "Cancel" }).click();
   }, { before: () => resetSettings() });
   await check("Settings keeps Restart visible but off, with the reason, when nothing supervises Memrain", "settings", async (page) => {
@@ -2716,7 +3055,7 @@ try {
     for (const own of ["Send to", "Start my digest with them", "In the last 30 days", "Next:"]) {
       assert.equal(await page.getByText(own, { exact: false }).count(), 0, `${own} is not on a card`);
     }
-    await featureCard(page, "Health alerts").getByText("7 of 7 on", { exact: false }).waitFor();
+    await featureCard(page, "Health alerts").getByText("8 of 8 on", { exact: false }).waitFor();
     assert.equal(await part(page, "Your day").getByRole("link", { name: "My settings", exact: true }).getAttribute("href"), "#me");
     await fits390(page, "features");
     await featureCard(page, "Best match first").getByRole("button", { name: "Best match first", exact: true }).click();
@@ -2740,7 +3079,9 @@ try {
       for (const item of f.items) {
         assert.equal(await body.locator(`a[href="${advancedHref(item.key)}"]`).count(), 1, `${item.key} links to its Settings row`);
         if (item.help) await body.getByText(item.help, { exact: true }).waitFor();
-        if (["amount", "time", "timezone", "hours", "days", "text"].includes(item.kind ?? "") || ["MEMRAIN_CYCLE", "MEMRAIN_DIGEST", "MEMRAIN_OAUTH_REQUIRE_LOGIN", "MEMRAIN_OUTPUT_REDACTION"].includes(item.key)) continue;
+        if (["amount", "time", "timezone", "hours", "days", "text", "owner_source"].includes(item.kind ?? "") || ["MEMRAIN_CYCLE", "MEMRAIN_DIGEST", "MEMRAIN_OAUTH_REQUIRE_LOGIN", "MEMRAIN_OUTPUT_REDACTION"].includes(item.key)) continue;
+        // The ranking card on the page is the one place that switches it, with the choice of model.
+        if (f.id === "rerank") { assert.equal(await body.getByRole("button", { name: f.name, exact: true }).count(), 0); continue; }
         const control = item.kind === "choice"
           ? body.getByRole("button", { name: "Balanced", exact: true })
           : body.getByRole("button", { name: item.name ?? f.name, exact: true });
@@ -2956,6 +3297,34 @@ try {
     await settled(page);
     resetSettings();
   }, { before: () => { resetSettings(true, true); settingsState.failKey = "MEMRAIN_RERANK"; automation.reset(scenario()); } });
+  await check("Pages about people: the place to save them is picked from the owner's sources, and its id is saved", "features&tour=1#features/people-pages", async (page) => {
+    const place = page.getByRole("combobox", { name: "Save them in" });
+    await place.waitFor();
+    assert.deepEqual(await place.getByRole("option").allTextContents(), ["Not chosen", "Me mail", "Private people", "Team notes (id team-notes)", "Team notes (id team_notes)"]);
+    await place.selectOption({ label: "Private people" });
+    await posted(1);
+    assert.deepEqual(settingsState.posts[0]!.changes.map((c) => [c.key, c.value]), [["MEMRAIN_PEOPLE_SYNTH_SOURCE", "private-people"]]);
+    await page.getByText("These pages go into Private people.", { exact: false }).waitFor();
+    await shoot(page, "people-source-chosen");
+    await place.selectOption({ label: "Not chosen" });
+    await posted(2);
+    assert.equal(settingsState.posts[1]!.changes[0]!.value, null);
+  }, { before: () => { resetSettings(true, true); automation.reset({ ...scenario(), peopleSources: ["me-mail", "private-people", "team-notes", "team_notes"] }); } });
+  await check("Pages about people: a stored place that does not work is said, and with no place at all the page says what to do first", "features&tour=1#features/people-pages", async (page) => {
+    await page.getByText("No page is written: the source \"work-slack\" is archived: choose another one.", { exact: true }).waitFor();
+    const place = page.getByRole("combobox", { name: "Save them in" });
+    assert.deepEqual(await place.getByRole("option").allTextContents(), ["Not chosen", "work-slack (does not work)"]);
+    assert.equal(await place.inputValue(), "work-slack");
+    const first = page.getByText("First mark a source “Only you” under Rules.", { exact: true });
+    await first.waitFor();
+    assert.equal(await first.getByRole("link", { name: "Rules" }).getAttribute("href"), "#access");
+    await shoot(page, "people-source-wrong");
+    await place.selectOption({ label: "Not chosen" });
+    await posted(1);
+    await place.waitFor({ state: "detached" });
+    await first.waitFor();
+    await shoot(page, "people-source-none");
+  }, { before: () => { resetSettings(true, true); settingsState.over = { MEMRAIN_PEOPLE_SYNTH_SOURCE: { value: "work-slack", dbValue: "work-slack", dbRevision: 4, origin: "db" } }; automation.reset({ ...scenario(), peopleSources: [], peopleProblem: 'the source "work-slack" is archived: choose another one' }); } });
   await check("Settings opened from a Features card searches for that one setting", "settingsfind", async (page) => {
     assert.equal(await page.getByLabel("Search settings").inputValue(), "MEMRAIN_RERANK");
     await page.getByText("Reranking", { exact: true }).waitFor();
@@ -3023,7 +3392,8 @@ try {
     assert.equal(await needs.getByText("3 setup steps left").count(), 0);
     const spend = page.getByRole("region", { name: "Spend this month" });
     await spend.getByText("$0.92", { exact: true }).waitFor();
-    await spend.getByText("November so far (UTC days), 310 model calls", { exact: true }).waitFor();
+    await spend.getByText("November so far (UTC days), 310 AI calls", { exact: true }).waitFor();
+    await spend.getByText("Used or set aside today: $0.14 of the $5.00 daily limit", { exact: true }).waitFor();
     // The server's health, traffic and jobs moved to Activity → Status.
     assert.equal(await page.getByRole("heading", { name: "Traffic" }).count(), 0);
     await shoot(page, "home");
@@ -3081,7 +3451,7 @@ try {
   }, { realClock: true });
   // The menu of one person's Memrain: their own pages first, then the server's.
   const MENU = [
-    ["Mine", ["Home", "Ask", "Library", "To review", "My settings"]],
+    ["Mine", ["Home", "Promises", "Ask", "Library", "To review", "My settings"]],
     ["This server", ["Connected accounts", "Apps", "Who can read what", "Features", "Spend", "System"]],
   ];
   const menuOf = (nav: Locator) => nav.getByRole("group").evaluateAll((els) => els.map((g) => [g.getAttribute("aria-label"), [...g.querySelectorAll(".nav-label")].map((l) => l.textContent)]));
@@ -3192,7 +3562,7 @@ try {
 
 
   await check("Half-price fact extraction says what it costs, the smallest batch, why it cannot run, and turns on in place", "batchlane", async (page) => {
-    await page.getByText("A batch holds at least 100 pages", { exact: false }).waitFor();
+    await page.getByText("A batch holds at least 100 requests", { exact: false }).waitFor();
     await page.getByText("Raise that limit to at least $4.80", { exact: false }).waitFor();
     assert.equal(await page.locator(".kv dd").first().textContent(), "Not set");
     await page.getByRole("button", { name: "Turn on" }).click();
@@ -3303,7 +3673,7 @@ try {
     await page.getByRole("button", { name: "Manage App 57" }).click();
     await page.getByRole("button", { name: "Revoke", exact: true }).click();
     const dialog = page.getByRole("dialog", { name: "Revoke App 57?" });
-    await dialog.getByText("everyone signed in through it is signed out", { exact: false }).waitFor();
+    await dialog.getByText("its sign-in ends", { exact: false }).waitFor();
     await dialog.getByRole("button", { name: "Cancel" }).click();
     assert.deepEqual(revoked, []);
     await page.getByRole("button", { name: "Revoke", exact: true }).click();
@@ -3410,7 +3780,12 @@ try {
 
   await (await import("./ui-admin-s.ts")).adminSystemChecks(check, shots);
   await (await import("./ui-admin-p.ts")).adminReadersChecks(check, shots);
+  await (await import("./ui-long-page.ts")).longPageChecks(check, shots);
+  await (await import("./ui-promises.ts")).promisesChecks(check, shots);
   await (await import("./ui-admin-c.ts")).adminCChecks(check, shots, (budget, features, over = {}) => { resetSettings(budget, features); settingsState.over = over; return settingsState.posts; });
+  const { crooked, SIZES, stateChecks } = await import("./ui-states.ts");
+  await stateChecks(check, shots, (budget, features, over = {}) => { resetSettings(budget, features); settingsState.over = over; return settingsState.posts; });
+  await (await import("./ui-truth.ts")).truthChecks(check, shots, () => { resetSettings(true, true); busyBrain(); });
   // The page tour: every admin page on a busier brain loads without an error, and UI_SHOTS keeps a picture of each.
   const TOUR: Array<[string, string, string, ((page: Page) => Promise<void>)?]> = [
     ["home", "overview", "Home"],
@@ -3485,11 +3860,10 @@ try {
         const said = `${await page.locator("body").innerText()} ${await page.locator("body").evaluate((b) => b.textContent ?? "")}`;
         assert.doesNotMatch(said, /organisation|everyday panel|\/app\b|\bMembers\b|\bGroups\b/);
         assert.equal(await page.locator('a[href^="/app"]').count(), 0);
-        for (const size of [{ width: 1280, height: 900 }, { width: 375, height: 800 }]) {
+        for (const size of SIZES) {
           await page.setViewportSize(size);
           await page.waitForTimeout(100);
-          const wide = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
-          assert.ok(wide <= 0, `scrolls ${wide}px sideways at ${size.width}`);
+          assert.deepEqual(await crooked(page), [], `at ${size.width}`);
           if (shots !== "") await page.screenshot({ path: join(shots, `menu-${tab.name}-${size.width}.png`), fullPage: true });
         }
       }, { noWebGL: true, before: () => { resetSettings(true, true); busyBrain(); } });

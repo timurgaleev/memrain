@@ -96,6 +96,37 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(await stored("projects/team")).toEqual([[1, "Ana leads"]]);
   });
 
+  it("a proposal says that accepting removes the row, and names the cells it changes when the words stay", async () => {
+    const slug = "projects/words";
+    await call("page_put", { slug, markdown_body: `${facts(fact(1, "Ben tests"), fact(2, "Ana leads"), fact(3, "Old rule", { active: false }))}\n## Takes\n\n${renderTakesFence([take(1, "It will ship"), take(2, "It is late")])}\n` });
+    const wish = facts(fact(1, "Ben tests", { active: false }), fact(2, "Ana leads", { validUntil: "2026-01-31", confidence: 0.4 }), fact(3, "Old rule"));
+    await call("page_put", { slug, markdown_body: `${wish}\n## Takes\n\n${renderTakesFence([take(1, "It will ship", { active: false }), take(2, "It is late", { holder: "brain" })])}\n`, force: true }, agent);
+    const said = (await waiting(slug)).map((p) => [p.fence, p.row_num, p.action, p.old_fact === p.new_fact, p.removes, p.changes]);
+    expect(said).toEqual([
+      ["facts", 1, "supersede_fact", true, true, []],
+      ["facts", 2, "supersede_fact", true, false, [{ field: "confidence", from: "1", to: "0.4" }, { field: "validUntil", from: null, to: "2026-01-31" }]],
+      ["facts", 3, "supersede_fact", true, false, [{ field: "active", from: "no", to: "yes" }]],
+      ["takes", 1, "supersede_fact", true, true, []],
+      ["takes", 2, "supersede_fact", true, false, [{ field: "holder", from: "world", to: "brain" }]],
+    ]);
+    // What a decided row asked for is not kept, so nothing is claimed about it.
+    const id = (await waiting(slug))[0]!.id;
+    await decideTrustProposal(db.storage.engine(), id, "accept", "operator");
+    expect((await listTrustProposals(db.storage.engine(), { status: "all" })).find((p) => p.id === id)).toMatchObject({ status: "accepted", old_fact: null, new_fact: null, removes: false, changes: [] });
+  });
+
+  // Value: protects=a strike that also edits the row names the edit, and accepting stores exactly what was named;
+  // fails_when=the new words or the changed weight are left out of the proposal.
+  it("a proposal that removes a row and edits it names both, as they are stored", async () => {
+    const slug = "projects/strike-edit";
+    await call("page_put", { slug, markdown_body: takes(take(1, "Original text", { weight: 1 })) });
+    await call("page_put", { slug, markdown_body: takes(take(1, "Replacement text", { weight: 0.3, active: false })), force: true }, agent);
+    const [p] = await waiting(slug);
+    expect(p).toMatchObject({ removes: true, old_fact: "Original text", new_fact: "Replacement text", changes: [{ field: "weight", from: "1", to: "0.3" }] });
+    expect((await decideTrustProposal(db.storage.engine(), p!.id, "accept", "admin")).status).toBe("accepted");
+    expect(parseTakesFence(await bodyOf(slug)).takes[0]).toMatchObject({ claim: "Replacement text", weight: 0.3, active: false });
+  });
+
   it("a body without the table gets the whole table back and files nothing", async () => {
     await call("page_put", { slug: "projects/prose", markdown_body: facts(fact(1, "Owner's fact")) });
     await call("page_append", { slug: "projects/prose", content: "\nMore." }, agent);

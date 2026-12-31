@@ -165,7 +165,7 @@ export async function embedText(
     const parsed = JSON.parse(decoded) as TitanResponseV2;
     // Report BEFORE the shape checks below: Titan billed those input tokens
     // whether or not the vector it sent back is one we can store.
-    meter.report({ inputTokens: parsed.inputTextTokenCount ?? 0, outputTokens: 0 });
+    meter.report({ inputTokens: parsed.inputTextTokenCount, outputTokens: 0 });
     opts.onUsage?.({ inputTokens: parsed.inputTextTokenCount ?? 0 });
     if (!Array.isArray(parsed.embedding)) {
       throw new TypeError("embedText: response missing 'embedding' array");

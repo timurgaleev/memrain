@@ -12,6 +12,8 @@ import { registerSource } from "../src/core/sources.ts";
 import { pausedSpendPaths } from "../src/core/budget.ts";
 import { addFact } from "../src/core/facts.ts";
 import { replaceFact } from "../src/core/facts-replace.ts";
+import { renderFactsFence } from "../src/core/facts-fence.ts";
+import { putPage } from "../src/core/pages.ts";
 import { handleAdminApi, type AdminApiDeps } from "../src/http/admin-api.ts";
 import type { Storage } from "../src/core/storage.ts";
 
@@ -141,6 +143,49 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect((await call(get("/admin/api/trust/proposals?status=bogus"), d)).status).toBe(400);
       const all = await (await call(get("/admin/api/trust/proposals?status=all"), d)).json() as { proposals: Array<{ status: string; decided_by: string }> };
       expect(all.proposals.map(p => [p.status, p.decided_by])).toEqual([["accepted", "admin"], ["rejected", "admin"]]);
+    } finally {
+      await db.close();
+    }
+  });
+
+  it("pages every trust proposal by id, decided ones too, and searches the whole list without the text it withholds", async () => {
+    const db = await open();
+    try {
+      const s = db.storage;
+      const e = s.engine();
+      await e.query(`INSERT INTO entity_facts (entity_slug, fact, source_id) SELECT 'people/p' || n, 'p' || n || ' lives in Rome', 'default' FROM generate_series(1, 206) n`);
+      // One in ten is waiting; the oldest 200 would hide the rest.
+      await e.query(`INSERT INTO trust_proposals (action, guard, source_id, target_id, before_state, status, decided_at, decided_by)
+        SELECT 'forget', 'remote_forget', 'default', id, '{"old":{"tier":"owner"},"new":{"tier":"agent"}}', CASE WHEN id % 10 = 0 THEN 'pending' ELSE 'rejected' END,
+               CASE WHEN id % 10 = 0 THEN NULL ELSE NOW() END, CASE WHEN id % 10 = 0 THEN NULL ELSE 'admin' END FROM entity_facts ORDER BY id`);
+      const d = apiDeps(s);
+      const read = async (q: string) => await (await call(get(`/admin/api/trust/proposals?${q}`), d)).json() as { proposals: Array<{ id: number; entity_slug: string; old_fact: string | null; changes: unknown; withheld?: string }>; next_cursor: string | null };
+      const seen: number[] = [];
+      let cursor: string | null = null;
+      do {
+        const page: Awaited<ReturnType<typeof read>> = await read(`status=all&limit=50${cursor === null ? "" : `&cursor=${cursor}`}`);
+        seen.push(...page.proposals.map((p) => p.id));
+        cursor = page.next_cursor ?? null;
+      } while (cursor !== null);
+      expect(seen).toHaveLength(206);
+      expect(seen).toEqual([...new Set(seen)].sort((a, b) => a - b));
+      expect((await read("status=all&q=P206%20lives")).proposals.map((p) => p.entity_slug)).toEqual(["people/p206"]);
+      expect((await read("status=pending&limit=500")).proposals).toHaveLength(20);
+
+      // The words of a row that is still on its page are found there, and only in that row.
+      const table = (claim: string, active = true) => `# Page\n\nThe harbour is near.\n\n## Facts\n\n${renderFactsFence([{ rowNum: 1, claim, confidence: 1, kind: "fact", active }])}\n`;
+      await putPage(s, { slug: "notes/table", markdown_body: table("Tea | coffee"), written_by_principal: "operator" });
+      await putPage(s, { slug: "notes/table", markdown_body: table("Tea | coffee", false), written_by_principal: "client:bot" });
+      expect((await read("q=tea%20%7C%20coffee&limit=1")).proposals).toMatchObject([{ entity_slug: "notes/table", removes: true }]);
+      expect((await read("q=harbour")).proposals).toEqual([]);
+
+      await e.query(`INSERT INTO members (id) VALUES ('zoe'), ('yan')`);
+      await registerSource(e, { id: "person-zoe", kind: "other", pathPrefix: "person-zoe:" });
+      await e.query(`UPDATE members SET personal_source_id = 'person-zoe' WHERE id = 'zoe'`);
+      await e.query(`UPDATE trust_proposals SET source_id = 'person-zoe' WHERE page_slug IS NOT NULL`);
+      expect((await read("q=notes/table")).proposals).toMatchObject([{ old_fact: null, changes: [], withheld: "member_personal_source" }]);
+      expect((await read("q=coffee")).proposals).toEqual([]);
+      for (const bad of ["limit=0", "limit=501", "cursor=x"]) expect((await call(get(`/admin/api/trust/proposals?${bad}`), d)).status).toBe(400);
     } finally {
       await db.close();
     }

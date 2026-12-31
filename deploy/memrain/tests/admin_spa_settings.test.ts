@@ -106,6 +106,17 @@ describe("filters and search", () => {
     expect(filterSettings(list, "all", "nobody").map((x) => x.key)).toEqual(["MEMRAIN_ALERT_SOURCE_UNREAD"]);
     expect(filterSettings(list, "all", "pg_pool").map((x) => x.key)).toEqual(["MEMRAIN_PG_POOL_MAX"]);
     expect(filterSettings(list, "all", "HAIKU").map((x) => x.key)).toEqual(["MEMRAIN_RERANK"]);
+    // A whole key means that one setting, never one whose help or name only mentions it; the start of a key lists what starts so.
+    const pair = [s({ key: "MEMRAIN_AUTO_THINK", doc: "Answers MEMRAIN_AUTO_THINK_QUESTIONS." }), s({ key: "MEMRAIN_AUTO_THINK_QUESTIONS" })];
+    const keys = (of: SettingView[], q: string) => filterSettings(of, "all", q).map((x) => x.key);
+    expect(keys(pair, "MEMRAIN_AUTO_THINK_QUESTIONS")).toEqual(["MEMRAIN_AUTO_THINK_QUESTIONS"]);
+    expect(keys(pair, "memrain_auto_think")).toEqual(["MEMRAIN_AUTO_THINK"]);
+    expect(keys(pair, "MEMRAIN_AUTO_")).toEqual(["MEMRAIN_AUTO_THINK", "MEMRAIN_AUTO_THINK_QUESTIONS"]);
+    expect(keys(pair.slice(0, 1), "MEMRAIN_AUTO_THINK_QUESTIONS")).toEqual([]);
+    // Typed, the start of a key finds it; a link that names a setting this version lacks finds nothing, never its neighbour.
+    expect(keys(pair.slice(1), "MEMRAIN_AUTO_THINK")).toEqual(["MEMRAIN_AUTO_THINK_QUESTIONS"]);
+    const linked = (q: string) => filterSettings(pair.slice(1), "all", q, q).map((x) => x.key);
+    expect([linked("MEMRAIN_AUTO_THINK"), linked("MEMRAIN_AUTO_")]).toEqual([[], ["MEMRAIN_AUTO_THINK_QUESTIONS"]]);
   });
 
   it("keeps what each filter names", () => {

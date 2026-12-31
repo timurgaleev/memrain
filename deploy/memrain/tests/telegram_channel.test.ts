@@ -24,7 +24,8 @@ import type { SonnetFn } from "../src/core/llm/sonnet.ts";
 import type { ChatAnswer } from "../src/core/chat/chat-service.ts";
 import { telegramCall, TelegramError } from "../src/core/telegram/api.ts";
 import { cutText, formatAnswer, REPLIES, TELEGRAM_MESSAGE_MAX } from "../src/core/telegram/reply.ts";
-import { setUpdateState } from "../src/core/telegram/store.ts";
+import { PARTIAL_SEARCH_NOTE } from "../src/core/gather-degraded.ts";
+import { claimUpdate, setUpdateState } from "../src/core/telegram/store.ts";
 import type { Storage } from "../src/core/storage.ts";
 import { runTelegramUpdateJob } from "../src/core/telegram/job.ts";
 import { issueLinkCode, redeemLinkCode, unlinkChat } from "../src/core/telegram/link.ts";
@@ -93,6 +94,20 @@ describe("Telegram reply text", () => {
     expect(formatAnswer(answer({ status: "budget", code: "budget_unset", answer: "" }))).toBe(REPLIES.budgetUnset);
     expect(formatAnswer(answer({ status: "refused", answer: "" }))).toBe(REPLIES.refused);
     expect(formatAnswer(answer({ status: "error", code: "timeout", answer: "" }))).toBe(REPLIES.timeout);
+    expect(formatAnswer(answer({ status: "error", code: "search_failed", answer: "" }))).toBe("The search did not finish. Try again.");
+    // Not "try tomorrow": the spending could not be counted, and tomorrow changes nothing about that.
+    const unchecked = formatAnswer(answer({ status: "error", code: "spend_unchecked", answer: "" }));
+    expect(unchecked).toBe(REPLIES.spendUnchecked);
+    expect(unchecked).toContain("Try again in a minute");
+    expect(unchecked).not.toContain("tomorrow");
+    expect(unchecked).not.toContain("no model");
+    expect(formatAnswer(answer({ status: "error", code: "spend_stopped", answer: "" }))).toBe(REPLIES.spendStopped);
+  });
+
+  it("keeps the line about an unfinished search when a long answer is cut", () => {
+    const text = formatAnswer(answer({ answer: `${"word ".repeat(2000)}\n\n${PARTIAL_SEARCH_NOTE}`, citations: [{ n: 1, slug: "notes/garden", title: "Garden", kind: "page" }] }));
+    expect(text.length).toBeLessThanOrEqual(TELEGRAM_MESSAGE_MAX);
+    expect(text).toContain(`…\n\n${PARTIAL_SEARCH_NOTE}\n\nSources: [1] Garden`);
   });
 });
 
@@ -319,6 +334,58 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     expect(await (await hook(update))!.json()).toMatchObject({ accepted: true });
   });
 
+  // Value: protects=a message somebody sent, when the server stops while taking it in; fails_when=its id is saved without
+  // its job, so Telegram's retry is dropped as a duplicate and nobody ever answers; why_new=the case above has an
+  // intake that fails and cleans up, a stopped one cannot; seam=none
+  it("a message whose intake the server stopped in is queued by Telegram's retry, once", async () => {
+    const real = db.storage.engine();
+    const intake = (storage: Storage, update: unknown) => {
+      const url = new URL(`${ORIGIN}/hooks/telegram/${path}`);
+      return handleHookRoute(new Request(url.toString(), { method: "POST", headers: { "x-telegram-bot-api-secret-token": secret }, body: JSON.stringify(update) }), url, { storage, allowRequest: () => true });
+    };
+    const queued = async (id: number) => (await real.query<{ state: string; jobs: number }>(
+      `SELECT state, (SELECT count(*)::int FROM jobs WHERE id = 'telegram:update:' || u.update_id) AS jobs FROM telegram_updates u WHERE update_id = $1`, [id])).rows;
+    for (let stop = 1, stopped = true; stopped; stop++) {
+      let steps = 0;
+      stopped = false;
+      const dead = () => { stopped ||= steps >= stop; return stopped; };
+      const dying = new Proxy(real, {
+        get(t, k) {
+          const v = Reflect.get(t, k, t) as unknown;
+          if (typeof v !== "function") return v;
+          if (k !== "query" && k !== "transaction") return (v as (...a: unknown[]) => unknown).bind(t);
+          return async (...a: unknown[]) => {
+            if (String(a[0]).includes("last_update_at")) return { rows: [] };
+            if (dead()) throw new Error("server stopped");
+            const r = await (v as (...x: unknown[]) => Promise<unknown>).apply(t, a);
+            steps++;
+            return r;
+          };
+        },
+      });
+      const update = message(500, `/note Apartment keys ${stop}`);
+      const first = await intake(new Proxy(db.storage, { get: (t, k) => k === "engine" ? () => dying : Reflect.get(t, k, t) as unknown }) as Storage, update);
+      expect(first!.status).toBe(stopped ? 500 : 200);
+      expect((await hook(update))!.status).toBe(200);
+      expect({ stop, rows: await queued(update.update_id) }).toEqual({ stop, rows: [{ state: "queued", jobs: 1 }] });
+    }
+    // Two deliveries at once.
+    const twice = message(500, "/note Twice");
+    const both = await Promise.all([hook(twice), hook(twice)].map(async (r) => (await (await r)!.json() as { accepted: boolean }).accepted));
+    expect(both.sort()).toEqual([false, true]);
+    expect(await queued(twice.update_id)).toEqual([{ state: "queued", jobs: 1 }]);
+    // Left behind by a version that saved the id first.
+    const left = message(500, "/note Left behind");
+    await claimUpdate(real, left.update_id);
+    expect(await (await hook(left))!.json()).toMatchObject({ accepted: true });
+    expect(await (await hook(left))!.json()).toMatchObject({ accepted: false, duplicate: true });
+    expect(await queued(left.update_id)).toEqual([{ state: "queued", jobs: 1 }]);
+    // A link code is used once: its update is never taken again.
+    const code = message(500, "/start abcdefgh");
+    await claimUpdate(real, code.update_id);
+    expect(await (await hook(code))!.json()).toMatchObject({ accepted: false, duplicate: true });
+  });
+
   // Value: protects=the answer coming from the chat engine with sources, sent as plain text, once;
   // fails_when=the reply lacks the answer or sources, uses a parse mode, or a revived job answers again.
   it("answers through the chat engine as plain text with sources", async () => {
@@ -362,7 +429,8 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
       { env: { ...ENV, MEMRAIN_CHAT_USER_DAY_USD: "0" }, fetch: tg.fetch, chat: { ...CHAT_SEAMS, sonnetFn: counting } });
     expect(r).toMatchObject({ outcome: "answered" });
     expect(calls).toBe(0);
-    expect(tg.sent().map((c) => c.body.text)).toEqual([REPLIES.budget]);
+    // A limit of zero is not used up by midnight, so the reply does not promise tomorrow.
+    expect(tg.sent().map((c) => c.body.text)).toEqual([REPLIES.spendStopped]);
   });
 
   // Value: protects=the bot token staying out of every log and stored error when Telegram is unreachable;

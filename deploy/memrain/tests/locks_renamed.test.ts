@@ -100,7 +100,8 @@ for (const { name, open } of ENGINES) {
       const log: Call[] = [];
       await reserveSpend(recording(db.engine, log), {
         clientId: "client-x",
-        capUsd: null,
+        // Without a limit there is no sum to guard and no lock is taken.
+        capUsd: 1,
         estimatedUsd: 0.01,
         model: "m",
         provider: "p",

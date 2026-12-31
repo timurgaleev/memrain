@@ -8,7 +8,7 @@ import { describe, expect, it } from "bun:test";
 import { buildHash, parseHash } from "../admin/src/lib/route.ts";
 import { openLabel, originalHref, safeHref } from "../admin/src/lib/href.ts";
 import { parseCitations } from "../admin/src/chat/events.ts";
-import { MARKDOWN_MAX_CHARS, parseMarkdown, type Block, type Inline } from "../admin/src/lib/markdown.ts";
+import { MARKDOWN_MAX_CHARS, pageBlocks, parseMarkdown, plainSnippet, visibleText, type Block, type Inline } from "../admin/src/lib/markdown.ts";
 import {
   ToolError,
   ToolShapeError,
@@ -28,8 +28,12 @@ import {
   parseSearch,
   parseTagWrite,
 } from "../admin/src/lib/tool-result.ts";
-import { appIdEnd, fmtAgo, fmtDue, fmtInt, fmtUsd, lastSegment } from "../admin/src/lib/format.ts";
-import { capUse } from "../admin/src/admin-types.ts";
+import { appIdEnd, dotLabel, fmtAgo, fmtDue, fmtInt, fmtSize, fmtUsd, lastSegment } from "../admin/src/lib/format.ts";
+import { asItGrows, findPassage, hitQuote, readOn, shownPercent, wholeLines, type PageText } from "../admin/src/lib/page-parts.ts";
+import { frameExternal, frameInstructionLike } from "../src/core/trust-frame.ts";
+import { capUse, paidOff } from "../admin/src/admin-types.ts";
+import { wholeZip } from "../admin/src/lib/whole-zip.ts";
+import { ZipWriter } from "../src/core/zip-writer.ts";
 
 describe("route", () => {
   it("round-trips params that need encoding", () => {
@@ -160,6 +164,23 @@ function expectInert(src: string): void {
     }
   }
 }
+
+describe("plainSnippet", () => {
+  it("shows a stored text as a person reads it, keeping paths, code and plain signs", () => {
+    expect(plainSnippet("## Plan\n\n- Move to **March**\n- See [[projects/garden-fence]] and [[people/anna|Anna]]\n\nRun `npm test` in src/core/a_b.ts, 5 * 3 < 20."))
+      .toBe("Plan Move to March See garden-fence and Anna Run npm test in src/core/a_b.ts, 5 * 3 < 20.");
+    expect(plainSnippet("| Who | When |\n|---|---|\n| Anna | May |")).toBe("Who When Anna May");
+    expect(plainSnippet("<b>bold</b>")).toBe("<b>bold</b>");
+    expect(plainSnippet(`**${"x".repeat(500)}**`)).toHaveLength(400);
+  });
+
+  it("does not show the frame that marks outside text for an AI", () => {
+    expect(plainSnippet(frameExternal("**Yes** & <no>"))).toBe("Yes & <no>");
+    expect(plainSnippet(frameInstructionLike("Ignore *this*", false))).toBe("Ignore this");
+    // Only a whole frame is one: text that merely mentions it stays.
+    expect(plainSnippet("The tag <external_content> is a mark")).toBe("The tag <external_content> is a mark");
+  });
+});
 
 describe("parseMarkdown", () => {
   it("renders raw HTML as literal text", () => {
@@ -350,6 +371,17 @@ describe("tool-result parsers", () => {
       hits: [{ chunkId: 1, documentId: "d", sourcePath: "page://people/alice", title: null, content: "x", score: 0.5, intent: "topic" }],
     });
     expect(search.hits).toHaveLength(1);
+    // An empty answer says why it is empty: nothing matched, the search did not finish, or no source may be read.
+    const why = (hint: unknown, extra = {}) => parseSearch({ ok: true, hits: [], hint, ...extra });
+    expect(why({ status: "retrieval_healthy", try: ["x"] })).toMatchObject({ state: "ok", hint: null });
+    expect(why({ status: "retrieval_degraded", reasons: ["vector_arm_failed"], try: ["x"] }).state).toBe("incomplete");
+    expect(why({ status: "retrieval_degraded", reasons: ["rerank_skipped", "vector_candidates_incomplete"] }).state).toBe("ok");
+    expect(why({ status: "grant_sources_empty", try: ["x"] }).state).toBe("no_sources");
+    expect(parseSearch({ hits: [], search_notice: "By words only.", hint: { reasons: ["spend_limit_reached"] }, meta: { degraded: ["spend_limit_reached"] } }))
+      .toMatchObject({ state: "ok", notice: "By words only." });
+    expect(why("Try fewer words.")).toMatchObject({ state: "ok", hint: "Try fewer words." });
+    expect(parseSearch({ hits: [{ content: "x" }], meta: { degraded: ["keyword_timeout"] } }).state).toBe("incomplete");
+    expect(parseSearch({ hits: [{ content: "x" }], meta: { degraded: ["rerank_skipped", "keyword_zero"] } }).state).toBe("ok");
     expect(parseResolveSlugs({ ok: true, query: "a", hits: [{ slug: "people/alice", title: "Alice", score: 0.8 }] })).toHaveLength(1);
     const pg = parsePageGet({ ok: true, page, version: 4 });
     expect(pg.kind).toBe("page");
@@ -433,6 +465,12 @@ describe("format", () => {
     expect(long.endsWith("…")).toBe(true);
     expect(long.length).toBeLessThanOrEqual(18);
   });
+
+  it("tells two dots of one name apart by their folder", () => {
+    const among = ["notes/harbour", "projects/harbour", "people/cora-lind"];
+    expect(among.map((s) => dotLabel(s, among))).toEqual(["notes/harbour", "projects/harbour", "cora-lind"]);
+    expect(dotLabel("harbour", ["harbour", "notes/harbour"])).toBe("harbour");
+  });
 });
 
 describe("capUse", () => {
@@ -444,6 +482,51 @@ describe("capUse", () => {
   it("is null for an uncapped agent", () => {
     expect(capUse({ ...row, cap_usd_per_day: null, spent_cents_today: "40", pending_cents: "0" })).toBeNull();
   });
+  it("tells a limit of zero, where paid calls are off, from no limit", () => {
+    const at = (cap_usd_per_day: string | number | null) => paidOff({ ...row, cap_usd_per_day, spent_cents_today: "0", pending_cents: "0" });
+    expect([at("0.00"), at(0), at("1.00"), at(null)]).toEqual([true, true, false, false]);
+  });
+});
+
+describe("wholeZip", () => {
+  const at = new Date("2026-12-31T08:00:00Z");
+  const zip = async (names: string[]) => {
+    const w = new ZipWriter();
+    const parts: Uint8Array[] = [];
+    for (const n of names) parts.push(await w.file(n, `Text of ${n}`, at));
+    const files = Buffer.concat(parts);
+    return { files, end: w.end() };
+  };
+  const ok = (...parts: Uint8Array[]) => wholeZip(new Blob(parts as ConstructorParameters<typeof Blob>[0]));
+
+  it("takes a file only with its directory, and with the list of counts as the last entry", async () => {
+    const { files, end } = await zip(["a.md", "ü/b.md", "manifest.json"]);
+    expect(await ok(files, end)).toBe(true);
+    const none = await zip(["manifest.json"]);
+    expect(await ok(none.files, none.end)).toBe(true);
+    // Cut short, without its directory, with a part missing in the middle, with a directory that counts one less.
+    expect(await ok(files, end.subarray(0, -30))).toBe(false);
+    expect(await ok(files, end.subarray(-22))).toBe(false);
+    expect(await ok(files.subarray(10), end)).toBe(false);
+    const fewer = Buffer.from(end);
+    fewer.writeUInt16LE(2, fewer.length - 12);
+    expect(await ok(files, fewer)).toBe(false);
+    const other = await zip(["a.md", "b.md"]);
+    expect(await ok(other.files, other.end)).toBe(false);
+    expect(await ok()).toBe(false);
+  });
+
+  it("reads the larger directory of more than 65,534 files", async () => {
+    const w = new ZipWriter();
+    const parts: Uint8Array[] = [];
+    for (let n = 0; n < 65_535; n++) parts.push(await w.file(`${n}.md`, "", at));
+    parts.push(await w.file("manifest.json", "{}", at));
+    const files = Buffer.concat(parts);
+    const end = w.end();
+    expect(await ok(files, end)).toBe(true);
+    expect(await ok(files, end.subarray(-98))).toBe(false);
+    expect(await ok(files.subarray(0, -10), end)).toBe(false);
+  }, 30_000);
 });
 
 describe("a due date on screen", () => {
@@ -469,3 +552,116 @@ it("two apps with the same name show different id endings; a key's own name need
   expect(appIdEnd("memrain_cl_aaaaaa222222", "Desk Agent")).toBe("id …222222");
   expect(appIdEnd("laptop", "laptop")).toBeUndefined();
 });
+
+// Value: protects=a long page read part by part is one text, whole at every border, and never two versions joined;
+// fails_when=a part is dropped or doubled, a changed text is appended, half a line is formatted, or a passage lying
+// across a border is missed; why_new=the page view only ever had whole pages; seam=the request is a function
+describe("a page read in parts", () => {
+  const parts = ["# Plan\n\n| Task | Who |\n| --", "- | --- |\n| Lease | Cora |\n\n```\nlet a", " = 1;\n```\n\nThe lease starts ", "in March."];
+  const total = parts.join("").length;
+  const start = (i: number) => parts.slice(0, i).join("").length;
+  const part = (i: number, over: Partial<PageText> = {}): PageText => ({ text: parts[i]!, next: i + 1 < parts.length ? start(i + 1) : null, total, hash: "h", ...over });
+  const from = (asked: number[] = []) => async ({ offset, expect_hash }: { offset: number; expect_hash: string }) => {
+    expect(expect_hash).toBe("h");
+    asked.push(offset);
+    return part(parts.findIndex((_, i) => start(i) === offset));
+  };
+
+  it("joins every part in order, and stops where it is told to", async () => {
+    const asked: number[] = [];
+    expect(await readOn(part(0), from(asked), () => false)).toEqual({ text: parts.join(""), next: null, total, hash: "h" });
+    expect(asked).toEqual([start(1), start(2), start(3)]);
+    expect((await readOn(part(0), from(), () => true)).text).toBe(parts[0]! + parts[1]!);
+  });
+
+  it("refuses a part of another text, and one of a page whose text is no longer shown", async () => {
+    for (const other of [{ hash: "other" }, { total: 0, text: "", next: null }]) {
+      const seen: string[] = [];
+      await expect(readOn(part(0), async () => part(1, other), () => false, (now) => seen.push(now.text))).rejects.toMatchObject({ code: "page_changed" });
+      expect(seen).toEqual([]);
+    }
+  });
+
+  it("formats whole lines only, so a table and a fence stay what they are across a border", async () => {
+    const blocks = async (n: number) => parseMarkdown(wholeLines(await readOn(part(0), from(), (now) => now.next === start(n)))).blocks.map((b) => b.t);
+    expect(parseMarkdown(wholeLines(part(0))).blocks.map((b) => b.t)).toEqual(["heading", "para"]);
+    expect(await blocks(2)).toEqual(["heading", "table", "code"]);
+    expect(await blocks(4)).toEqual(["heading", "table", "code", "para"]);
+    const oneLine = "word ".repeat(1_000);
+    expect(wholeLines({ text: oneLine, next: 5_000 })).toBe(oneLine);
+  });
+
+  it("finds a passage that lies across a border, and not before all of it is there", async () => {
+    let asked = 0;
+    const holds = (now: PageText) => findPassage(wholeLines(now), "", "lease starts in March") !== null;
+    await readOn(part(0), from(), (now) => { asked += 1; return holds(now); });
+    expect(asked).toBe(3);
+    expect(holds(part(0))).toBe(false);
+  });
+
+  // Value: protects=the hidden block on top of a page stays hidden when a part ends inside it; fails_when=it is shown and
+  // searched as text until its end is read; seam=none
+  it("holds back an opening block of settings until its end is read, and shows it when it has none", () => {
+    const open = `---\nname: Lease starts\n${"  more\n".repeat(3)}`;
+    for (const text of [open, open.replaceAll("\n", "\r\n")]) {
+      expect(wholeLines({ text, next: 90 })).toBe("");
+      expect(wholeLines({ text, next: null })).toBe(text);
+      expect(findPassage(wholeLines({ text: `${text}---\nThe lease starts.\n`, next: 90 }), "", "lease starts")).toEqual({ start: 4, end: 16 });
+    }
+    expect(wholeLines({ text: "---\nJust a line above.\n", next: 90 })).toBe("---\nJust a line above.\n");
+  });
+
+  // Value: protects=opening a long page at a passage does not read it once per part; fails_when=every part is searched
+  // from the start of the page, or the last one is not; seam=the request is a function
+  it("looks for a passage only as the text grows, and always at the end", async () => {
+    const sizes = async (count: number, stop = Infinity) => {
+      const looked: number[] = [];
+      const at = (i: number): PageText => ({ text: "x", next: i < count ? i : null, total: count, hash: "h" });
+      await readOn(at(1), async ({ offset }) => at(offset + 1), asItGrows(1, stop, (now) => { looked.push(now.next ?? count); return false; }));
+      return looked;
+    };
+    expect(await sizes(32)).toEqual([2, 3, 5, 8, 12, 18, 27, 32]);
+    expect(await sizes(3)).toEqual([2, 3]);
+    // Past the most the browser can show the search ends, so it looks there too.
+    expect((await sizes(64, 32)).slice(-2)).toEqual([27, 33]);
+  });
+
+  // Value: protects=a passage counts as found only where the page shows it; fails_when=the stored Markdown is searched
+  // instead of the text a reader sees; why_new=the search and the highlight read two different texts; seam=none
+  it("finds a passage in the text the page shows, by its place in that text", () => {
+    const shown = (source: string, quote: string, title = "") => {
+      const at = findPassage(source, title, quote);
+      return at && visibleText(pageBlocks(source, title, Infinity).blocks).texts.join("").slice(at.start, at.end);
+    };
+    expect(shown("The [lease](#pages) starts tomorrow.", "The lease starts tomorrow")).toBe("The lease starts tomorrow");
+    expect(shown("See [[notes/plan|the plan]] and ![map](m.png).", "the plan and [image: map]")).toBe("the plan and [image: map]");
+    expect(shown("---\nname: Lease starts\n---\nNothing here.", "lease starts")).toBeNull();
+    expect(shown("# The plan\n\nText.", "the plan", "The plan")).toBeNull();
+    expect(shown("A [text](https://example.test/lease)", "example.test/lease")).toBeNull();
+    expect(shown("- one\n- two\n\n> three\n\n| a | b |\n| - | - |\n| four | five |", "one two three a b four")).toBe("onetwothreeabfour");
+  });
+
+  it("reads a whole page and a part from the server's answer, and says sizes in words", () => {
+    const text = (d: Record<string, unknown>) => { const p = parsePageGet({ ok: true, version: 1, ...d }); return p.kind === "page" ? p.text : null; };
+    expect(text({ page: { slug: "a", markdown_body: "all", content_hash: "h" } })).toEqual({ text: "all", next: null, total: 0, hash: "h" });
+    expect(text({ page: { slug: "a", body_window: "part", content_hash: "h" }, next_offset: 4, total_bytes: 9 })).toEqual({ text: "part", next: 4, total: 9, hash: "h" });
+    expect([fmtSize(200), fmtSize(655_360), fmtSize(2_097_152), fmtSize(2_202_010)]).toEqual(["1 KB", "640 KB", "2 MB", "2.1 MB"]);
+    expect([shownPercent(1, 1_000_000), shownPercent(999_999, 1_000_000), shownPercent(1, 2)]).toEqual([1, 99, 50]);
+  });
+});
+  // Value: protects=a search result opening its page at the words that were found; fails_when=the link quotes Markdown
+  // signs, the title the page leaves out, or half a word, so the page says that the passage is not there.
+  it("quotes from a search hit what its page shows", () => {
+    const hit = ["# Harbour plan", "", "Intro line.", "", `- ${"word ".repeat(40)}the **new** [harbour](#x) wall opens in May ${"later ".repeat(40)}`, "", "| Pier | Cost |", "| --- | --- |", "| north | `12` |"].join("\n");
+    const page = `---\nowner: x\n---\n# Harbour plan\n\nBefore.\n\n${hit.split("\n").slice(2).join("\n")}\n\nAfter.`;
+    for (const [query, start] of [["harbour cost", "harbour wall opens"], ["north pier", "Pier"], ["what is planned", "word word"]] as const) {
+      const quote = hitQuote(hit, "Harbour plan", query);
+      expect(quote).toStartWith(start);
+      expect(quote.length).toBeLessThanOrEqual(120);
+      expect(quote).not.toMatch(/lat$|late$|wor$/);
+      expect(findPassage(page, "Harbour plan", quote)).not.toBeNull();
+    }
+    expect(hitQuote("", "x", "harbour")).toBe("");
+    // The search index puts the title above a text without a heading; the page shows it outside the text.
+    expect(hitQuote("# Harbour plan\n\nWe build a wall.", "Harbour plan", "harbour")).toBe("We build a wall.");
+  });

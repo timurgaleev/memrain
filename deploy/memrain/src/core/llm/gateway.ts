@@ -9,6 +9,7 @@
 
 import { NodeHttpHandler } from "@smithy/node-http-handler";
 import { noteWriteTiming } from "../write-timing.ts";
+import { classifyBedrockError } from "./bedrock-errors.ts";
 
 const DEFAULT_MAX_INFLIGHT = 4;
 
@@ -242,6 +243,26 @@ export function noteCacheRefused(modelId: string, err: unknown): void {
   if (n === 1) {
     const why = err instanceof Error ? err.message : String(err);
     console.warn(`[llm] WARN: ${modelId} refused the prompt-cache marker; retrying uncached (${why})`);
+  }
+}
+
+/**
+ * Send with a prompt-cache marker, and once more without it when the model or
+ * region rejects the request: caching saves money, the call must work without
+ * it. Each `send` is a paid call of its own, so the second one is held and
+ * checked against the limits of the moment it leaves; the rejected one cost
+ * nothing.
+ */
+export async function withUncachedFallback<T>(modelId: string, send: (withCache: boolean) => Promise<T>): Promise<T> {
+  try {
+    return await send(true);
+  } catch (err) {
+    // An unknown model is refused with the same error, marker or not.
+    if ((err as { name?: unknown } | null)?.name !== "ValidationException" || classifyBedrockError(err) === "model_not_found") throw err;
+    const result = await send(false);
+    // Counted only once the unmarked request is accepted: then the marker is what was refused.
+    noteCacheRefused(modelId, err);
+    return result;
   }
 }
 

@@ -361,7 +361,7 @@ async function defaultSearcher(
     }
     return out;
   }
-  return hybridSearch(storage, query, opts);
+  return hybridSearch(storage, query, { ...opts, refuseOverLimit: true });
 }
 
 export async function replayAll(

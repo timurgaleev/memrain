@@ -897,6 +897,38 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
+  // Value: protects=a stored Drive document, whole or in parts, from the first part of a longer version;
+  // fails_when=the cut text is written over it, or compared with the contents page of a split document alone.
+  it("keeps a complete document when a new version is cut at the character cap, also one stored in parts", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const line = (i: number) => `Line ${i} of the first version.\n\n`;
+      const whole = Array.from({ length: 20 }, (_, i) => line(i)).join("");
+      const world: DriveWorld = {
+        start: START, calls: [], changes: {},
+        files: [file("short", "Short", "application/vnd.google-apps.document"), file("parts", "Parts", "application/vnd.google-apps.document")],
+        content: { "short@text/plain": { bytes: "Complete.", type: "text/plain" }, "parts@text/plain": { bytes: whole, type: "text/plain" } },
+      };
+      const { account } = await connect(db.storage, world);
+      expect((await run(db.storage, world, account.id, T0, ENV, 300)).status).toBe("success");
+      const stored = async () => (await e.query<{ slug: string; markdown_body: string }>(
+        `SELECT slug, markdown_body FROM pages WHERE deleted_at IS NULL AND source_id = $1 ORDER BY slug`, [SOURCE])).rows;
+      const before = await stored();
+      expect(before.length).toBeGreaterThan(4);
+
+      const changed = [file("short", "Short", "application/vnd.google-apps.document", { modifiedTime: "2026-11-02T09:00:00.000Z" }), file("parts", "Parts", "application/vnd.google-apps.document", { modifiedTime: "2026-11-02T09:00:00.000Z" })];
+      world.files = changed;
+      world.changes[START] = { newStartPageToken: "next", changes: changed.map((f) => ({ changeType: "file", fileId: f.id, removed: false, file: f })) };
+      world.content["short@text/plain"] = { bytes: "x".repeat(2_000), type: "text/plain" };
+      world.content["parts@text/plain"] = { bytes: "y".repeat(2_000), type: "text/plain" };
+      await run(db.storage, world, account.id, T0 + DAY, { ...ENV, MEMRAIN_FILE_EXTRACT_MAX_CHARS: "400" }, 300);
+      expect(await stored()).toEqual(before);
+      const held = await e.query<{ held_reason: string; last_error: string }>(`SELECT held_reason, last_error FROM connector_items WHERE account_id = $1 AND held_reason IS NOT NULL`, [account.id]);
+      expect(held.rows).toEqual([1, 2].map(() => ({ held_reason: "page_shrink_refused", last_error: expect.stringMatching(/longer than the limit.*MEMRAIN_FILE_EXTRACT_MAX_CHARS/) })));
+    } finally { await db.close(); }
+  });
+
   // Value: protects=drive.readonly is requested only by a Drive connect, never added to a Gmail connect because
   // another account holds it, while a Drive connect still asks for the scopes other accounts hold; fails_when=the
   // drive service becomes a combined-grant companion again, or a grant Google folds Drive into is refused.

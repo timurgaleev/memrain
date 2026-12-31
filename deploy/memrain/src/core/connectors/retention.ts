@@ -61,6 +61,7 @@ import { pageSourcePath, pageTruthSourcePath } from "../page-index.ts";
 import { bumpClock, bumpDocumentClock, bumpPageGeneration } from "../generation.ts";
 import { logIngest } from "../ingest-log.ts";
 import { OperationError } from "../operation-error.ts";
+import { PART_WRITERS, partPages } from "../part-pages.ts";
 import { deadlockSafeTransaction } from "../retry.ts";
 import { slugifyTitle } from "../synthesis/atoms.ts";
 import { UPSTREAM_DELETE_WRITER } from "../synthesis/concepts.ts";
@@ -136,6 +137,11 @@ const EMPTY_COUNTS: DeleteCounts = {
 
 /** The page predicate every delete shares: this source, a connector page, this account. */
 const ownedPageScope = `p.source_id = $1 AND p.compiled_truth->>'origin' = 'connector' AND p.compiled_truth->>'account' = $2`;
+
+// The connector wrote the page itself at some time. A part is told by it besides its header, which anyone can copy: a
+// person's page that names an item is not the item's. A prune keeps each writer's newest version, a rename takes them along.
+// scope: upstream who wrote the page that the query around it selects within one account
+const connectorWrote = `EXISTS (SELECT 1 FROM page_versions cw WHERE cw.slug = p.slug AND cw.written_by LIKE '${PART_WRITERS.part_of}' AND cw.written_by_principal IS NULL)`;
 
 function hash(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex").slice(0, 16);
@@ -331,7 +337,7 @@ async function lockOwnedItem(
   scope: ConnectorScope,
   slug: string,
 ): Promise<{ contentHash: string; parts: Array<{ slug: string; content_hash: string }> } | null> {
-  const partsSql = `SELECT p.slug, p.content_hash FROM pages p WHERE ${ownedPageScope} AND p.compiled_truth->>'part_of' = $3 ORDER BY p.slug`;
+  const partsSql = `SELECT p.slug, p.content_hash FROM pages p WHERE ${ownedPageScope} AND p.compiled_truth->>'part_of' = $3 AND ${connectorWrote} ORDER BY p.slug`;
   const readParts = async () => (await tx.query<{ slug: string; content_hash: string }>(partsSql, [scope.sourceId, scope.accountRef, slug])).rows;
   const seen = new Set((await readParts()).map(r => r.slug));
   await lockPageSlugs(tx, slug, ...seen);
@@ -458,7 +464,8 @@ export async function hardDeleteConnectorPage(
  * as an upstream deletion does (softDeleteUpstreamPage), in one transaction and
  * with one text-free receipt. Called after the item's new parts and contents
  * page are written, so nothing still links to what goes; a later write that
- * needs a part again revives it. Fenced like every connector delete: only this
+ * needs a part again revives it. A part somebody else wrote on is left (part-pages.ts).
+ * Fenced like every connector delete: only this
  * account's connector pages in a connector source; on any other source it does
  * nothing. `fence` runs last in the transaction, after its page locks: it
  * throws when the caller may no longer write.
@@ -484,9 +491,9 @@ export async function deleteStaleParts(
     let pages = 0;
     let parts = 0;
     for (const { slug } of (await tx.query<{ slug: string }>(staleSql, params)).rows) {
-      const owned = await lockOwnedItem(tx, scope, slug);
-      if (owned === null) continue;
-      const done = await softDeletePages(tx, [slug, ...owned.parts.map(p => p.slug)], scope.sourceId, counts);
+      if (await lockOwnedItem(tx, scope, slug) === null) continue;
+      if ((await partPages(tx, scope.sourceId, { key: "part_of", value: parentSlug }, [slug]))[0]?.untouched !== true) continue;
+      const done = await softDeletePages(tx, [slug], scope.sourceId, counts);
       if (done === 0) continue;
       pages += done;
       parts++;
@@ -901,7 +908,8 @@ export interface ConnectorDataPreview {
 
 async function planSlugs(engine: Engine, scope: ConnectorScope): Promise<Array<{ slug: string; content_hash: string; part_of: string | null }>> {
   return (await engine.query<{ slug: string; content_hash: string; part_of: string | null }>(
-    `SELECT p.slug, p.content_hash, p.compiled_truth->>'part_of' AS part_of FROM pages p WHERE ${ownedPageScope} ORDER BY p.slug`,
+    `SELECT p.slug, p.content_hash, p.compiled_truth->>'part_of' AS part_of FROM pages p
+      WHERE ${ownedPageScope} AND (p.compiled_truth->>'part_of' IS NULL OR ${connectorWrote}) ORDER BY p.slug`,
     [scope.sourceId, scope.accountRef],
   )).rows;
 }

@@ -38,6 +38,16 @@ page per recording:
   `voicenotes_event_rank` in its header, the newest event applied), the recording title as page title
   and `#` heading, the transcript as body (cut at 200,000 characters), and
   `date` plus `voicenotes_id` in the frontmatter.
+- **Your own changes**: rename the page and later edits of the recording follow
+  it; it stays a meeting. Text you add on a new line after the transcript stays
+  below it when VoiceNotes sends a newer transcript. Change the transcript itself
+  and the page is yours: a newer one is not written over it, and the card says so.
+  When the lines you added repeat how the newer transcript ends, Memrain cannot
+  tell yours from the recording's, so it keeps your page as it is.
+- **A deleted page**: delete the page and it stays deleted. A later edit of the
+  recording is held, and the card says so; an event older than what the page
+  holds is skipped as usual. Restore the page, then change the recording in
+  VoiceNotes: the next change is written again, the held one is not sent twice.
 - **Kept events**: `recording.created` and `recording.updated`, with an id and a
   transcript. Deletes, summaries, to-do lists and main points are answered `200`
   and dropped.
@@ -101,8 +111,8 @@ to where you can act on it:
   brain host releases it.
 - **Not filed, held**: the page write itself was held, so nothing was written.
   If an item waits under **To review** the link goes there; otherwise it goes to the job,
-  and the card says why (for example the page was edited by hand, and the
-  webhook leaves such a page alone).
+  and the card says why (for example the transcript was edited by hand,
+  and the webhook leaves such a page alone).
 - **Skipped**: a newer event already holds the page.
 - **Queued**: not written yet.
 - **Failed**: a fixed error code (`source_not_writable`, `permission_denied`,

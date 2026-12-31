@@ -20,7 +20,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Engine } from "../core/engine/interface.ts";
-import { costUsd, worstCaseUsd } from "../core/budget.ts";
+import { costNothing, costUsd, worstCaseUsd } from "../core/budget.ts";
 import { DEFAULT_HAIKU_MODEL } from "../core/llm/haiku.ts";
 import { takeOwnerFilterSql } from "../core/synthesis/takes-owner.ts";
 import { excludeEmptyExtractionTombstone } from "../core/synthesis/takes.ts";
@@ -218,7 +218,7 @@ async function runLocked(opts: RunTakesQualityOptions, maxUsd: number, model: st
   for (const t of opts.takes) {
     if (ledger.results().has(t.take_key)) continue;
     const user = judgePrompt(t);
-    const worst = worstCaseUsd({ operation: TAKES_QUALITY_LABEL, model, worstCase: { input: JUDGE_SYSTEM + user, maxOutputTokens: JUDGE_MAX_TOKENS } });
+    const worst = worstCaseUsd({ operation: TAKES_QUALITY_LABEL, model, worstCase: { input: user, cachedInput: JUDGE_SYSTEM, maxOutputTokens: JUDGE_MAX_TOKENS } });
     if (worst === null) {
       outcome = "refused";
       message = `no price for '${model}': refusing to spend against it`;
@@ -244,14 +244,15 @@ async function runLocked(opts: RunTakesQualityOptions, maxUsd: number, model: st
     try {
       reply = await opts.judge.converse({ modelId: model, system: JUDGE_SYSTEM, user, maxTokens: JUDGE_MAX_TOKENS });
     } catch (e) {
+      const free = costNothing(e);
       // Sent, so it may have been billed: the reservation stays charged in full.
-      ledger.settle(id, { usd: worst, outcome: "error", source: "reservation" });
-      outcome = "call_failed";
+      ledger.settle(id, free ? { usd: 0, outcome: "not_sent", source: "reported" } : { usd: worst, outcome: "error", source: "reservation" });
+      outcome = free ? "refused" : "call_failed";
       message = e instanceof Error ? e.message : String(e);
       break;
     }
-    const usage = reply.inputTokens > 0 ? { inputTokens: reply.inputTokens, outputTokens: reply.outputTokens } : null;
-    ledger.settle(id, { usd: usage ? costUsd(model, usage) : worst, outcome: "ok", source: usage ? "reported" : "reservation", ...(usage ? { usage } : {}) });
+    const usage = reply.inputTokens > 0 && reply.usd !== null ? { inputTokens: reply.inputTokens, outputTokens: reply.outputTokens } : null;
+    ledger.settle(id, { usd: usage ? reply.usd ?? costUsd(model, usage) : worst, outcome: "ok", source: usage ? "reported" : "reservation", ...(usage ? { usage } : {}) });
     const scores = parseScores(reply.text);
     ledger.appendResult(t.take_key, scores ? { status: "scored", scores } : { status: "unparseable", raw: reply.text.slice(0, 200) });
   }

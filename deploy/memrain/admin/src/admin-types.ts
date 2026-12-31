@@ -48,6 +48,8 @@ export interface SpendGroup {
   usd: number;
   input_tokens: number;
   output_tokens: number;
+  /** Calls without a known cost; an older server sends none. */
+  unknown_calls?: number;
 }
 
 export interface SpendReport {
@@ -65,14 +67,22 @@ export interface SpendReport {
     unpriced_models: string[];
     no_usage_calls: number;
     tokens_unrecorded_calls: number;
+    /** Each call of the two kinds above once; an older server sends none. */
+    unknown_calls?: number;
   };
   today: {
     brain_usd: number;
+    spent_usd: number;
+    set_aside_usd: number;
     brain_cap_usd: number | null;
     cycle_usd: number;
     cycle_cap_usd: number | null;
   };
 }
+
+/** Calls of the report whose cost is not known, or only in part: `total_usd` leaves it out. */
+export const unknownCost = (r: SpendReport): number =>
+  r.coverage.unknown_calls ?? r.coverage.unpriced_calls + r.coverage.no_usage_calls;
 
 export interface AgentSpendRow {
   client_id: string;
@@ -119,7 +129,7 @@ export interface FeedEvent {
 }
 
 /**
- * Fraction of today's cap an agent has committed, or null when it has no cap.
+ * Fraction of today's cap an agent has committed, or null when it has no cap or one of zero (`paidOff`).
  * Live reservations count, as they do when the budget is enforced.
  */
 export function capUse(row: AgentSpendRow): number | null {
@@ -128,6 +138,9 @@ export function capUse(row: AgentSpendRow): number | null {
   const committed = (Number(row.spent_cents_today) + Number(row.pending_cents)) / 100;
   return Number.isFinite(committed) ? committed / cap : null;
 }
+
+/** A cap of zero refuses every paid call; it is not the same as no cap. */
+export const paidOff = (row: AgentSpendRow): boolean => row.cap_usd_per_day !== null && Number(row.cap_usd_per_day) === 0;
 
 // GET /admin/api/timeseries (core/admin-timeseries.ts). Per-day arrays hold one
 // entry per bucket, in bucket order; days are UTC.
@@ -266,6 +279,8 @@ export interface DigestItem {
   status: "open" | "done" | "dropped" | string;
   can_change: boolean;
   can_undo: boolean;
+  /** The answer in force, which an Undo names (http/digest-routes.ts). */
+  answer: string | null;
   /** Put off with Later until then; null when it is not. */
   postponed_until: string | null;
   /** The mail, chat or meeting it came from, when it has a link. */

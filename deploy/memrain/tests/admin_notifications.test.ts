@@ -156,6 +156,22 @@ describe("a notification for a client secret that is about to end", () => {
   });
 });
 
+describe("a notification for a folder on the server", () => {
+  it("says which folder and what happened, then what to do about that one", async () => {
+    const e = storage.engine();
+    await registerSource(e, { id: "team-drive", kind: "folder", pathPrefix: "folder:team-drive" });
+    await e.query(`INSERT INTO folder_sources (source_id, root_path, status, last_result) VALUES ('team-drive', '/srv/secret-place', 'online', '{"deletions_held": 60}')`);
+    await e.query(`INSERT INTO daemon_controls (daemon, source_id, enabled) VALUES ('folder_sync', '*', true)`);
+    // The scheduler is off here, so the open row stands for one opened while it ran.
+    await e.query(`INSERT INTO notifications (source_id, kind, ref) VALUES ('team-drive', 'folder_stopped', 'held:team-drive')`);
+    const text = await (await call("/admin/api/notifications", { headers: { cookie } }))!.text();
+    const row = (JSON.parse(text) as { notifications: Array<{ kind: string; hint: string }> }).notifications.find((n) => n.kind === "folder_stopped")!;
+    expect(row.hint).toStartWith("60 files are gone from folder team-drive; Memrain kept their pages. ");
+    expect(row.hint).toEndWith("memrain folder sync team-drive --allow-mass-delete");
+    expect(text).not.toContain("secret-place");
+  });
+});
+
 describe("a long list of problems", () => {
   type Listed = { total: number; next_cursor: string | null; notifications: Array<{ id: number; kind: string; ref: string; label: string | null }> };
   const list = async (qs: string) => await (await call(`/admin/api/notifications${qs}`, { headers: { cookie } }))!.json() as Listed;

@@ -63,7 +63,8 @@ shares or deletes a file. Every request it sends to Drive is a read.
   keeps its page while Google still lists it; once a complete relist no
   longer does, Memrain asks about it like any other file. Held files are counted as
   `items_held` on the account. A plain-text file or exported document longer than `MEMRAIN_FILE_EXTRACT_MAX_CHARS` is cut there and its page says
-  so.
+  so. A cut text never replaces a page that is clearly longer (by more than a tenth) or holds a whole text: the
+  file is held (`page_shrink_refused`) and its page stays.
 - **Pages.** One page per file at `drive/<account hash>/<file hash>`, keyed by
   the file id, so a renamed or moved file keeps its page. The page carries
   the file's name, type, last modified time and Google link, and its compiled

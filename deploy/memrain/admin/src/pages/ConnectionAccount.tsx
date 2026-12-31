@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { Fragment, useId, useState } from "react";
 import { automationApi } from "../api-automation.ts";
 import type { CollectionsOverview } from "../api-collections.ts";
 import { AccountPicker } from "../components/account/AccountPicker.tsx";
@@ -60,7 +60,7 @@ export function AccountEntry({ account: a, columns, connectorsOn, keyBased, onOp
   const now = useNow(30_000);
   // Connected by somebody else on a server that once held more than one person: what it reads stays theirs.
   const memberOwned = a.member_id !== null;
-  const view = accountView(a);
+  const view = accountView(a, now, connectorsOn);
   const [busy, setBusy] = useState(false);
   // Details and every action except a reconnect wait behind Manage, so a long list stays one line per account.
   const [manage, setManage] = useState(false);
@@ -112,8 +112,9 @@ export function AccountEntry({ account: a, columns, connectorsOn, keyBased, onOp
   return (
     <tbody className="account-entry" aria-busy={busy}>
       <tr>
-        <th scope="row">
-          <span className="account-name mono">{a.account_label}</span>
+        <th scope="row" className="account-cell">
+          {/* An address breaks after its @, not inside a word. */}
+          <span className="account-name mono">{a.account_label.split(/(?<=@)/).map((part, i) => <Fragment key={i}>{i > 0 && <wbr />}{part}</Fragment>)}</span>
           <span className="cell-sub">{kindOf(a)}</span>
         </th>
         <td data-label="State">
@@ -211,7 +212,7 @@ export function AccountEntry({ account: a, columns, connectorsOn, keyBased, onOp
             <HeldDeletes account={picked(a)} waiting={a.held_deletes} foldersHere={!memberOwned} calls={OWNER_CALLS} onDone={onDone} />
             {a.held_items > 0 && (
               <div className="account-attention warning-bar">
-                <span>{view.attention.find((t) => t.includes("item"))}: they failed or were too large to store.</span>
+                <span>{view.attention.find((t) => t.includes("item"))}: {a.held_ask ? <>they could not be saved. {a.held_ask}</> : "they failed or were too large to store."}</span>
                 <span className="attention-actions">
                   <button className="btn btn-secondary btn-sm" disabled={busy} onClick={retryHeld}>Retry held items</button>
                 </span>
@@ -303,9 +304,9 @@ export function AccountEntry({ account: a, columns, connectorsOn, keyBased, onOp
                   <dt>Saved in</dt><dd title={a.source_id}>{nameOf(accessNames(collections), "source", a.source_id)}</dd>
                   <dt>Permissions</dt>
                   <dd>
-                    {a.credential === null ? "none stored" : a.credential.scopes.length === 0 ? "none" : (
+                    {a.credential === null ? "No access saved" : a.credential.scopes.length === 0 ? "None" : (
                       <details className="account-scopes">
-                        <summary>{readOnlyScopes(a.credential.scopes) ? "Read-only" : `${a.credential.scopes.length} permissions`}</summary>
+                        <summary>{readOnlyScopes(a.credential.scopes) ? "Read-only" : a.credential.scopes.length === 1 ? "1 permission" : `${a.credential.scopes.length} permissions`}</summary>
                         <span className="mono">{a.credential.scopes.join(" ")}</span>
                       </details>
                     )}

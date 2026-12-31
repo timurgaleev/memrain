@@ -13,47 +13,35 @@
  * caller's `links.item(n)`, which names a page that needs the admin session
  * (http/digest-routes.ts); nothing in a link acts by itself.
  *
- * Size: Slack takes at most 50 blocks, Teams about 28 KB of card, Google Chat
+ * Size: Slack takes at most 50 blocks of 3,000 characters, Teams about 28 KB of card, Google Chat
  * 32 KB of message. A digest over its channel's limit drops items from the
  * end and says "and N more" with a link to the full list.
  */
-import { closingLine, escapeHtml, QUIET_LINE, type DigestItemView, type DigestView } from "./content.ts";
+import { closingLine, escapeHtml, fitted, promisesUrl, QUIET_LINE, type DigestItemView, type DigestList, type DigestView } from "./content.ts";
+import type { PromiseSection } from "../loops/store.ts";
 
 export interface RenderLinks {
   /** The item page of numbered item `n`, or null for none. */
   item: (n: number) => string | null;
-  /** Where the whole list lives (the admin), for "and N more". */
+  /** The admin, which holds the page of promises: for "and N more". */
   list: string | null;
 }
 
 export const SLACK_MAX_BLOCKS = 50;
+export const SLACK_MAX_TEXT = 3000;
 export const TEAMS_MAX_BYTES = 28_000;
 export const GOOGLE_CHAT_MAX_BYTES = 32_000;
 
 const bytes = (v: unknown) => Buffer.byteLength(JSON.stringify(v), "utf8");
 
-/** The view keeping its first `keep` numbered items; the rest are added to "and N more" of their list. */
-export function keepItems(v: DigestView, keep: number): DigestView {
-  let room = keep;
-  return {
-    ...v,
-    lists: v.lists.map((l) => {
-      const items = l.items.slice(0, room);
-      room -= items.length;
-      return { ...l, items, more: l.more + l.items.length - items.length };
-    }),
-  };
-}
-
-const itemCount = (v: DigestView) => v.lists.reduce((n, l) => n + l.items.length, 0);
-
-/** The render with as many items as fit `fits`, dropping from the end. */
-function fitted<T>(v: DigestView, render: (v: DigestView) => T, fits: (out: T) => boolean): T {
-  for (let keep = itemCount(v); keep > 0; keep--) {
-    const out = render(keepItems(v, keep));
-    if (fits(out)) return out;
-  }
-  return render(keepItems(v, 0));
+/** The view a channel has room for: what the message shows, and so what the delivery may record as shown. */
+export function fitDigest(type: "slack" | "teams" | "google_chat", v: DigestView, links: RenderLinks): DigestView {
+  return fitted(v, (x) => {
+    if (type === "teams") return bytes(teamsCard(x, links)) <= TEAMS_MAX_BYTES;
+    if (type === "google_chat") return bytes(chatCard(x, links)) <= GOOGLE_CHAT_MAX_BYTES;
+    const blocks = slackBlocks(x, links);
+    return blocks.length <= SLACK_MAX_BLOCKS && blocks.every((b) => ((b.text as { text: string } | undefined)?.text.length ?? 0) <= SLACK_MAX_TEXT);
+  });
 }
 
 // ---- Slack ----
@@ -78,15 +66,28 @@ function slackItem(i: DigestItemView, links: RenderLinks): Record<string, unknow
 function slackBlocks(v: DigestView, links: RenderLinks): Array<Record<string, unknown>> {
   const blocks: Array<Record<string, unknown>> = [slackSection(`☀️ *Good morning.* ${escapeSlack(v.headline)}\n${escapeSlack(v.dateLine)}`)];
   if (v.empty) return [...blocks, slackSection(QUIET_LINE)];
-  const list = safeUrl(links.list);
-  const more = (n: number) => (n > 0 ? [slackSection(`and ${n} more${list ? `  <${list}|See all>` : ""}`)] : []);
+  const seeAll = (text: string, section?: PromiseSection) => {
+    const list = safeUrl(promisesUrl(links.list, section));
+    return slackSection(`${text}${list ? `  <${list}|See all>` : ""}`);
+  };
+  const more = (l: DigestList) => (l.more > 0 ? [seeAll(`and ${l.more} more`, l.section)] : []);
   for (const l of v.lists) {
-    blocks.push(slackSection(`*${l.icon} ${l.title}*`), ...l.items.map(i => slackItem(i, links)), ...more(l.more));
+    blocks.push(slackSection(`*${l.icon} ${l.title}*`), ...l.items.map(i => slackItem(i, links)), ...more(l));
     if (l.foot) blocks.push(slackSection(`_${escapeSlack(l.foot)}_`));
   }
+  if (v.unlisted !== null) blocks.push(seeAll(`_${escapeSlack(v.unlisted)}_`, "owe"));
   if (v.events) {
     const lines = v.events.lines.map(e => `${escapeSlack(e.time)}  ${escapeSlack(e.title)}${e.organizer ? ` · ${escapeSlack(e.organizer)}` : ""}${e.prep ? `\n_→ ${escapeSlack(e.prep)}_` : ""}`);
-    blocks.push(slackSection(["*📅 Today*", ...lines, ...(v.events.more > 0 ? [`and ${v.events.more} more`] : [])].join("\n")));
+    // As few sections as hold them, broken between meetings only.
+    let text = "*📅 Today*";
+    for (const line of [...lines, ...(v.events.more > 0 ? [`and ${v.events.more} more`] : [])]) {
+      if (text.length + 1 + line.length <= SLACK_MAX_TEXT) text += `\n${line}`;
+      else {
+        blocks.push(slackSection(text));
+        text = line;
+      }
+    }
+    blocks.push(slackSection(text));
   }
   for (const n of v.notes) blocks.push(slackSection(`_${escapeSlack(n)}_`));
   blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: escapeSlack(closingLine(v)) }] });
@@ -95,8 +96,7 @@ function slackBlocks(v: DigestView, links: RenderLinks): Array<Record<string, un
 
 /** A Slack incoming-webhook body: Block Kit, at most 50 blocks, with a plain notification text. */
 export function slackDigest(v: DigestView, links: RenderLinks): Record<string, unknown> {
-  const blocks = fitted(v, (x) => slackBlocks(x, links), (b) => b.length <= SLACK_MAX_BLOCKS);
-  return { text: `Good morning. ${v.headline}`, blocks: blocks.slice(0, SLACK_MAX_BLOCKS) };
+  return { text: `Good morning. ${v.headline}`, blocks: slackBlocks(fitDigest("slack", v, links), links).slice(0, SLACK_MAX_BLOCKS) };
 }
 
 // ---- Teams ----
@@ -119,8 +119,11 @@ function teamsCard(v: DigestView, links: RenderLinks): Record<string, unknown> {
   ];
   if (v.empty) body.push(runs({ text: QUIET_LINE }));
   else {
-    const list = safeUrl(links.list);
-    const more = (n: number) => (n > 0 ? [runs({ text: `and ${n} more` }), ...(list ? [openUrl("See all", list)] : [])] : []);
+    const seeAll = (text: string, section?: PromiseSection, italic = false) => {
+      const list = safeUrl(promisesUrl(links.list, section));
+      return [runs({ text, italic }), ...(list ? [openUrl("See all", list)] : [])];
+    };
+    const more = (l: DigestList) => (l.more > 0 ? seeAll(`and ${l.more} more`, l.section) : []);
     for (const l of v.lists) {
       body.push(runs({ text: `${l.icon} ${l.title}`, bold: true }));
       for (const i of l.items) {
@@ -129,9 +132,10 @@ function teamsCard(v: DigestView, links: RenderLinks): Record<string, unknown> {
         const url = safeUrl(links.item(i.n));
         if (url) body.push(openUrl(`Open ${i.n}`, url));
       }
-      body.push(...more(l.more));
+      body.push(...more(l));
       if (l.foot) body.push(runs({ text: l.foot, italic: true }));
     }
+    if (v.unlisted !== null) body.push(...seeAll(v.unlisted, "owe", true));
     if (v.events) {
       body.push(runs({ text: "📅 Today", bold: true }));
       for (const e of v.events.lines) {
@@ -155,7 +159,7 @@ function teamsCard(v: DigestView, links: RenderLinks): Record<string, unknown> {
 
 /** A Teams Workflows (or Incoming Webhook) body: one Adaptive Card within about 28 KB. */
 export function teamsDigest(v: DigestView, links: RenderLinks): Record<string, unknown> {
-  return fitted(v, (x) => teamsCard(x, links), (c) => bytes(c) <= TEAMS_MAX_BYTES);
+  return teamsCard(fitDigest("teams", v, links), links);
 }
 
 // ---- Google Chat ----
@@ -164,10 +168,11 @@ const paragraph = (html: string) => ({ textParagraph: { text: html } });
 
 function chatCard(v: DigestView, links: RenderLinks): Record<string, unknown> {
   const sections: Array<Record<string, unknown>> = [];
-  const list = safeUrl(links.list);
-  const more = (n: number) => (n > 0 ? [{
-    decoratedText: { text: `and ${n} more`, ...(list ? { button: { text: "See all", onClick: { openLink: { url: list } } } } : {}) },
-  }] : []);
+  const seeAll = (html: string, section?: PromiseSection) => {
+    const list = safeUrl(promisesUrl(links.list, section));
+    return { decoratedText: { text: html, wrapText: true, ...(list ? { button: { text: "See all", onClick: { openLink: { url: list } } } } : {}) } };
+  };
+  const more = (l: DigestList) => (l.more > 0 ? [seeAll(`and ${l.more} more`, l.section)] : []);
   if (v.empty) sections.push({ widgets: [paragraph(QUIET_LINE)] });
   else {
     for (const l of v.lists) {
@@ -181,8 +186,9 @@ function chatCard(v: DigestView, links: RenderLinks): Record<string, unknown> {
           },
         };
       });
-      sections.push({ header: `${l.icon} ${l.title}`, widgets: [...widgets, ...more(l.more), ...(l.foot ? [paragraph(`<i>${escapeHtml(l.foot)}</i>`)] : [])] });
+      sections.push({ header: `${l.icon} ${l.title}`, widgets: [...widgets, ...more(l), ...(l.foot ? [paragraph(`<i>${escapeHtml(l.foot)}</i>`)] : [])] });
     }
+    if (v.unlisted !== null) sections.push({ widgets: [seeAll(`<i>${escapeHtml(v.unlisted)}</i>`, "owe")] });
     if (v.events) {
       const lines = v.events.lines.map(e => `${escapeHtml(e.time)}  ${escapeHtml(e.title)}${e.organizer ? ` · ${escapeHtml(e.organizer)}` : ""}${e.prep ? `<br><i>→ ${escapeHtml(e.prep)}</i>` : ""}`);
       if (v.events.more > 0) lines.push(`and ${v.events.more} more`);
@@ -199,7 +205,7 @@ function chatCard(v: DigestView, links: RenderLinks): Record<string, unknown> {
 
 /** A Google Chat incoming-webhook body: text for the notification and one cardsV2 card within 32 KB. */
 export function googleChatDigest(v: DigestView, links: RenderLinks): Record<string, unknown> {
-  return fitted(v, (x) => chatCard(x, links), (c) => bytes(c) <= GOOGLE_CHAT_MAX_BYTES);
+  return chatCard(fitDigest("google_chat", v, links), links);
 }
 
 // ---- Email ----
@@ -215,7 +221,6 @@ const link = (url: string | null, text: string) =>
 
 /** The digest as an email: HTML (inline styles, no images, no tracking) and the same as plain text. */
 export function emailDigest(v: DigestView, links: RenderLinks): { subject: string; html: string; text: string } {
-  const list = safeUrl(links.list);
   const html: string[] = [`<p style="margin:0 0 4px"><b>☀️ Good morning.</b> ${escapeHtml(v.headline)}</p>`, `<p style="margin:0 0 16px;color:#6b7280">${escapeHtml(v.dateLine)}</p>`];
   const text: string[] = [`Good morning. ${v.headline}`, v.dateLine];
   if (v.empty) {
@@ -232,6 +237,7 @@ export function emailDigest(v: DigestView, links: RenderLinks): { subject: strin
         text.push(`${i.n}. ${i.name === null ? i.text : `${i.name}${i.text === "" ? "" : ` — ${i.text}`}`}`, `   ${i.meta}`, ...(url ? [`   ${url}`] : []));
       }
       if (l.more > 0) {
+        const list = safeUrl(promisesUrl(links.list, l.section));
         html.push(`<div>and ${l.more} more${link(list, "See all")}</div>`);
         text.push(`and ${l.more} more${list ? `: ${list}` : ""}`);
       }
@@ -239,6 +245,11 @@ export function emailDigest(v: DigestView, links: RenderLinks): { subject: strin
         html.push(`<div><i>${escapeHtml(l.foot)}</i></div>`);
         text.push(l.foot);
       }
+    }
+    if (v.unlisted !== null) {
+      const list = safeUrl(promisesUrl(links.list, "owe"));
+      html.push(`<p><i>${escapeHtml(v.unlisted)}</i>${link(list, "See all")}</p>`);
+      text.push("", `${v.unlisted}${list ? ` See all: ${list}` : ""}`);
     }
     if (v.events) {
       html.push(`<p style="margin:16px 0 4px"><b>📅 Today</b></p>`);

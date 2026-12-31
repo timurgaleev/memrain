@@ -1,4 +1,5 @@
 import { errorSentence } from "./lib/error-text.ts";
+import { tellAppsApart } from "./lib/collections.ts";
 import { ApiError, expectOk, passkeyFetch } from "./lib/passkey-fetch.ts";
 import { adminSession } from "./lib/return-to.ts";
 
@@ -90,7 +91,7 @@ export interface CollectionChange {
 }
 
 export const collectionsApi = {
-  overview: () => call<CollectionsOverview>("/admin/api/collections"),
+  overview: () => call<CollectionsOverview>("/admin/api/collections").then(tellAppsApart),
   create: (id: string, displayName: string, visibility: "open" | "restricted") =>
     call<unknown>("/admin/api/collections", post({ id, display_name: displayName, visibility })),
   preview: (c: CollectionChange) => call<{ diff: AccessDiff }>(c.path, post({ ...c.body, dry_run: true })).then((r) => r.diff),

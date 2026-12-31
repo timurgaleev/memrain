@@ -30,4 +30,14 @@ describe.skipIf(!URL_)("postgres driver after a query that failed mid-stream", (
     expect(r.rows).toHaveLength(1);
     expect(r.rows[0]).toEqual({ x: 1 });
   });
+  // Value: protects=a row found again by the timestamp it was read with; fails_when=the driver rounds a bound timestamptz
+  // to milliseconds, alone or in an array; why_new=every other test bound values PGLite keeps whole; seam=none
+  it("a timestamptz read as text and bound again keeps its microseconds", async () => {
+    const at = "2026-01-02 03:04:05.123456+00";
+    const r = await engine.query<{ one: boolean; many: boolean; date: boolean; zone: boolean }>(
+      `SELECT $1::timestamptz = '${at}'::timestamptz AS one, '${at}'::timestamptz = ANY($2::timestamptz[]) AS many,
+              $3::timestamptz = '2026-01-02 03:04:05.123+00'::timestamptz AS date, $4::timestamptz = '2026-01-02T00:00:00Z'::timestamptz AS zone`,
+      [at, [at], new Date("2026-01-02T03:04:05.123Z"), "2026-01-02"]);
+    expect(r.rows[0]).toEqual({ one: true, many: true, date: true, zone: true });
+  });
 });

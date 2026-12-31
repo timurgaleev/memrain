@@ -22,6 +22,7 @@ import {
   setSpendLedgerEngine,
   trackedInvoke,
 } from "../src/core/budget.ts";
+import { applyRuntimeEnvOverlay } from "../src/core/runtime-config.ts";
 import { dispatchTool } from "../src/mcp/dispatch.ts";
 import { FactsQueue } from "../src/core/facts-queue.ts";
 
@@ -129,13 +130,17 @@ describe("a cap known from authentication", () => {
   it("costs an uncapped caller no lookup on the paid path", async () => {
     const c = counting(storage.engine());
     setSpendLedgerEngine(c.engine);
+    // As in a server whose stored settings were applied to this very engine.
+    await applyRuntimeEnvOverlay(c.engine, { rows: [] });
     await runWithSpendClient({ clientId: "someone", capUsd: null }, () =>
       trackedInvoke({ operation: "embedding", model: HAIKU, worstCase: SMALL }, async (m) => {
         m.report({ inputTokens: 10, outputTokens: 0 });
       }),
     );
-    expect(c.sql).toHaveLength(1);
-    expect(c.sql[0]).toContain("INSERT INTO mcp_spend_log");
+    // The hold before the call and its settlement after it: nothing is asked first.
+    expect(c.sql).toHaveLength(2);
+    expect(c.sql[0]).toContain("INSERT INTO mcp_spend_reservations");
+    expect(c.sql[1]).toContain("INSERT INTO mcp_spend_log");
   });
 
   it("still looks the cap up when authentication did not resolve it", async () => {

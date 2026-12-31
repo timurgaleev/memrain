@@ -287,6 +287,7 @@ List pages; sort defaults to updated_desc (newest first). tag is normalized; sin
 | `source_ids` | string[] | no | ≤100 exact source IDs within your grant (omitted: whole grant). [] reads nothing; a forbidden ID refuses. |
 | `type` | string | no |  |
 | `kind` | string (one of `meeting`, `other`) | no | meeting: every meeting, whatever recorded it, newest meeting first, with held_at and recorded_by; other: the rest. |
+| `group` | string (one of `files`, `emails`, `calendar`, `chats`, `notes`) | no | Every page of a group, whatever its type; notes: all in no other group. Meetings: use kind. |
 | `recorded_by` | string (one of `voicenotes`, `teams_transcripts`, `fireflies`, `hand`) | no | Only meetings this service recorded; hand: written by a person. |
 | `since` | string | no |  |
 | `tag` | string | no | Filter to pages carrying this tag. |
@@ -1224,7 +1225,7 @@ Call shape: `{slug, markdown_body, expected_version?}`
 | `written_by` | string | no | Optional caller id for the audit trail (skill slug, recipe, …). |
 | `allowAdHocType` | boolean | no |  |
 | `allow_empty_body` | boolean | no | Clear the page's body on purpose. Without it an empty markdown_body over a page that has one is refused; an OMITTED markdown_body keeps the current body. |
-| `allow_shrink` | boolean | no | Allow an intentional replacement smaller than half of a body over 32 KiB when the write-precondition policy is enabled. Prefer page_edit for partial changes. |
+| `allow_shrink` | boolean | no | Needed to replace a page over 256 KiB with any shorter body, one over 128 KiB with a piece of itself, or, under the write-precondition policy, one over 32 KiB with less than half. For a partial change use page_edit or page_append. |
 | `wait_for_index` | boolean | no | Index before returning even when mirrors are queued, so the page is searchable on return. Slower. |
 | `expected_version` | integer (≥ 0) | no | page_get version or page_versions version_n; 0 requires absence (deleted pages keep versions: use current_version from a failed 0). Mismatch writes nothing, returns current_version. Omit: unconditional, subject to precondition policy. |
 | `force` | boolean | no | Deliberate unconditional overwrite; not with expected_version. |
@@ -1395,7 +1396,7 @@ Call shape: `{slug, occurred_at, event}`
 
 Scope: write. Effect: writes, idempotent. Pack: core.
 
-Change a loop from loops_list in your write source. done/dropped closes it. reopen puts back a loop the reply judge closed (closed_by not_reply_needed) or the owner closed from Telegram (owner_not_needed, owner_done), or postponed, and keeps the judge off it until a newer message. later hides an open loop from the digest until the start of day until; keep leaves it on the list. mute_* stops new loops for that sender/thread and closes its open reply-owed loops (closed); unmute_* re-judges those from stored replies: reopened, answered, stayed_muted, unverifiable. dry_run previews. Unknown or closed id: not_found.
+Change a loop from loops_list in your write source. done/dropped closes it. reopen puts back a loop the reply judge closed (closed_by not_reply_needed) or the owner closed (owner_not_needed, owner_done), or postponed, and keeps the judge off it until a newer message. later hides an open loop from the digest until the start of day until; keep leaves it on the list. mute_* stops new loops for that sender/thread and closes its open reply-owed loops (closed); unmute_* re-judges those from stored replies: reopened, answered, stayed_muted, unverifiable. dry_run previews. Unknown or closed id: not_found.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1653,7 +1654,7 @@ Extract events, preferences, commitments and beliefs from text OR a source_ref p
 
 Scope: write. Effect: writes. Pack: core.
 
-Multi-hop cited synthesis from pages, takes, graph and trajectories, with conflicts/gaps. Paid, budget-guarded Sonnet; off unless MEMRAIN_THINK=1 (ran:false). save writes synthesis/<slug> + evidence; take queues its anchor-pinned headline; both operator-only, else ignored. rounds 1..3 feeds gaps into scoped retrieval. synthesis_status: ok/empty_answer/not_json/output_truncated/no_llm/model_unusable/llm_error. A failed composition keeps synthesis:null and adds a cited extractive fallback (no model call, never saved).
+Multi-hop cited synthesis from pages, takes, graph and trajectories, with conflicts/gaps. Paid, budget-guarded Sonnet; off unless MEMRAIN_THINK=1 (ran:false). save writes synthesis/<slug> + evidence; take queues its anchor-pinned headline; both operator-only, else ignored. rounds 1..3 feeds gaps into scoped retrieval. synthesis_status: ok/empty_answer/not_json/output_truncated/no_llm/search_failed/model_unusable/llm_error. A failed composition keeps synthesis:null and adds a cited extractive fallback (no model call, never saved).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

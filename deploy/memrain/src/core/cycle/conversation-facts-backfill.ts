@@ -57,6 +57,7 @@ import { recordSynthFailure, clearSynthFailure, type SynthPhase } from "../synth
 import { FACT_TYPE_SLOT_TAG_SYSTEM, SLOT_TAG_SYSTEM } from "../fact-slot-tagging.ts";
 import {
   BATCH_MIN_RECORDS,
+  batchCollector,
   batchLaneRequested,
   behindLedger,
   openBatchJobs,
@@ -169,28 +170,30 @@ async function backfillRun(
   const model = resolveFactsModel(opts.modelId, "facts_extract");
   // Batches already sent are collected even with the lane or the backfill
   // turned off since: Bedrock billed them, so their cost must reach the ledger.
-  // Collected only: what is turned off sends nothing.
   const extracts = opts.sonnetFn !== undefined || backfillEnabled();
   const inFlight = await openBatchJobs(storage.engine(), BACKFILL_SPEND_PATH);
-  const opened = useBatch || inFlight > 0
+  const opened = useBatch
     ? await openBatchLane(storage.engine(), {
       phase: BACKFILL_SPEND_PATH,
       model,
       ...(opts.batchTransport ? { transport: opts.batchTransport } : {}),
     })
     : null;
+  const lane = opened && !("unavailable" in opened) ? opened : null;
+  const collector = lane ?? (inFlight > 0 ? batchCollector(storage.engine(), BACKFILL_SPEND_PATH, opts.batchTransport) : null);
+  const pickup = collector ? await collector.pickup() : null;
+  if (!collector) await returnStranded(storage.engine(), BACKFILL_SPEND_PATH);
+  const laneErrors = (pickup?.errors ?? []).map((message) => ({ slug: "bedrock-batch", message }));
   // Asked for but unable to run: refused as a whole, so a misconfigured lane
   // never falls back to the full rate unseen.
-  if (useBatch && opened && "unavailable" in opened) {
-    return { ...empty, reason: opened.unavailable, errors: [{ slug: "bedrock-batch", message: opened.unavailable }] };
+  if (opened && "unavailable" in opened) {
+    return {
+      ...empty,
+      reason: opened.unavailable,
+      errors: [{ slug: "bedrock-batch", message: opened.unavailable }, ...laneErrors],
+      ...(pickup ? { batch: { pickup, submit: null } } : {}),
+    };
   }
-  const lane = opened && !("unavailable" in opened) ? opened : null;
-  const laneErrors = opened && "unavailable" in opened
-    ? [{ slug: "bedrock-batch", message: `${inFlight} batch job(s) in flight cannot be collected: ${opened.unavailable}` }]
-    : [];
-  const pickup = lane ? await lane.pickup({ collectOnly: !useBatch || !extracts }) : null;
-  if (!lane) await returnStranded(storage.engine(), BACKFILL_SPEND_PATH);
-  for (const message of pickup?.errors ?? []) laneErrors.push({ slug: "bedrock-batch", message });
 
   // Tests inject a sonnetFn; live runs require extraction or backfill opt-in.
   if (!extracts) {
@@ -313,7 +316,7 @@ async function backfillRun(
   const base = resolveSonnetFn(opts.sonnetFn, { modelId: model, feature: "facts_extract" });
   const tagsSlots = (i: SonnetCallInput) => i.system === SLOT_TAG_SYSTEM || i.system === FACT_TYPE_SLOT_TAG_SYSTEM;
   const sonnetFn = lane
-    ? lane.wrap(base, tagsSlots, { capture: useBatch && pages.length >= BATCH_MIN_RECORDS })
+    ? lane.wrap(base, tagsSlots, { capture: pages.length >= BATCH_MIN_RECORDS })
     : behindLedger(storage.engine(), BACKFILL_SPEND_PATH, model, base, tagsSlots);
 
   for (const page of pages) {
@@ -348,11 +351,11 @@ async function backfillRun(
     }
   }
 
-  if (lane) {
-    const submit = useBatch ? await lane.submit(Math.max(cap - spent, 0)) : null;
+  if (pickup) {
+    const submit = lane ? await lane.submit(Math.max(cap - spent, 0)) : null;
     if (submit?.refused) result.errors.push({ slug: "bedrock-batch", message: `batch not sent: ${submit.refused}` });
     if (submit?.error) result.errors.push({ slug: "bedrock-batch", message: submit.error });
-    result.batch = { pickup: pickup!, submit };
+    result.batch = { pickup, submit };
   }
 
   result.spentUsd = Number(spent.toFixed(6));

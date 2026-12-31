@@ -32,6 +32,7 @@ import { embedText } from "../embedding.ts";
 import {
   brainDailyCapUsd,
   costUsd,
+  isBudgetRefusal,
   priceFor,
   releaseReservation,
   reserveSpend,
@@ -40,7 +41,8 @@ import {
   runWithSpendClient,
   settleSpend,
 } from "../budget.ts";
-import { runThink, type ThinkResult, type ThinkTraceEvent } from "../synthesis/think.ts";
+import { onlyCitation, refShaped, rewriteMarkers, runThink, type ThinkResult, type ThinkTraceEvent } from "../synthesis/think.ts";
+import { PARTIAL_SEARCH_NOTE, searchIncomplete } from "../gather-degraded.ts";
 import { quotedSpans, quoteMatcher } from "../synthesis/quote-verify.ts";
 import { pageSourcePath, pageTruthSourcePath } from "../page-index.ts";
 import { andSourceScope } from "../source-scope.ts";
@@ -49,7 +51,7 @@ import { andFolderPage } from "../folder-access.ts";
 import { chatConfig, CHAT_MAX_TAKES, CHAT_OUTPUT_TOKENS, CHAT_PAGE_HITS } from "./config.ts";
 import { condenseQuestion, CONDENSE_TURNS } from "./condense.ts";
 import { evidenceTier } from "./save.ts";
-import { ChatError, chatErrorMessage, classifyChatFailure, type ChatErrorCode } from "./failures.ts";
+import { ChatError, chatErrorMessage, classifyChatFailure, searchFailureCode, type ChatErrorCode } from "./failures.ts";
 import {
   appendChatMessage,
   createChatThread,
@@ -194,8 +196,6 @@ async function numberCitations(
   const engine = storage.engine();
   const out: ChatCitation[] = [];
   const quotes = citedQuotes(result);
-  // A quote the answer gave a dropped citation is claimed too: it goes to no other page.
-  const citedRefs = [...(result.synthesis?.citations ?? []).map((c) => c.ref), ...(result.droppedCitations ?? [])];
   for (const c of result.synthesis?.citations ?? []) {
     const n = out.length + 1;
     if (c.kind === "take") {
@@ -227,9 +227,8 @@ async function numberCitations(
       // quote this citation's own marker follows, else one no other citation claims.
       if (quotes.length > 0) {
         const inPage = quoteMatcher(row.markdown_body ?? "");
-        const own = (q: CitedQuote) => q.ref !== null && refMatches(c.ref, q.ref);
-        const unclaimed = (q: CitedQuote) => q.ref === null || !citedRefs.some((r) => refMatches(r, q.ref!));
-        quote = (quotes.find((q) => own(q) && inPage(q.text)) ?? quotes.find((q) => unclaimed(q) && inPage(q.text)))?.text;
+        // A quote the answer gave a source nobody read goes to no other page.
+        quote = (quotes.find((q) => q.ref === c.ref && inPage(q.text)) ?? quotes.find((q) => q.ref === null && inPage(q.text)))?.text;
       }
       break;
     }
@@ -240,41 +239,37 @@ async function numberCitations(
 
 interface CitedQuote {
   text: string;
-  /** The marker right after the quote, lower-cased; null when none follows before the next quote. */
+  /** The citation right after the quote; null when none follows before the next quote. */
   ref: string | null;
-}
-
-/** A marker names a citation by its full ref or by the ref's last path segments, as renderMarkers reads it. */
-function refMatches(citationRef: string, marker: string): boolean {
-  const r = citationRef.toLowerCase();
-  return r === marker || r.endsWith(`/${marker}`);
 }
 
 /** The answer's checked quotes short enough to carry, each with the citation marker that follows it. */
 function citedQuotes(result: ThinkResult): CitedQuote[] {
   const answer = result.synthesis?.answer ?? "";
+  const cited = new Set((result.synthesis?.citations ?? []).map((c) => c.ref));
   const spans = quotedSpans(answer);
   return spans
     .map((s, i) => {
       const upTo = spans[i + 1]?.start ?? answer.length;
-      const marker = /\[([^[\]\n]{1,300})\]/.exec(answer.slice(s.end, upTo));
-      return { text: s.text, ref: marker ? marker[1]!.trim().toLowerCase() : null };
+      let ref: string | null = null;
+      rewriteMarkers(answer.slice(s.end, upTo), (r) => {
+        if (cited.has(r) || refShaped(r)) ref ??= r;
+        return null;
+      });
+      return { text: s.text, ref };
     })
     .filter((q) => q.text.length <= MAX_CITED_QUOTE_CHARS);
 }
 
-/** Rewrite `[ref]` markers to `[n]`; markers for refs that were dropped go. */
+/** Rewrite `[ref]` markers to `[n]`; markers that name no citation go. think wrote each resolved one out exactly. */
 function renderMarkers(answer: string, result: ThinkResult): string {
-  const index = new Map<string, number>();
-  (result.synthesis?.citations ?? []).forEach((c, i) => index.set(c.ref.toLowerCase(), i + 1));
-  const dropped = new Set((result.droppedCitations ?? []).map((r) => r.toLowerCase()));
-  // Bounded marker body, no nesting: linear in the answer.
-  return answer.replace(/\[([^[\]\n]{1,300})\]/g, (whole, ref: string) => {
-    const key = ref.trim().toLowerCase();
-    const n = index.get(key) ?? [...index].find(([r]) => r.endsWith(`/${key}`))?.[1];
-    if (n !== undefined) return `[${n}]`;
-    return dropped.has(key) ? "" : whole;
-  }).replace(/ {2,}/g, " ");
+  const index = new Map((result.synthesis?.citations ?? []).map((c, i) => [c.ref, i + 1]));
+  const dropped = new Set(result.droppedCitations ?? []);
+  return rewriteMarkers(answer, (ref) => {
+    const n = index.get(ref);
+    if (n !== undefined) return String(n);
+    return dropped.has(ref) || onlyCitation(ref) ? "" : null;
+  });
 }
 
 function emitSafe(onEvent: (e: ChatStreamEvent) => void, e: ChatStreamEvent): void {
@@ -412,7 +407,11 @@ async function turn(
     role: "chat",
     brainCapUsd: brainDailyCapUsd(env),
   }));
-  if (!hold.reserved) return refusal("budget", "budget_exhausted", model);
+  if (!hold.reserved) {
+    // A limit that no single answer fits in is not cleared by the next day.
+    const fits = answerCap <= Math.min(cfg.userDayUsd, brainDailyCapUsd(env) ?? Infinity);
+    return fits ? refusal("budget", "budget_exhausted", model) : refusal("error", "spend_stopped", model);
+  }
 
   const stop = new AbortController();
   let timedOut = false;
@@ -428,7 +427,8 @@ async function turn(
     try {
       // A turn stopped while it was still gathering never starts a paid call.
       if (stop.signal.aborted) throw new TurnStopped();
-      const resp = await untilAborted(fn(call), stop.signal);
+      // The signal goes along: a call still waiting for its place when the turn ends is never sent.
+      const resp = await untilAborted(fn({ ...call, signal: stop.signal }), stop.signal);
       tokens.input += resp.usage.inputTokens;
       tokens.output += resp.usage.outputTokens;
       return resp;
@@ -459,7 +459,7 @@ async function turn(
           emitTrace({ step: "condense", ms: Date.now() - t0, usd, note: c.rewritten ? "rewritten" : "unchanged" });
         } catch {
           emitTrace({ step: "condense", ms: Date.now() - t0, note: "failed" });
-          if (stop.signal.aborted || failure === "budget_exhausted") return null;
+          if (stop.signal.aborted || failure === "budget_exhausted" || failure === "spend_stopped" || failure === "spend_unchecked") return null;
           failure = null;
         }
       }
@@ -489,7 +489,7 @@ async function turn(
     // the turn's hold stays until that run ends and is closed then.
     const runP = runInWallet(
       { role: "chat", requiresBrainCap: true, callCapUsd: answerCap, runCapUsd: answerCap },
-      () => runWithSpendClient({ clientId: owner.spendId, capUsd: null }, () => runUnderHold(hold.reservationId, run)),
+      () => runWithSpendClient({ clientId: owner.spendId, capUsd: null }, () => runUnderHold(hold.reservationId, run, cfg.userDayUsd)),
     );
     let result: ThinkResult | null = null;
     let leftBehind = false;
@@ -498,7 +498,8 @@ async function turn(
     } catch (e) {
       if (e instanceof TurnStopped) leftBehind = true;
       // A run that throws still ends as a stored error turn, not a bare question.
-      else if (failure === null) failure = classifyChatFailure(e);
+      // Model calls keep their own failure (guard), so what throws here is the reading.
+      else if (failure === null) failure = isBudgetRefusal(e) ? classifyChatFailure(e) : "search_failed";
     }
     if (result) spentUsd += result.spentUsd;
     const spentBefore = spentUsd;
@@ -525,13 +526,21 @@ async function turn(
 
     if (result === null || failure !== null || !result.synthesis) {
       const code: ChatErrorCode = timedOut ? "timeout"
-        : failure ?? (result === null || result.budgetExhausted ? "budget_exhausted" : "provider_error");
+        : failure ?? (result?.synthesisStatus === "search_failed" ? searchFailureCode(result.gather_degraded)
+          // Out of the answer's own allowance, not of the day's.
+          : result === null || result.budgetExhausted ? "spend_stopped" : "provider_error");
       return await finish({
         status: code === "budget_exhausted" ? "budget" : "error",
         code, answer: "", citations: [], gaps: [], model, cost_usd: spentUsd,
       }, tokens);
     }
     const citations = await db(() => numberCitations(ctx.storage, owner, result));
+    // Only a search that finished may say that memory has no answer.
+    const partial = searchIncomplete(result.gather_degraded);
+    if (citations.length === 0 && partial) {
+      const code = searchFailureCode(result.gather_degraded);
+      return await finish({ status: code === "budget_exhausted" ? "budget" : "error", code, answer: "", citations: [], gaps: [], model, cost_usd: spentUsd }, tokens);
+    }
     // The model read every gathered page and take, cited or not; a saved answer keeps their least trusted tier.
     const read: AnswerEvidence | undefined = result.evidence && condensed
       ? await db(() => withEvidenceOf(engine, result.evidence!, answers)) : result.evidence;
@@ -539,7 +548,7 @@ async function turn(
     return await finish({
       status: citations.length > 0 ? "ok" : "refused",
       // Text no citation backs is not shown, stored or fed to the next turn.
-      answer: citations.length > 0 ? renderMarkers(result.synthesis.answer, result) : "",
+      answer: citations.length > 0 ? `${renderMarkers(result.synthesis.answer, result)}${partial ? `\n\n${PARTIAL_SEARCH_NOTE}` : ""}` : "",
       citations,
       gaps: result.synthesis.gaps,
       model: result.modelId ?? model,

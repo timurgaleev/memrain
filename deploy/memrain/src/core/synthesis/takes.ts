@@ -834,7 +834,7 @@ export async function gradeTakeEnsemble(
     // reported (truncatedJudges) instead of paying twice for the same cut.
     let call: TruncationRetryResult;
     try {
-      call = await opts.budget.track(() => callWithTruncationRetry(
+      call = await opts.budget.track(hold, () => callWithTruncationRetry(
         "grade_takes_ensemble",
         GRADE_MAX_TOKENS,
         (cap) =>

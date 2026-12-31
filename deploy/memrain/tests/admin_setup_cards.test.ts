@@ -15,7 +15,9 @@ import { createAdminAuth } from "../src/http/admin.ts";
 import { handleAdminApi } from "../src/http/admin-api.ts";
 import { __allowLoopbackForTests } from "../src/core/net/guarded-fetch.ts";
 import { probeRerank, probeProblem } from "../src/core/search/rerank-probe.ts";
-import { resetRerankTestGap } from "../src/http/admin-search-lanes.ts";
+import { handleAdminSearchLanes, resetRerankTestGap } from "../src/http/admin-search-lanes.ts";
+import { BACKFILL_SPEND_PATH } from "../src/core/cycle/conversation-facts-backfill.ts";
+import type { BatchTransport } from "../src/core/llm/batch/aws.ts";
 import { setSpendLedgerEngine } from "../src/core/budget.ts";
 import { __setAfterCommitForTests, writeSettings } from "../src/core/settings-write.ts";
 
@@ -103,6 +105,7 @@ async function revision(key: string): Promise<number | null> {
 const ROUTES: Array<[string, "GET" | "POST"]> = [
   ["/admin/api/works", "GET"], ["/admin/api/works/test", "POST"], ["/admin/api/works/feeds", "POST"], ["/admin/api/works/sync", "POST"],
   ["/admin/api/rerank", "GET"], ["/admin/api/rerank/test", "POST"], ["/admin/api/batch-lane", "GET"],
+  ["/admin/api/batch-lane/resend", "POST"],
 ];
 
 describe("who may use the cards", () => {
@@ -237,5 +240,46 @@ describe("Bedrock batch lane", () => {
     expect(body.min_batch_usd).toBeGreaterThan(0.5);
     expect(body.blockers.map((b) => b.code)).toEqual(["no_role_bucket", "cap_too_small"]);
     expect(body.blockers[1]!.text).toStartWith("One fact-extraction run may spend $0.50");
+    // Every reason in the words the pages use.
+    setEnv("MEMRAIN_CYCLE_MAX_USD_PER_DAY", "0.5");
+    setEnv("MEMRAIN_DAILY_BUDGET_USD", "0.5");
+    const texts = ((await (await get("/admin/api/batch-lane"))!.json()) as typeof body).blockers.map((b) => b.text).join(" ");
+    for (const words of ["The regular upkeep may spend per day $0.50", "Memrain's daily limit is $0.50"]) expect(texts).toContain(words);
+    expect(texts).not.toMatch(/brain\b|background cycle/i);
+    expect(body).toMatchObject({ open_jobs: 0, waiting: { requests: 0, usd: 0 }, missing: [] });
+  });
+
+  // Value: protects=the owner can end the wait for a lost batch output, once; fails_when=the card does not name it, or
+  // the button closes another batch.
+  it("names a finished batch whose answers never came and sends its pages again when asked", async () => {
+    const e = storage.engine();
+    const id = (await e.query<{ id: string }>(
+      `INSERT INTO llm_batch_jobs (phase, model, client_token, bucket, input_key, output_prefix, records, reserved_usd, status, provider_status, ended_at)
+       VALUES ($1, 'm', 'lost', 'b', 'in', 'out/', 100, 0.5, 'submitted', 'Completed', now() - interval '25 hours') RETURNING id::text AS id`, [BACKFILL_SPEND_PATH])).rows[0]!.id;
+    let file: () => Promise<string | null> = async () => { throw new Error("S3 get: AccessDenied"); };
+    const batchTransport = { getObject: () => file(), deleteObject: async () => {} } as unknown as BatchTransport;
+    const resend = (body: unknown) => {
+      const url = new URL(`${ORIGIN}/admin/api/batch-lane/resend`);
+      return handleAdminSearchLanes(new Request(url.href, { method: "POST", body: JSON.stringify(body) }), url, e, { batchTransport });
+    };
+    try {
+      const card = async () => (await (await get("/admin/api/batch-lane"))!.json() as { missing: unknown[] }).missing;
+      expect(await card()).toEqual([expect.objectContaining({ id, max_usd: 1 })]);
+      expect((await post("/admin/api/batch-lane/resend", { id: "1; DROP" }))!.status).toBe(400);
+      expect((await post("/admin/api/batch-lane/resend", { id: "999999" }))!.status).toBe(409);
+      expect((await resend({ id }))!.status).toBe(503);
+      expect(await card()).toHaveLength(1);
+      file = async () => null;
+      expect(await (await resend({ id }))!.json()).toEqual({ ok: true, collected: false });
+      expect(await card()).toEqual([]);
+      expect((await resend({ id }))!.status).toBe(409);
+      await e.query(`UPDATE llm_batch_jobs SET status = 'submitted', ended_at = now() - interval '25 hours'`);
+      file = async () => "";
+      expect(await (await resend({ id }))!.json()).toEqual({ ok: true, collected: true });
+      expect(await card()).toEqual([]);
+    } finally {
+      await e.query(`DELETE FROM llm_batch_jobs`);
+      await e.query(`DELETE FROM mcp_spend_log`);
+    }
   });
 });

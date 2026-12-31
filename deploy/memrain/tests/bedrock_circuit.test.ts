@@ -108,13 +108,18 @@ describe("the circuit", () => {
   useStorage();
   it("halts a batch run after the first access failure on a model", async () => {
     const sends = { n: 0 };
+    let together = 0;
     const results = await runInBatchScope({ stopped: false, circuit: true }, async () =>
       Promise.allSettled(Array.from({ length: 5 }, () => failingCall(HAIKU, ACCESS, sends))).then(async () => {
+        // Of calls started together, those still waiting for their hold when the first one fails are not sent.
+        together = sends.n;
         const later = await Promise.allSettled(Array.from({ length: 20 }, () => failingCall(HAIKU, ACCESS, sends)));
         return later;
       }),
     );
-    expect(sends.n).toBe(5);
+    expect(together).toBeGreaterThanOrEqual(1);
+    expect(together).toBeLessThanOrEqual(5);
+    expect(sends.n).toBe(together);
     for (const r of results) {
       expect(r.status).toBe("rejected");
       expect(String((r as PromiseRejectedResult).reason.message)).toStartWith("BedrockHalted:");

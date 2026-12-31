@@ -177,15 +177,17 @@ describe("chat copy", () => {
   it("maps answer statuses to outcome codes", () => {
     expect(answerOutcome("ok", null)).toBeNull();
     expect(answerOutcome("refused", null)).toBe("refused");
-    expect(answerOutcome("budget", null)).toBe("budget_exhausted");
+    expect(answerOutcome("budget", "budget_exhausted")).toBe("budget_exhausted");
+    // A reopened turn keeps its status and not its reason.
+    expect(answerOutcome("budget", null)).toBe("limit_stopped");
     expect(answerOutcome("budget", "budget_unset")).toBe("budget_unset");
     expect(answerOutcome("disabled", null)).toBe("chat_disabled");
     expect(answerOutcome("error", "timeout")).toBe("timeout");
-    expect(answerOutcome("error", null)).toBe("provider_error");
+    expect(answerOutcome("error", null)).toBe("unanswered");
   });
 
   it("gives every outcome a human line and says which ones can be retried", () => {
-    for (const code of ["timeout", "rate_limited", "network", "provider_error", "budget_exhausted", "chat_disabled", "invalid_params", "db_busy", "refused", "stream_closed", "unconfirmed", "made_up_code"]) {
+    for (const code of ["timeout", "rate_limited", "network", "provider_error", "budget_exhausted", "chat_disabled", "invalid_params", "db_busy", "refused", "stream_closed", "unconfirmed", "spend_stopped", "unanswered", "limit_stopped", "made_up_code"]) {
       const c = outcomeCopy(code);
       expect(c.title.length).toBeGreaterThan(0);
       expect(c.title).not.toContain("_");
@@ -196,6 +198,11 @@ describe("chat copy", () => {
     expect(outcomeCopy("budget_unset")).toMatchObject({ title: "Set a daily spending limit first", retry: false, limitHint: true, spendLink: false });
     expect(outcomeCopy("timeout").retry).toBe(true);
     expect(outcomeCopy("db_busy").retry).toBe(true);
+    expect(outcomeCopy("search_failed")).toMatchObject({ title: "The search did not finish", detail: "Try again.", retry: true });
+    expect(outcomeCopy("spend_unchecked")).toMatchObject({ title: "Memrain could not check spending for the next step", detail: "Try again in a minute.", retry: true, spendCheck: true, spendLink: false });
+    // Only a used-up day may promise midnight.
+    expect(outcomeCopy("spend_stopped")).toMatchObject({ detail: "Waiting until tomorrow does not help.", retry: false, spendStop: true });
+    for (const code of ["spend_stopped", "unanswered"]) expect(outcomeCopy(code).detail).not.toContain("00:00");
     expect(outcomeCopy("invalid_params").retry).toBe(false);
   });
 

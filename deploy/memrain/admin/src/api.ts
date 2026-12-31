@@ -1,7 +1,9 @@
 import { normalizeToolResponse, ToolError } from "./lib/tool-result.ts";
 import { expectOk, passkeyFetch, ApiError } from "./lib/passkey-fetch.ts";
 import type { ClientGrant, GrantSource } from "./components/ClientGrant.tsx";
+import type { ForgetAnswer } from "./lib/page-types.ts";
 import type { SetAsideKind, SetAsidePage } from "./lib/set-aside.ts";
+import { promisesQuery, type PromiseAction, type PromiseAsk, type PromisePage, type PromiseResult } from "./lib/promises.ts";
 import type { DigestAdvice, DigestDestinations, DigestItem, DigestWanted, EvalCandidateList, NotificationList } from "./admin-types.ts";
 import type { Numbers } from "./lib/page-types.ts";
 import { adminSession } from "./lib/return-to.ts";
@@ -67,9 +69,8 @@ export const api = {
   // typed reauth_required code so callers can wrap them in withReauth.
   /** `label`: the name the person typed; the server makes the name in the log from it. */
   mintApiKey: (label: string, scopes: string[]) => sessionCall<unknown>("/admin/api/api-keys", post({ label, scopes })),
-  revokeApiKey: (name: string) =>
-    apiFetch("/admin/api/api-keys/revoke", { method: "POST", body: JSON.stringify({ name }) }),
-  renameApiKey: (name: string, label: string) => sessionCall<unknown>("/admin/api/api-keys/rename", post({ name, label })),
+  revokeApiKey: (name: string, id: string) => sessionCall<unknown>("/admin/api/api-keys/revoke", post({ name, id })),
+  renameApiKey: (name: string, id: string, label: string) => sessionCall<unknown>("/admin/api/api-keys/rename", post({ name, id, label })),
   registerClient: (payload: Record<string, unknown>) => sessionCall<unknown>("/admin/api/register-client", post(payload)),
   updateClientTtl: (client_id: string, token_ttl: number | null) =>
     sessionCall<unknown>("/admin/api/update-client-ttl", post({ client_id, token_ttl })),
@@ -113,6 +114,10 @@ export const api = {
   /** What the facts are about, by name. */
   factSubjects: (q: string, signal?: AbortSignal): Promise<Array<{ slug: string; facts: number }>> =>
     apiFetch(`/admin/api/subjects?${new URLSearchParams({ q })}`, signal ? { signal } : undefined).then((r: { subjects: Array<{ slug: string; facts: number }> }) => r.subjects),
+  /** Of these facts, the ones that can be forgotten here. */
+  forgettable: (ids: readonly string[], signal?: AbortSignal): Promise<string[]> =>
+    apiFetch(`/admin/api/facts/forgettable?ids=${ids.join(",")}`, signal ? { signal } : undefined).then((r: { ids: number[] }) => r.ids.map(String)),
+  forgetFact: (id: string) => sessionCall<ForgetAnswer>(`/admin/api/facts/${id}/forget`, post()),
   onboarding: (signal?: AbortSignal) => apiFetch("/admin/api/onboarding", signal ? { signal } : undefined),
   notifications: (all: boolean, page: { limit: number; cursor: string | null }, signal: AbortSignal | null): Promise<NotificationList> =>
     apiFetch(`/admin/api/notifications?${all ? "all=1&" : ""}limit=${page.limit}${page.cursor === null ? "" : `&cursor=${encodeURIComponent(page.cursor)}`}`, signal ? { signal } : undefined),
@@ -120,6 +125,10 @@ export const api = {
   setAside: (kind: SetAsideKind, cursor: string | null): Promise<SetAsidePage> =>
     apiFetch(`/admin/api/loops/set-aside?kind=${kind}${cursor === null ? "" : `&cursor=${encodeURIComponent(cursor)}`}`),
   bringBack: (id: number) => apiFetch("/admin/api/loops/set-aside/bring-back", { method: "POST", body: JSON.stringify({ id }) }),
+  /** One page of the owner's own open promises (http/promises.ts), and the answer to one. */
+  promises: (ask: PromiseAsk, signal?: AbortSignal): Promise<PromisePage> => apiFetch(`/admin/api/loops/promises?${promisesQuery(ask)}`, signal ? { signal } : undefined),
+  actOnPromise: (id: number, action: PromiseAction, days?: number, answer?: string | null): Promise<PromiseResult> =>
+    apiFetch("/admin/api/loops/promises/act", { method: "POST", body: JSON.stringify({ id, action, days, answer }) }),
   notificationSummary: (signal?: AbortSignal) => apiFetch("/admin/api/notifications/summary", signal ? { signal } : undefined),
   markNotificationsRead: (ids: number[] | "all") =>
     apiFetch("/admin/api/notifications/read", { method: "POST", body: JSON.stringify(ids === "all" ? { all: true } : { ids }) }),
@@ -145,8 +154,8 @@ export const api = {
   setDigestAdvice: (change: { on?: boolean; language?: string | null }): Promise<DigestAdvice> =>
     apiFetch("/admin/api/digest/advice", { method: "POST", body: JSON.stringify(change) }),
   digestItem: (ref: string): Promise<{ item: DigestItem }> => apiFetch(`/admin/api/digest/item/${encodeURIComponent(ref)}`),
-  actOnDigestItem: (ref: string, action: "done" | "not_needed" | "later" | "reopen", days?: number): Promise<{ item: DigestItem; result: string }> =>
-    apiFetch(`/admin/api/digest/item/${encodeURIComponent(ref)}`, { method: "POST", body: JSON.stringify({ action, days }) }),
+  actOnDigestItem: (ref: string, action: "done" | "not_needed" | "later" | "reopen", days?: number, answer?: string | null): Promise<{ item: DigestItem; result: string }> =>
+    apiFetch(`/admin/api/digest/item/${encodeURIComponent(ref)}`, { method: "POST", body: JSON.stringify({ action, days, answer }) }),
   evalCandidates: (page: { limit: number; cursor: string | null }, signal: AbortSignal | null): Promise<EvalCandidateList> =>
     apiFetch(`/admin/api/eval/candidates?limit=${page.limit}${page.cursor === null ? "" : `&cursor=${encodeURIComponent(page.cursor)}`}`, signal ? { signal } : undefined),
   evalPreview: (target: { candidate_id: number } | { query: string }) =>

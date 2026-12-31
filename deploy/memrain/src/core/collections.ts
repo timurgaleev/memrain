@@ -26,6 +26,7 @@
  * are the backstop.
  */
 import type { Engine } from "./engine/interface.ts";
+import { deadlockSafeTransaction } from "./retry.ts";
 import type { GrantActor } from "./oauth-provider.ts";
 import { shareRefusal, UNSHARED_SOURCE_KINDS } from "./groups.ts";
 import { OWNER_MEMBER_KEY } from "./brain-owner.ts";
@@ -290,7 +291,7 @@ async function change(
   extra: readonly ScopedCredential[],
   plan: (tx: Engine, s: Snapshot) => Promise<Change>,
 ): Promise<AccessDiff> {
-  return engine.transaction((tx) => changeIn(tx, opts, extra, plan));
+  return deadlockSafeTransaction(engine, (tx) => changeIn(tx, opts, extra, plan));
 }
 
 /** `change` inside the caller's transaction, so a change can land with other writes (a connect's account) or not at all. */
@@ -391,7 +392,7 @@ export async function createCollection(
 
 /** Put a source into a collection, or take it out of every one (`null`: unplaced, read by no credential). */
 export async function placeSource(engine: Engine, sourceId: string, collectionId: string | null, opts: WideningOpts): Promise<AccessDiff> {
-  return engine.transaction((tx) => placeSourceIn(tx, sourceId, collectionId, opts));
+  return deadlockSafeTransaction(engine, (tx) => placeSourceIn(tx, sourceId, collectionId, opts));
 }
 
 /** `placeSource` inside the caller's transaction. */

@@ -130,12 +130,12 @@ describe("a completed call", () => {
     expect(await daySpendUsd(storage.engine(), "throttled")).toBe(0);
   });
 
-  it("holds nothing for an uncapped client", async () => {
+  it("holds and settles an uncapped client's call too", async () => {
     await runWithSpendClient({ clientId: "free", capUsd: null }, () =>
-      trackedInvoke({ operation: "think", model: HAIKU, worstCase: TWO_CENTS }, async () => {}),
+      trackedInvoke({ operation: "think", model: HAIKU, worstCase: TWO_CENTS }, async (m) => m.report({ inputTokens: 100, outputTokens: 100 })),
     );
-    const holds = await storage.engine().query(`SELECT 1 FROM mcp_spend_reservations`);
-    expect(holds.rows).toHaveLength(0);
+    const holds = await storage.engine().query(`SELECT client_id, status FROM mcp_spend_reservations`);
+    expect(holds.rows).toEqual([{ client_id: "free", status: "settled" }]);
   });
 });
 
@@ -194,7 +194,7 @@ describe("retries inside the wallet", () => {
     expect(await daySpendUsd(storage.engine(), "retry-refused")).toBeCloseTo(0.02, 4);
   });
 
-  it("books nothing for throttled attempts and the actual of the one that got through", async () => {
+  it("books nothing for throttled attempts, says the provider turned them away, and books the actual of the one that got through", async () => {
     let sends = 0;
     await runWithSpendClient({ clientId: "retry-throttle", capUsd: 5 }, () =>
       trackedInvoke({ operation: "think", model: HAIKU, worstCase: TWO_CENTS }, async (m) => {
@@ -205,7 +205,7 @@ describe("retries inside the wallet", () => {
     );
     expect(sends).toBe(3);
     expect(await daySpendUsd(storage.engine(), "retry-throttle")).toBeCloseTo(costUsd(HAIKU, { inputTokens: 10, outputTokens: 10 }), 9);
-    expect((await attemptRows("retry-throttle")).map((r) => r.outcome)).toEqual(["error", "error", "ok"]);
+    expect((await attemptRows("retry-throttle")).map((r) => r.outcome)).toEqual(["rejected", "rejected", "ok"]);
   });
 
   it("stops after four attempts, each held and booked on its own", async () => {
@@ -306,7 +306,7 @@ describe("an in-process BudgetTracker around a retried call", () => {
     const budget = new BudgetTracker(1, "think");
     const hold = budget.reserve(HAIKU, WORST)!;
     let sends = 0;
-    await budget.track(() =>
+    await budget.track(hold, () =>
       trackedInvoke({ operation: "think", model: HAIKU, worstCase: TWO_CENTS }, async (m) => {
         sends++;
         if (sends === 1) throw failure("TimeoutError", "request timed out");
@@ -324,7 +324,7 @@ describe("an in-process BudgetTracker around a retried call", () => {
     const budget = new BudgetTracker(1, "think");
     const hold = budget.reserve(HAIKU, WORST)!;
     await expect(
-      budget.track(() =>
+      budget.track(hold, () =>
         trackedInvoke({ operation: "think", model: HAIKU, worstCase: TWO_CENTS }, async () => {
           throw failure("TimeoutError", "request timed out");
         }),
@@ -338,7 +338,7 @@ describe("an in-process BudgetTracker around a retried call", () => {
     const budget = new BudgetTracker(1, "think");
     const hold = budget.reserve(HAIKU, WORST)!;
     let sends = 0;
-    await budget.track(() =>
+    await budget.track(hold, () =>
       trackedInvoke({ operation: "think", model: HAIKU, worstCase: TWO_CENTS }, async (m) => {
         sends++;
         if (sends < 3) throw failure("ThrottlingException", "Rate exceeded");
@@ -353,7 +353,8 @@ describe("an in-process BudgetTracker around a retried call", () => {
     const outer = new BudgetTracker(1, "deep-synth");
     const inner = new BudgetTracker(1, "think");
     let sends = 0;
-    await outer.track(() => inner.track(() => outer.track(() =>
+    const estimate = (b: BudgetTracker) => b.reserve(HAIKU, { inputTokens: 1, outputTokens: 1 })!;
+    await outer.track(estimate(outer), () => inner.track(estimate(inner), () => outer.track(estimate(outer), () =>
       trackedInvoke({ operation: "think", model: HAIKU, worstCase: TWO_CENTS }, async (m) => {
         sends++;
         if (sends === 1) throw failure("TimeoutError", "request timed out");
@@ -368,7 +369,7 @@ describe("an in-process BudgetTracker around a retried call", () => {
     const outside = new BudgetTracker(1, "other");
     const budget = new BudgetTracker(1, "think");
     let sends = 0;
-    await budget.track(() =>
+    await budget.track(budget.reserve(HAIKU, WORST)!, () =>
       trackedInvoke({ operation: "think", model: HAIKU, worstCase: TWO_CENTS }, async (m) => {
         sends++;
         if (sends === 1) throw failure("TimeoutError", "request timed out");

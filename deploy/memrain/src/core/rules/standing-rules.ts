@@ -20,6 +20,7 @@
 import { createHash } from "node:crypto";
 import type { Engine } from "../engine/interface.ts";
 import { OperationError } from "../operation-error.ts";
+import { lockPageSlugs } from "../pages.ts";
 import { andSourceScope } from "../source-scope.ts";
 import { detectInstructionLike } from "../write-gate.ts";
 import type { GateFamily } from "../write-gate-patterns.ts";
@@ -408,14 +409,26 @@ export async function runCorrect(engine: Engine, caller: CorrectCaller, input: C
   }
   let row: RuleRow;
   try {
-    const r = await engine.query<RuleRow>(
-      // scope: writes one row into the caller's own write source
-      `INSERT INTO standing_rules (source_id, scope, name, rule, entity_slug, fact_action, fact_id, corrected_fact, fact_state, author, author_member, by_owner)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING ${COLUMNS}`,
-      [sourceId, input.scope, name, input.rule, entity, factAction, input.factId, input.correctedFact,
-        factAction === "none" ? "none" : "waiting", caller.principal, caller.member, caller.owner],
-    );
-    row = r.rows[0]!;
+    row = await engine.transaction(async (tx) => {
+      if (target) {
+        // A rename moves the rules it finds under this lock: one it could not see yet would keep the old name, and no approval could finish it.
+        await lockPageSlugs(tx, target.entity_slug);
+        const now = await tx.query<{ entity_slug: string }>(
+          // scope: upstream the one fact steps.read found for this caller
+          `SELECT entity_slug FROM entity_facts WHERE id = $1`, [target.id]);
+        if (now.rows[0]?.entity_slug !== target.entity_slug) {
+          throw new OperationError("conflict", `correct: fact ${target.id} moved to another page at the same moment, so nothing was written`, "Send the same correction again.");
+        }
+      }
+      const r = await tx.query<RuleRow>(
+        // scope: writes one row into the caller's own write source
+        `INSERT INTO standing_rules (source_id, scope, name, rule, entity_slug, fact_action, fact_id, corrected_fact, fact_state, author, author_member, by_owner)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING ${COLUMNS}`,
+        [sourceId, input.scope, name, input.rule, entity, factAction, input.factId, input.correctedFact,
+          factAction === "none" ? "none" : "waiting", caller.principal, caller.member, caller.owner],
+      );
+      return r.rows[0]!;
+    });
   } catch (e) {
     if (/standing_rules_open_name_uniq|duplicate key/i.test(e instanceof Error ? e.message : String(e))) {
       throw new OperationError("conflict", "correct: another call saved this rule at the same moment, so nothing was written", "Read it with correct {rule_id}.");

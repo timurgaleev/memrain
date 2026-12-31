@@ -79,10 +79,10 @@
  *     an app. While the runtime holds the app (`clientHeld`), a run asks the
  *     provider nothing.
  */
-import type { Storage } from "../storage.ts";
+import { storageWithin, type Storage } from "../storage.ts";
 import type { Engine } from "../engine/interface.ts";
 import type { EmbedFn } from "../indexer.ts";
-import { putPage } from "../pages.ts";
+import { lockPageSlugs, putPage, type PutResult } from "../pages.ts";
 import { mirrorPage } from "../page-index.ts";
 import { syncWikilinksForPage } from "../links.ts";
 import { logIngest } from "../ingest-log.ts";
@@ -90,6 +90,10 @@ import { databaseOperationError } from "../database-error.ts";
 import { OperationError, operationErrorTraits, PageNotFoundError } from "../operation-error.ts";
 import { getSource } from "../sources.ts";
 import { DEFAULT_SPLIT_PART_BYTES, pageMaxBytes, splitLargeDocument, type PageDraft } from "../page-size.ts";
+import { assertImportFits, assertImportUnedited, lastImport, restoreTableMark } from "../cut-text.ts";
+import { assertPartsFree, PartAddressTakenError } from "../part-pages.ts";
+import { deadlockSafeTransaction } from "../retry.ts";
+import { CONNECTOR_PAGE_TYPES } from "./render.ts";
 import { sweepEchoes, withSecretDisposition, type SecretFinding } from "../secret-scan.ts";
 import { daySpendUsd, runWithSpendClient } from "../budget.ts";
 import { acquireWorkerLock, heartbeatWorkerLock, releaseWorkerLock } from "../jobs/worker-lock.ts";
@@ -668,7 +672,7 @@ interface PageFailure {
   code: string;
   message: string;
   deterministic: boolean;
-  /** The adapter held it (FailedSyncItem.holdNow): its own verdict on one item, never the source failing. */
+  /** The adapter held it (FailedSyncItem.holdNow), or a page is in its way: a verdict on one item, never the source failing. */
   adapterHold?: boolean;
 }
 
@@ -730,9 +734,9 @@ export async function runConnectorSync(storage: Storage, account: SyncAccount, d
   let scope = account.scope;
   /**
    * Why the run no longer holds the account, null while it does. With `lock`, inside a transaction, neither the lock's
-   * row nor the account's changes until it ends. Lock order: page locks and page rows, the source's row, the run lock's
-   * row, the account's row, then items, cursors and notices. So a page write checks last, right
-   * before it commits, and nothing here takes a page lock or a source's row once it checked.
+   * row nor the account's changes until it ends. Lock order: the run lock's row, the account's row, the source's row,
+   * page locks and page rows, then items, cursors and notices. So a page write checks first, in
+   * its own transaction. What has to check after a page lock (a deletion, a restore) runs again as a deadlock's victim.
    */
   const lost = async (db: Engine, lock = false): Promise<SyncStopReason | null> => {
     if (!(await heartbeatWorkerLock(db, lockId, holder))) return "lock_lost";
@@ -1655,7 +1659,7 @@ class Run {
       hash = await this.write(item, settled ? row.content_hash : null, pages);
     } catch (e) {
       if (!(e instanceof OperationError)) throw e;
-      return { externalId: item.externalId, version: item.version, code: e.code, message: e.message, deterministic: isDeterministicRefusal(e) };
+      return { externalId: item.externalId, version: item.version, code: e.code, message: e.message, deterministic: isDeterministicRefusal(e), adapterHold: e instanceof PartAddressTakenError };
     }
     // A page that is not searchable is not settled: the cursor stays before
     // it, and the next run, finding the page unchanged, mirrors it again.
@@ -1805,16 +1809,40 @@ class Run {
     const body = this.tokens.size > 0 ? sweepEchoes(item.body, this.tokens, findings) : item.body;
     const title = this.tokens.size > 0 ? sweepEchoes(item.title, this.tokens, findings) : item.title;
     const doc = splitLargeDocument({ slug: item.slug, title, body, maxPartBytes: this.partBytes() });
+    // Asked before anything of the document is written, and again under the lock of each part.
+    const partsFree = (db: Engine, slugs: readonly string[]) => assertPartsFree(db, this.account.sourceId, { key: "part_of", value: item.slug }, slugs);
+    await partsFree(this.engine, doc.parts.map((p) => p.slug));
     // Parts first: the contents page is what settles the item, so it is only
     // written once every part it links to is stored and searchable.
-    for (const [i, part] of doc.parts.entries()) {
-      const truth = item.truth === undefined ? undefined : { ...item.truth, part_of: item.slug, part: i + 1 };
-      if ((await this.writeOne(part, item.type, truth, null, pages)) === null) return null;
+    const drafts = [
+      ...doc.parts.map((draft, i) => ({ draft, truth: { ...item.truth, part_of: item.slug, part: i + 1 }, isPart: true })),
+      { draft: doc.parent, truth: item.truth, isPart: false },
+    ];
+    const file = item.type === CONNECTOR_PAGE_TYPES.file;
+    const cut = file && item.truth?.["truncated"] === true;
+    // What a person wrote on a page that holds only a part of its document is kept, whatever comes next.
+    const judged = cut || (file && (await lastImport(this.engine, item.slug, this.account.sourceId))?.cut === true);
+    // Judged under the locks of every page it replaces and written in the same transaction: a text saved meanwhile is
+    // either seen by the check or comes after the write.
+    const puts = !judged ? [] : await deadlockSafeTransaction(this.engine, async (tx) => {
+      await this.fenced(tx);
+      await lockPageSlugs(tx, ...drafts.map((d) => d.draft.slug));
+      await assertImportFits(tx, item.slug, { text: body, cut }, this.account.sourceId);
+      for (const part of doc.parts) await assertImportUnedited(tx, part.slug, this.account.sourceId, true);
+      const within = storageWithin(tx);
+      const written: PutResult[] = [];
+      for (const d of drafts) written.push(await this.put(within, d.draft, item.type, d.truth, d.isPart, partsFree));
+      return written;
+    });
+    let hash: string | null = null;
+    for (const [i, d] of drafts.entries()) {
+      const put = puts[i] ?? await this.put(this.storage, d.draft, item.type, d.truth, d.isPart, partsFree);
+      hash = await this.searchable(d.draft, put, d.isPart ? null : settledHash, pages);
+      if (hash === null) return null;
     }
-    const hash = await this.writeOne(doc.parent, item.type, item.truth, settledHash, pages);
     // Parts an earlier, longer version had: once the contents page no longer
     // links to them they would linger in search with text the item dropped.
-    if (hash !== null && this.account.accountLabel) {
+    if (this.account.accountLabel) {
       await deleteStaleParts(this.storage, { sourceId: this.account.sourceId, accountRef: accountRef(this.account.accountLabel, this.account.provider, refScope(this.account.config)) },
         item.slug, doc.parts.map(p => p.slug), this.fenced);
     }
@@ -1825,9 +1853,10 @@ class Run {
     return this.deps.maxPartBytes ?? Math.min(DEFAULT_SPLIT_PART_BYTES, pageMaxBytes() ?? DEFAULT_SPLIT_PART_BYTES);
   }
 
-  private async writeOne(draft: PageDraft, type: string, truth: Record<string, unknown> | undefined, settledHash: string | null, pages: LinkPage[]): Promise<string | null> {
+  private async put(storage: Storage, draft: PageDraft, type: string, truth: Record<string, unknown> | undefined, isPart: boolean,
+    partsFree: (db: Engine, slugs: readonly string[]) => Promise<void>): Promise<PutResult> {
     const { slug, title, body } = draft;
-    const put = await putPage(this.storage, {
+    const put = await putPage(storage, {
       slug,
       type,
       sealSecrets: false,
@@ -1838,9 +1867,22 @@ class Run {
       written_by: `${WRITTEN_BY_PREFIX}${this.account.provider}`,
       source_id: this.account.sourceId,
       outsideText: true,
-      withinWrite: this.fenced,
+      // A stretch of a document may be blank; the document as a whole is not (splitLargeDocument).
+      ...(isPart ? { allowEmptyBody: true } : {}),
+      beforeWrite: async (tx) => {
+        await this.fenced(tx);
+        if (isPart) await partsFree(tx, [slug]);
+        if (type !== CONNECTOR_PAGE_TYPES.file) return;
+        await lockPageSlugs(tx, slug);
+        await restoreTableMark(tx, slug, this.account.sourceId);
+      },
     });
     if (put.held) throw new OperationError("conflict", `Import held: ${put.held}`);
+    return put;
+  }
+
+  /** Count a stored page and mirror it into search; its hash, or null when the mirror failed. */
+  private async searchable({ slug, title, body }: PageDraft, put: PutResult, settledHash: string | null, pages: LinkPage[]): Promise<string | null> {
     const stored = put.outside_body ?? body;
     if (!put.changed && !put.created) {
       this.result.counts.pages_unchanged++;

@@ -90,7 +90,7 @@ describe("extractFactsForPage over windows", () => {
   beforeEach(async () => { await putPage(storage, { slug: "notes/long", markdown_body: LONG }); });
   it("accounts for a blank window without reserving or calling a model", async () => {
     const body = " \t\n".repeat(40);
-    await putPage(storage, { slug: "notes/long", markdown_body: body });
+    await putPage(storage, { slug: "notes/long", markdown_body: body, allowEmptyBody: true });
     const { fn, users } = counting();
     const result = await extractFactsForPage(storage, {
       slug: "notes/long", type: "note", body, sonnetFn: fn, observationDate: null, maxBudgetUsd: 0,

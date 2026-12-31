@@ -594,6 +594,8 @@ async function realRun(
       `${file} (${formatLabel}): ${result.sessions} sessions, ` +
         `${result.parts_written} parts written, ${result.parts_unchanged} unchanged, ` +
         `${result.parts_deleted} stale deleted, ${result.redactions} credentials redacted` +
+        (result.parts_left > 0 ? `, ${result.parts_left} left although the conversation no longer has them: somebody else wrote on them` : "") +
+        (result.sessions_older > 0 ? `, ${result.sessions_older} sessions left to a newer import that ran at the same time` : "") +
         (result.mirror_failures > 0 ? `, ${result.mirror_failures} not yet searchable` : "") +
         (result.mirror_deferred > 0 ? `, ${result.mirror_deferred} left for the cycle to index` : ""),
     );

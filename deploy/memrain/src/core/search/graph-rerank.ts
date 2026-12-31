@@ -25,7 +25,7 @@ import { slugForSourcePath } from "./graph-signals.ts";
 import { resolveSonnetFn, type SonnetFn, type SonnetUsage } from "../llm/sonnet.ts";
 import { resolveFactsModel } from "../llm/sonnet.ts";
 import { sanitizeForPrompt } from "../llm/sanitize.ts";
-import { BudgetTracker, BudgetExhausted } from "../budget.ts";
+import { BudgetTracker, BudgetExhausted, isBudgetRefusal } from "../budget.ts";
 import { callWithTruncationRetry } from "../llm/truncation.ts";
 import { andSourceScope } from "../source-scope.ts";
 
@@ -56,6 +56,8 @@ export interface GraphRerankOptions {
   maxTokens?: number;
   /** Test seam — inject the degree tally instead of querying the links table. */
   degreeFn?: (slugs: string[]) => Promise<Map<string, number>>;
+  /** Told when the spending rules refused the call; it may throw to end the search. */
+  onRefusal?: (refusal: unknown) => void;
 }
 
 /**
@@ -243,7 +245,7 @@ export async function graphRerank(
 
   let order: number[];
   try {
-    const call = await budget.track(() => callWithTruncationRetry(
+    const call = await budget.track(hold, () => callWithTruncationRetry(
       "graph-rerank",
       maxTokens,
       (cap) => sonnetFn({ system: SYSTEM_PROMPT, user, maxTokens: cap, temperature: 0 }),
@@ -258,8 +260,9 @@ export async function graphRerank(
       if (!(e instanceof BudgetExhausted)) throw e;
     }
     order = parseRerankOrder(resp.text, head.length);
-  } catch {
+  } catch (e) {
     budget.release(hold);
+    if (isBudgetRefusal(e)) opts.onRefusal?.(e);
     return hits; // fail-open on any model/network error
   }
 

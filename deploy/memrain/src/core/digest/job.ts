@@ -64,7 +64,7 @@ import {
   TelegramStateError,
 } from "../telegram/store.ts";
 import { digestItemLoops, digestItems, digestView, formatDigest, readDigest, shownLoops, type DigestData, type DigestView } from "./content.ts";
-import { emailDigest, googleChatDigest, slackDigest, teamsDigest, type RenderLinks } from "./render.ts";
+import { emailDigest, fitDigest, googleChatDigest, slackDigest, teamsDigest, type RenderLinks } from "./render.ts";
 import {
   destinationOf, destinationsOf, itemUrl, listUrl, newItemRefs, publicBase, recordDestinationOutcome, syncTelegramDestinations,
   type Destination,
@@ -133,6 +133,8 @@ export interface DigestJobDeps {
   retryDelaysMs?: readonly number[];
   /** Slack, Teams and Google Chat sends: a test passes a fake transport and lookup. */
   chat?: Pick<ChatSendOptions, "transport" | "lookup" | "timeoutMs">;
+  /** What a channel has room for (render.ts): a test passes a smaller room, which no real text reaches. */
+  fit?: typeof fitDigest;
   /** The email transport (core/email/); a test passes a fake. */
   email?: { configured: (env: NodeJS.ProcessEnv) => boolean; send: (engine: Engine, mail: DigestEmail) => Promise<EmailSendResult> };
 }
@@ -392,8 +394,11 @@ async function sendToDestination(
     item: (n) => (refOf.has(n) ? itemUrl(base, refOf.get(n)!) : null),
     list: listUrl(base),
   };
+  // Only what the message has room for was shown, and so asked.
+  const view = dest.type === "email" || dest.type === "telegram" ? built.view : (deps.fit ?? fitDigest)(dest.type, built.view, links);
+  const shown = built.numbered.filter(x => view.lists.some(l => l.items.some(i => i.n === x.n)));
   const delivery: Delivery = {
-    ...d, destinationId: dest.id, items: built.items, loopIds: built.numbered.map(x => x.id), itemRefs: refs,
+    ...d, destinationId: dest.id, items: built.items, loopIds: shown.map(x => x.id), itemRefs: shown.map(x => refOf.get(x.n)!),
   };
   const claim = await claimDelivery(engine, delivery);
   if (claim !== "claimed") return "already";
@@ -404,19 +409,19 @@ async function sendToDestination(
     if (unsubscribe === null) {
       result = { ok: false, code: "public_url_missing", permanent: false, uncertain: false };
     } else {
-      const mail = emailDigest(built.view, links);
+      const mail = emailDigest(view, links);
       const r = await email.send(engine, { to: to!, subject: mail.subject, html: mail.html, text: mail.text, unsubscribeUrl: unsubscribe });
       result = r.ok ? r : { ...r, uncertain: r.code === UNCERTAIN };
     }
   } else {
-    const payload = dest.type === "slack" ? slackDigest(built.view, links)
-      : dest.type === "teams" ? teamsDigest(built.view, links) : googleChatDigest(built.view, links);
+    const payload = dest.type === "slack" ? slackDigest(view, links)
+      : dest.type === "teams" ? teamsDigest(view, links) : googleChatDigest(view, links);
     const code = await sendPayloadToChannel(channel!, payload, { env, ...deps.chat });
     result = code === null ? { ok: true } : { ok: false, code, permanent: permanentChatCode(code), uncertain: uncertainChatCode(code) };
   }
   // Email refusals are counted by the email transport alone (email_bounces); webhook failures here (failing).
   if (result.ok) {
-    await settleSent(engine, delivery, built.asks);
+    await settleSent(engine, delivery, built.asks.filter(id => shown.some(x => x.id === id)));
     await recordDestinationOutcome(engine, dest.id, { ok: true });
     if (dest.type === "email") await recordEmailOutcome(engine, dest.id, { ok: true });
     return "sent";
@@ -472,7 +477,7 @@ export async function runDigestJob(
   const build: BuildDigest = async () => {
     const data = await read();
     if (data === null) return null;
-    const text = formatDigest(data, date, tz);
+    const text = formatDigest(data, date, tz, listUrl(publicBase(env)));
     const shown = visibleItems(digestItemLoops(data), text);
     // The buttons offer only what the person may change; the server checks again on every press.
     const actor = buttons ? await actorFor(engine, memberId) : null;

@@ -26,6 +26,7 @@ import { getTitleBoost, isTitlePhraseMatch } from "../title-match.ts";
 import { isCanonicalQuery } from "../recency-gate.ts";
 import { dedupByDocument, dedupByTextSimilarity, enforceTypeDiversity, getMaxTypeRatio, getNearDupThreshold } from "../dedup.ts";
 import { rerank } from "../two-pass.ts";
+import { isBudgetRefusal } from "../../budget.ts";
 import { bedrockRerank, rerankProvider } from "../bedrock-rerank.ts";
 import { hitPageKey, holdAddressPage, pinRelationalRows, relationalPinMax } from "../relational-pin.ts";
 import { rerankConfident, rerankGateMode } from "../confidence-grade.ts";
@@ -420,7 +421,7 @@ async function weighReranked(window: Hit[], ctx: StageContext): Promise<Hit[]> {
 export async function rerankWindow(
   hits: Hit[],
   ctx: StageContext,
-  rerankFn: (query: string, window: Hit[], onFailure: () => void) => Promise<Hit[]> = (q, w, onFailure) =>
+  rerankFn: (query: string, window: Hit[], onFailure: (error?: unknown) => void) => Promise<Hit[]> = (q, w, onFailure) =>
     rerankProvider() === "bedrock" ? bedrockRerank(q, w, { onFailure }) : rerank(q, w, { onFailure }),
 ): Promise<Hit[]> {
   const gate = ctx.rerankGate;
@@ -440,7 +441,9 @@ export async function rerankWindow(
     : null;
   const window = hits.slice(0, size);
   let failed = false;
-  const answer = await rerankFn(ctx.query, window, () => { failed = true; });
+  let cause: unknown;
+  const answer = await rerankFn(ctx.query, window, (error) => { failed = true; cause = error; });
+  if (isBudgetRefusal(cause)) ctx.onPaidRefusal?.(cause);
   const ordered = failed ? answer : await weighReranked(answer, ctx);
   const pin = pinRelationalRows(ordered, window, gate?.relationalPages ?? new Set(), relationalPinMax());
   ctx.onRerank?.({

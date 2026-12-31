@@ -22,7 +22,7 @@ import type { Storage } from "../storage.ts";
 import { registerHandler } from "./handlers.ts";
 import { UnrecoverableJobError } from "./types.ts";
 import { getPageExact } from "../pages.ts";
-import { mirrorPageVerdict, removePageFromSearch } from "../page-index.ts";
+import { mirrorPageVerdict, removeGonePageFromSearch } from "../page-index.ts";
 import type { IndexFileOptions } from "../indexer.ts";
 
 import { PAGE_MIRROR_JOB_KIND } from "./kinds.ts";
@@ -68,7 +68,7 @@ export function registerPageMirrorHandler(
     // page answers searches until the cycle's orphan sweep. This runs before the
     // abort check: it undoes this attempt's own write, which no re-claim redoes.
     if (!(await getPageExact(storage, slug))) {
-      await removePageFromSearch(storage, slug, page.source_id);
+      await removeGonePageFromSearch(storage, slug);
       ctx.signal?.throwIfAborted();
       return { slug, status: "skipped", reason: "deleted_while_mirroring" };
     }

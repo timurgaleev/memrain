@@ -11,7 +11,7 @@
  */
 import type { Engine } from "../core/engine/interface.ts";
 import { bringBack, isSetAsideKind, listSetAside, setAsideActor } from "../core/loops/set-aside.ts";
-import { CLOSED_CURSOR_RE } from "../core/loops/store.ts";
+import { isLoopCursor } from "../core/loops/store.ts";
 import { readBodyWithCap } from "./body_limit.ts";
 
 const MAX_BODY = 256;
@@ -27,7 +27,7 @@ export async function handleSetAside(req: Request, url: URL, prefix: string, eng
     const kind = url.searchParams.get("kind") ?? "judge";
     const cursor = url.searchParams.get("cursor");
     if (!isSetAsideKind(kind)) return json({ error: "invalid_kind" }, 400);
-    if (cursor !== null && !CLOSED_CURSOR_RE.test(cursor)) return json({ error: "invalid_cursor" }, 400);
+    if (cursor !== null && !isLoopCursor(cursor)) return json({ error: "invalid_cursor" }, 400);
     if (actor === null) return json({ items: [], next_cursor: null });
     return json(await listSetAside(engine, actor, kind, { cursor }));
   }

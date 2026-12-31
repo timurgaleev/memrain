@@ -130,7 +130,7 @@ export async function namedDocuments(
       `WITH passed AS (
          INSERT INTO loop_extract_scans (source_id, page_slug, content_hash, outcome, loops, scanned_at, reader)
          SELECT $1, x.slug, x.hash, 'empty', 0, now(), ${reader} FROM unnest($2::text[], $3::text[]) AS x(slug, hash)
-           JOIN pages p ON p.slug = x.slug AND p.source_id = $1 AND p.content_hash = x.hash AND p.deleted_at IS NULL
+           JOIN pages p ON p.slug = x.slug AND p.source_id = $1 AND p.content_hash = x.hash AND p.deleted_at IS NULL FOR KEY SHARE OF p
          ON CONFLICT (source_id, page_slug) DO UPDATE SET content_hash = EXCLUDED.content_hash, outcome = 'empty', loops = 0, dropped = '{}',
            scanned_at = now(), attempts = 1, reader = EXCLUDED.reader
          RETURNING page_slug)

@@ -3,6 +3,7 @@ import { storageEngines } from "./helpers/storage-engines.ts";
 import { writeDocumentTransaction } from "../src/core/indexer-tx.ts";
 import { dispatchTool, type DispatchOptions } from "../src/mcp/dispatch.ts";
 import { deterministicEmbed, deterministicEmbedQuery } from "./det-embed.ts";
+import { DailyCapRefusal, WalletRefusal } from "../src/core/budget.ts";
 import { estTokens } from "../src/core/search/token-budget.ts";
 
 describe("retrieval diagnostics and budget candidates", () => {
@@ -45,6 +46,30 @@ describe("retrieval diagnostics and budget candidates", () => {
       }
     });
   }
+
+  // Value: protects=a person whose limit is reached still finds pages by their words and reads why there are fewer;
+  // fails_when=the refusal comes back as an error, or an app that may read one source gets no sentence.
+  it("over the daily limit every search tool answers by words and says so", async () => {
+    const oneSource = { authInfo: { token: "test", clientId: "reader", scopes: ["read"], allowedSources: ["default"], isPublic: false } };
+    const over = (scope: "limit" | "ledger") => async (): Promise<number[]> => {
+      throw scope === "limit" ? new DailyCapRefusal("brain", "exhausted", "wait") : new WalletRefusal("accounting", "search", "no ledger", "retry");
+    };
+    const limit = "Today's limit for paid searches is reached, so only word matches are shown.";
+    // Words of its own, and the healthy calls last: a healthy answer is cached for the words and needs no paid call.
+    const q = "garden planning";
+    const tools = [["search", { q }], ["query", { q }], ["query", { q, refine: "subject" }]] as const;
+    for (const [name, args] of tools) {
+      for (const who of [{}, oneSource]) {
+        const found = await call(name, args, { ...who, embedQuery: over("limit") });
+        expect(found.hits.length).toBeGreaterThan(0);
+        expect(found.search_notice).toBe(limit);
+        expect((await call(name, args, { ...who, embedQuery: over("ledger") })).search_notice).toStartWith("Memrain could not check today's spending");
+      }
+    }
+    for (const [name, args] of tools) expect((await call(name, args)).search_notice).toBeUndefined();
+    const none = await call("search", { q: "zzqx", since: "2999-01-01" }, { embedQuery: over("limit") });
+    expect(none).toMatchObject({ hits: [], search_notice: limit, hint: { reasons: ["spend_limit_reached"], try: [limit] } });
+  });
 
   it("a budget without k can return more than twenty hits; explicit k and default width stay unchanged", async () => {
     const clock = spyOn(Date, "now").mockReturnValue(Date.now());

@@ -227,7 +227,7 @@ export async function classifyFact(
       user: buildClassifierUser(newFact, candidates),
       maxTokens: WORST_CASE_USAGE.outputTokens,
     });
-    const resp = await (budget ? budget.track(classify) : classify());
+    const resp = await (budget && hold ? budget.track(hold, classify) : classify());
     // Price the call we just made; an exhausted budget still keeps THIS verdict
     // (already paid for) — the caller's next fact will find no room and fall back.
     if (budget && hold) {

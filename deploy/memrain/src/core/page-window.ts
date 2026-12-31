@@ -144,15 +144,10 @@ export function headingList(body: string): string[] {
   return headingOffsets(body).headings.map((h) => h.text);
 }
 
-export function pageBodyWindow(body: string, options: PageWindowOptions = {}) {
-  const totalBytes = Buffer.byteLength(body, "utf8");
-  if (options.offset === undefined && options.maxBytes === undefined && totalBytes <= PAGE_BODY_MAX_BYTES) return null;
-  const offset = options.offset ?? 0;
-  const maxBytes = options.maxBytes ?? PAGE_BODY_MAX_BYTES;
-  if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(maxBytes) || maxBytes < 4 || maxBytes > PAGE_BODY_MAX_BYTES) {
-    throw new RangeError("page window requires a non-negative byte offset and maxBytes between 4 and 262144");
-  }
+/** The text from byte `offset`, at most `maxBytes` of it, never cut inside a character. */
+export function bodySlice(body: string, offset: number, maxBytes: number) {
   const bytes = Buffer.from(body, "utf8");
+  const totalBytes = bytes.length;
   let start = Math.min(offset, totalBytes);
   while (start < totalBytes && (bytes[start]! & 0xc0) === 0x80) start++;
   let end = Math.min(start + maxBytes, totalBytes);
@@ -163,6 +158,19 @@ export function pageBodyWindow(body: string, options: PageWindowOptions = {}) {
     offset: start,
     total_bytes: totalBytes,
     next_offset: end < totalBytes ? end : null,
+  };
+}
+
+export function pageBodyWindow(body: string, options: PageWindowOptions = {}) {
+  const totalBytes = Buffer.byteLength(body, "utf8");
+  if (options.offset === undefined && options.maxBytes === undefined && totalBytes <= PAGE_BODY_MAX_BYTES) return null;
+  const offset = options.offset ?? 0;
+  const maxBytes = options.maxBytes ?? PAGE_BODY_MAX_BYTES;
+  if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(maxBytes) || maxBytes < 4 || maxBytes > PAGE_BODY_MAX_BYTES) {
+    throw new RangeError("page window requires a non-negative byte offset and maxBytes between 4 and 262144");
+  }
+  return {
+    ...bodySlice(body, offset, maxBytes),
     ...headingOffsets(body),
     notice: "This is a page body window. Use page_edit or page_append for changes; do not send an excerpt to page_put.",
   };

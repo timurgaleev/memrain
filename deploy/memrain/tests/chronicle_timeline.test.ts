@@ -111,6 +111,44 @@ describe("getLastSeen", () => {
     expect(alice.last_date).toBe("2026-01-15");
   });
 
+  it("matches a whole name, never the beginning of a longer one", async () => {
+    await putPage(storage, { slug: "meetings/names", type: "meeting", markdown_body: "x".repeat(120), compiled_truth: {} });
+    await runChronicleExtract(storage, {
+      slug: "meetings/names",
+      judge: async () => ({
+        events: [
+          { when: "2026-01-10", who: ["[[people/anna|Anna]]"], what: "Anna", kind: "meeting" },
+          { when: "2026-01-12", who: ["people/anna-berger", "[[people/anna-berger|Anna Berger]]"], what: "Berger", kind: "meeting" },
+        ],
+      }),
+    });
+    const seen = async (entity: string) => (await getLastSeen(storage, entity, SCOPE)).last_date;
+    expect(await seen("people/anna")).toBe("2026-01-10");
+    expect(await seen("people/anna-berger")).toBe("2026-01-12");
+    expect(await seen("Anna")).toBe("2026-01-10");
+    expect(await seen("people/ann_")).toBeNull();
+  });
+
+  it("takes a name apart only inside a link", async () => {
+    await putPage(storage, { slug: "meetings/bars", type: "meeting", markdown_body: "x".repeat(120), compiled_truth: {} });
+    await runChronicleExtract(storage, {
+      slug: "meetings/bars",
+      judge: async () => ({
+        events: [
+          { when: "2026-01-10", who: ["[[people/anna|Anna]]"], what: "Anna", kind: "meeting" },
+          { when: "2026-01-12", who: ["Anna|On call"], what: "On call", kind: "meeting" },
+          { when: "2026-01-13", who: ["Team [[people/bob]] and [[people/cid|Cid]]"], what: "Team", kind: "meeting" },
+        ],
+      }),
+    });
+    const seen = async (entity: string) => (await getLastSeen(storage, entity, SCOPE)).last_date;
+    expect(await seen("Anna")).toBe("2026-01-10");
+    expect(await seen("people/anna")).toBe("2026-01-10");
+    expect(await seen("Anna|On call")).toBe("2026-01-12");
+    expect(await seen("On call")).toBeNull();
+    for (const name of ["people/bob", "people/cid", "Cid"]) expect(await seen(name)).toBe("2026-01-13");
+  });
+
   it("returns nulls for an unseen entity", async () => {
     await seed();
     const ghost = await getLastSeen(storage, "people/ghost", SCOPE);

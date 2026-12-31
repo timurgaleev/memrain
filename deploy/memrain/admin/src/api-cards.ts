@@ -36,8 +36,13 @@ export interface BatchLaneReport {
   model: string;
   rate: number;
   min_records: number;
+  /** An example: what the smallest batch of full windows in plain English sets aside. */
   min_batch_usd: number | null;
   open_jobs: number;
+  /** Pages of ended batches that came back without an answer, and what is still set aside for them today. */
+  waiting: { requests: number; usd: number };
+  /** Batches Bedrock calls finished whose answers did not come within a day; `max_usd` at the prices they were sent at. */
+  missing: Array<{ id: string; requests: number; max_usd: number; since: string }>;
   blockers: Array<{ code: string; text: string }>;
 }
 
@@ -65,4 +70,5 @@ export const cardsApi = {
   rerank: (signal?: AbortSignal) => call<RerankReport>("/admin/api/rerank", get(signal)),
   testRerank: (choice: RerankChoice) => call<RerankTest>("/admin/api/rerank/test", post({ choice })),
   batchLane: (signal?: AbortSignal) => call<BatchLaneReport>("/admin/api/batch-lane", get(signal)),
+  resendBatch: (id: string) => call<{ ok: true; collected: boolean }>("/admin/api/batch-lane/resend", post({ id })),
 };

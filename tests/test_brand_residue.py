@@ -34,8 +34,8 @@ ZERO_HIT_GLOBS = ("README.md", "llms.txt", "docs/assets/*.svg", ".github/**", "t
 
 # The legacy env prefix is read only by the env shim, the runtime_config
 # overlay, the settings view and write path, safe boot, the brand constants,
-# the `config` command (both spellings of a key) and `doctor` (legacy-name
-# warnings). Applied migrations are immutable text.
+# the `config` command (both spellings of a key), `doctor` (legacy-name
+# warnings) and the undo of migrations 278 and 279 (either spelling stops it). Applied migrations are immutable text.
 LEGACY_ENV_FILES = {
     f"{SRC}/core/env-compat.ts",
     f"{SRC}/core/runtime-config.ts",
@@ -45,6 +45,8 @@ LEGACY_ENV_FILES = {
     f"{SRC}/core/brand.ts",
     f"{SRC}/commands/config.ts",
     f"{SRC}/commands/doctor.ts",
+    f"{SRC}/commands/apply-migrations.ts",
+    f"{SRC}/core/migrations-down/278_telegram_reading_choice.down.sql",
     f"{SRC}/core/migrations-down/279_fireflies_reading_choice.down.sql",
 }
 MIGRATIONS_GLOB = f"{SRC}/core/migrations/*.sql"

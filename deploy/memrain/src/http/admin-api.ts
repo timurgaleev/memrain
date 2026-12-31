@@ -13,7 +13,7 @@
  */
 import { countPagesByType } from "../core/pages.ts";
 import { eligibleFactSql, factSubjects } from "../core/bounded-read.ts";
-import { KEY_SHOWN_SQL, keyLabel, keyLabelSql, renameKey } from "../core/key-name.ts";
+import { KEY_SHOWN_SQL, keyLabel, keyLabelSql, renameKey, revokeKey } from "../core/key-name.ts";
 import { buildValueCard } from "../core/actions/value-card.ts";
 import { callerIsOwner, readBrainAccess, type BrainAccess } from "../core/caller-access.ts";
 import { effectiveReadSourceIds, effectiveTakesHolders } from "../core/auth-info.ts";
@@ -60,6 +60,8 @@ import { isTrustTier } from "../core/trust-tier.ts";
 import { normalizeScopesInput } from "../core/scope.ts";
 import { isSameOriginPost } from "./same-origin.ts";
 import { handleAdminTool } from "./admin-tool.ts";
+import { handleFactForget, isForgetPath } from "./fact-forget.ts";
+import { pageDownload } from "./page-download.ts";
 import { defaultConnectorDeps, handleAdminConnectors } from "./admin-connectors.ts";
 import { handleAdminNotifications } from "./admin-notifications.ts";
 import { handleAdminDigest } from "./digest-routes.ts";
@@ -69,6 +71,7 @@ import { classifyJobError } from "../core/jobs/error-classify.ts";
 import { VOICENOTES_WEBHOOK_JOB_KIND, voicenotesErrorCode } from "../core/webhooks/voicenotes-job.ts";
 import { handleAdminTelegram } from "./admin-telegram.ts";
 import { handleAdminEmail } from "./admin-email.ts";
+import { handlePromises } from "./promises.ts";
 import { handleSetAside } from "./set-aside.ts";
 import { promiseCounts } from "../core/loops/counts.ts";
 import { handleAdminEval } from "./admin-eval.ts";
@@ -465,6 +468,13 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
     });
   }
 
+  if (p === "/admin/api/pages/download") return pageDownload(req, deps.storage, () => deps.requireAdmin(req));
+
+  const factPath = p.startsWith("/admin/api/facts/") ? p.slice("/admin/api/facts".length) : null;
+  if (factPath !== null && isForgetPath(factPath)) {
+    return handleFactForget(req, url, factPath, deps.storage).catch((e: unknown) => serverError("forget", e));
+  }
+
   if (p === "/admin/api/connectors" || p.startsWith("/admin/api/connectors/")) {
     const r = await handleAdminConnectors(req, url, {
       ...defaultConnectorDeps(deps.storage, deps.publicUrl, deps.adminSessionId ?? (() => null)),
@@ -552,6 +562,11 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
 
   if (p.startsWith("/admin/api/loops/set-aside")) {
     const r = await handleSetAside(req, url, "/admin/api/loops/set-aside", engine).catch((e: unknown) => serverError("set-aside", e));
+    if (r) return r;
+  }
+
+  if (p.startsWith("/admin/api/loops/promises")) {
+    const r = await handlePromises(req, url, "/admin/api/loops/promises", engine).catch((e: unknown) => serverError("promises", e));
     if (r) return r;
   }
 
@@ -833,22 +848,22 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
     }
   }
 
-  // POST /admin/api/api-keys/revoke — soft-revoke a PAT by name (= `auth revoke`).
+  // POST /admin/api/api-keys/revoke {name, id?} — soft-revoke a PAT (= `auth revoke`); `id` says which when old keys share a name.
   if (p === "/admin/api/api-keys/revoke" && req.method === "POST") {
-    let body: { name?: unknown };
+    let body: { name?: unknown; id?: unknown };
     try {
       body = (await req.json()) as typeof body;
     } catch {
       return badRequest("invalid JSON body");
     }
     if (typeof body.name !== "string" || body.name.length === 0) return badRequest("name required");
+    if (body.id !== undefined && typeof body.id !== "string") return badRequest("id must be a string");
     try {
-      const r = await engine.query<{ id: number }>(
-        `UPDATE access_tokens SET revoked_at = now()
-          WHERE name = $1 AND revoked_at IS NULL RETURNING id`,
-        [body.name],
-      );
-      if (r.rows.length === 0) {
+      const r = await revokeKey(engine, { name: body.name, ...(body.id === undefined ? {} : { id: body.id }) }, { actor: "admin", via: "panel" });
+      if (r === "name_not_unique") {
+        return Response.json({ error: r, message: `Several keys are named "${body.name}". Reload the page and revoke the one you mean.` }, { status: 409 });
+      }
+      if (r === "not_found") {
         return Response.json({ error: `no active token named "${body.name}"` }, { status: 404 });
       }
       return Response.json({ ok: true, revoked: true, name: body.name });
@@ -857,19 +872,24 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
     }
   }
 
-  // POST /admin/api/api-keys/rename — the name shown for a key; `name` still identifies it.
+  // POST /admin/api/api-keys/rename {name, id?, label} — the name shown for a key; `name` still identifies it.
   if (p === "/admin/api/api-keys/rename" && req.method === "POST") {
-    let body: { name?: unknown; label?: unknown } | null;
+    let body: { name?: unknown; id?: unknown; label?: unknown } | null;
     try {
       body = (await req.json()) as typeof body;
     } catch {
       return badRequest("invalid JSON body");
     }
     if (typeof body?.name !== "string" || body.name.length === 0) return badRequest("name required");
+    if (body.id !== undefined && typeof body.id !== "string") return badRequest("id must be a string");
     const label = keyLabel(body.label);
     if (label === null) return badRequest("label must be 1 to 100 characters");
     try {
-      if (!(await renameKey(engine, body.name, label))) {
+      const r = await renameKey(engine, { name: body.name, ...(body.id === undefined ? {} : { id: body.id }) }, label);
+      if (r === "name_not_unique") {
+        return Response.json({ error: r, message: `Several keys are named "${body.name}". Reload the page and rename the one you mean.` }, { status: 409 });
+      }
+      if (r === "not_found") {
         return Response.json({ error: `no active token named "${body.name}"` }, { status: 404 });
       }
       return Response.json({ ok: true, name: body.name, label });
@@ -1545,6 +1565,7 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
                               AND created_at >= date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'), 0) AS spent_cents_today,
                 COALESCE((SELECT SUM(estimated_cents) FROM mcp_spend_reservations
                             WHERE client_id = c.client_id AND status = 'pending'
+                              AND created_at >= date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
                               AND expires_at > now()), 0) AS pending_cents
            FROM oauth_clients c
           WHERE c.deleted_at IS NULL

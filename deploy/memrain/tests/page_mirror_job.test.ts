@@ -14,8 +14,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Storage } from "../src/core/storage.ts";
 import { dispatchTool } from "../src/mcp/dispatch.ts";
-import { deletePage, putPage, renamePage, restorePage } from "../src/core/pages.ts";
-import { mirrorPage, mirrorPageVerdict, reconcilePageMirrors } from "../src/core/page-index.ts";
+import { deletePage, getPageExact, putPage, renamePage, restorePage } from "../src/core/pages.ts";
+import { mirrorPage, mirrorPageVerdict, reconcilePageMirrors, removeGonePageFromSearch } from "../src/core/page-index.ts";
 import { Queue } from "../src/core/jobs/queue.ts";
 import { Worker } from "../src/core/jobs/worker.ts";
 import { _resetHandlersForTesting, getHandler } from "../src/core/jobs/handlers.ts";
@@ -259,6 +259,53 @@ describe("the page_mirror job acts for one write", () => {
     const job = await new Queue(storage.engine()).get("page_mirror:test:racing");
     expect(job?.result).toMatchObject({ status: "skipped", reason: "deleted_while_mirroring" });
     expect(await mirror("page://notes/racing")).toBeNull();
+  });
+
+  // Value: protects=a note saved at the address of a page deleted a moment ago can be found; fails_when=the
+  // clean-up after a deletion runs without asking again; why_new=the deletion and the clean-up are two steps; seam=none
+  it("keeps a page saved again between its deletion and the clean-up", async () => {
+    const slug = "notes/again";
+    await putPage(storage, { slug, markdown_body: body("storks") });
+    await mirrorPageVerdict(storage, (await getPageExact(storage, slug))!, { remote: false, embedFn });
+    await removeGonePageFromSearch(storage, slug);
+    expect(await mirror(`page://${slug}`)).not.toBeNull();
+    await deletePage(storage, slug);
+    await removeGonePageFromSearch(storage, slug);
+    expect(await mirror(`page://${slug}`)).toBeNull();
+  });
+
+  // Value: protects=a live page whose search path is the older path of the deleted one; fails_when=the clean-up goes by the
+  // path alone and takes another source's page, or one of the same source, out of search; seam=none
+  it("takes only the deleted page's own documents out of search", async () => {
+    const e = storage.engine();
+    for (const id of ["work", "docs"]) await e.query(`INSERT INTO sources (id, kind, path_prefix) VALUES ($1, 'other', $2)`, [id, `/${id}`]);
+    const save = async (slug: string, source: string, word: string) => {
+      await putPage(storage, { slug, markdown_body: body(word), source_id: source });
+      await mirrorPageVerdict(storage, (await getPageExact(storage, slug))!, { remote: false, embedFn });
+    };
+    // One deleted page of another source, one of the same.
+    for (const [live, gone, source] of [["notes/one", "work/notes/one", "docs"], ["notes/two", "work/notes/two", "work"]] as const) {
+      await save(live, "work", "herons");
+      await save(gone, source, "geese");
+      expect(await mirror(`page://${source}/${gone}`)).not.toBeNull();
+      const r = await dispatchTool(storage, { name: "page_delete", arguments: { slug: gone } });
+      expect(r.isError ?? false).toBe(false);
+      expect(await getPageExact(storage, gone)).toBeNull();
+      expect((await mirror(`page://work/${live}`))?.content).toContain("herons");
+      expect(await mirror(`page://${source}/${gone}`)).toBeNull();
+    }
+    // A page that is renamed leaves the other one alone as well.
+    await save("notes/three", "work", "herons");
+    await save("work/notes/three", "work", "geese");
+    await renamePage(storage, "work/notes/three", "notes/moved", { source_id: "work", manual: true });
+    expect((await mirror("page://work/notes/three"))?.content).toContain("herons");
+    expect(await mirror("page://work/work/notes/three")).toBeNull();
+    // An older path of a page's own is cleared with it.
+    await save("notes/old", "work", "swans");
+    await e.query(`UPDATE documents SET source_path = 'page://notes/old' WHERE source_path = 'page://work/notes/old'`);
+    await deletePage(storage, "notes/old");
+    await removeGonePageFromSearch(storage, "notes/old");
+    expect(await mirror("page://notes/old")).toBeNull();
   });
 
   it("records one failure row for a failing page, not one per retry", async () => {

@@ -390,7 +390,7 @@ function printUsage(): void {
   console.log("                               expires (default 1h, max 7d); every lookup leaves a receipt (prints once)");
   console.log("  auth receipts [<name>] [--since 7d] [--limit N]   what worker tokens looked up: tool and page slugs, no query text");
   console.log("  auth list                    JSON list of personal access tokens (no hashes)");
-  console.log("  auth revoke <name>           soft-revoke a personal access token");
+  console.log("  auth revoke <name> [--id <id>]  soft-revoke a personal access token; the id tells keys of one name apart");
   console.log("  auth permissions <name> set-takes-holders a,b");
   console.log("                               replace the token's takes-visibility allow-list");
   console.log("  auth test <url> --token <token>");

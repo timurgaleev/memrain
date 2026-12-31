@@ -6,8 +6,12 @@
  */
 import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import { randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import { registerSource } from "../src/core/sources.ts";
+import { addFolderSource, recordFolderScan } from "../src/core/folder-source.ts";
 import { pauseDaemon } from "../src/core/daemons/controls.ts";
 import { accountRunRecipeId, recordAccountRun } from "../src/core/connectors/account-status.ts";
 import type { SyncStopReason } from "../src/core/connectors/sync-engine.ts";
@@ -412,6 +416,63 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         expect(await said(["onedrive", "sharepoint"])).toBe("OneDrive and SharePoint sync works again");
       } finally { await db.close(); }
     });
+  });
+
+  // Value: protects=a folder on the server that cannot be read, or lost many files at once, being told once and
+  // closing by itself; fails_when=every failed scan starts the six hours again, a held deletion is silent, one alert
+  // hides the other, or a folder nobody syncs alerts.
+  it("folder_stopped opens after six hours offline or on a held mass deletion, and closes when the folder is back", async () => {
+    const db = await open();
+    const e = db.storage.engine();
+    const root = mkdtempSync(join(tmpdir(), "memrain-alert-folder-"));
+    try {
+      const env: NodeJS.ProcessEnv = { ...BASE, MEMRAIN_DAEMONS: "1", MEMRAIN_QUIET_HOURS: "off" };
+      await addFolderSource(e, { root, id: "team-drive" });
+      const scan = (status: "online" | "offline", held = 0) => recordFolderScan(e, "team-drive", status, status === "offline" ? "gone" : null, { status, deletions_held: held });
+      const after = (hours: number) => minutes(new Date(), hours * 60);
+      const refs = async () => (await openOf(e, "folder_stopped")).map((n) => n.ref);
+      const say = (ref: string, event: "alert" | "recovery", now = new Date()) => notificationSentence(e, { kind: "folder_stopped", ref }, event, { now, env });
+
+      await scan("offline");
+      const since = (hours: number) => e.query(`UPDATE folder_sources SET last_result = jsonb_set(last_result, '{offline_since}', to_jsonb((now() - $1::int * interval '1 hour')::text))`, [hours]);
+      await since(7);
+      await syncNotifications(e, { env });
+      expect(await refs()).toEqual([]); // nothing reads this folder on a schedule
+      await e.query(`INSERT INTO daemon_controls (daemon, source_id, enabled) VALUES ('folder_sync', '*', true)`);
+      await since(5);
+      await syncNotifications(e, { now: after(2), env });
+      expect(await refs()).toEqual([]); // no scan since: nobody knows whether it is still away
+      await since(7);
+      await scan("offline"); // the next scan does not start the hours again
+      await syncNotifications(e, { env: { ...env, MEMRAIN_ALERT_FOLDER_STOPPED: "0" } });
+      expect(await refs()).toEqual([]);
+      await syncNotifications(e, { env });
+      await scan("offline");
+      expect((await syncNotifications(e, { now: after(1), env })).opened).toBe(0);
+      expect(await refs()).toEqual(["offline:team-drive"]);
+      expect(await say("offline:team-drive", "alert")).toBe("Folder team-drive on the server has not been readable for 7 hours");
+
+      // Back, with most of its files gone: the one closes, the other opens at once.
+      await scan("online", 60);
+      await syncNotifications(e, { now: after(3), env });
+      expect(await refs()).toEqual(["held:team-drive"]);
+      expect(await say("offline:team-drive", "recovery")).toBe("Folder team-drive can be read again");
+      expect(await say("held:team-drive", "alert")).toBe("60 files are gone from folder team-drive; Memrain kept their pages");
+      // Offline again, the files are still an open question.
+      await scan("offline");
+      await syncNotifications(e, { now: after(3), env });
+      expect(await refs()).toEqual(["held:team-drive"]);
+      await scan("online");
+      await syncNotifications(e, { now: after(4), env });
+      expect(await refs()).toEqual([]);
+      expect(await say("held:team-drive", "recovery")).toBe("The missing files of folder team-drive were dealt with");
+      await scan("offline");
+      await syncNotifications(e, { now: after(1), env });
+      expect(await refs()).toEqual([]); // the hours start again
+    } finally {
+      await db.close();
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   // Value: protects=the minimum open time holding a flapping alert open; fails_when=a check that recovers a minute

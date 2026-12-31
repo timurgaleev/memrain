@@ -40,6 +40,13 @@ function show(p: Omit<VersionPrunePlan, "rows">, rule: string, applied: boolean)
   const verb = applied ? "deleted" : "would delete";
   console.log(`${verb} ${p.totals.versions} version(s), ${p.totals.bytes} bytes, from ${p.totals.pages} page(s)`);
   for (const page of p.pages) console.log(`  ${page.slug}: ${page.versions} version(s), ${page.bytes} bytes`);
+  if (p.left_out !== null) {
+    const days = Math.floor((Date.now() - new Date(p.left_out.oldest_at).getTime()) / 86_400_000);
+    console.log(`${p.left_out.pages} page(s) left out: ${p.left_out.jobs} sent text(s) wait for them, the oldest for ${days < 1 ? "less than a day" : `${days} day(s)`} (${p.left_out.oldest_job})`);
+    console.log(`  see them: ${p.left_out.list}`);
+    console.log(`  see the oldest: ${p.left_out.show}`);
+    console.log(`  give one up: ${p.left_out.cancel}; its text is then not written, unless it was saved already`);
+  }
   if (applied) return;
   console.log(`plan_hash ${p.plan_hash}`);
   if (p.totals.versions > 0) {

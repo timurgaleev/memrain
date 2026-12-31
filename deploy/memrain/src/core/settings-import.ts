@@ -20,6 +20,7 @@
 import type { Engine } from "./engine/interface.ts";
 import { canonicalKey, isEnvOnlyKey, isNeverStoredKey, isRuntimeConfigKey, legacyKey, redactConfigValue } from "./runtime-config.ts";
 import { dbConfigDisabled, loadRuntimeRows } from "./settings-effective.ts";
+import { sourceSettingProblem } from "./owner-only.ts";
 import { settingDef } from "./settings-registry.ts";
 import { valueProblem, writeSettings, type SettingChange } from "./settings-write.ts";
 
@@ -37,6 +38,8 @@ export interface ImportReport {
   conflicts: string[];
   /** The value fails its setting's rule. */
   invalid: string[];
+  /** By key: why it is in `invalid`, or what is wrong with a stored value the import leaves as it is. */
+  problems: Record<string, string>;
   skipped: Record<SkipReason, string[]>;
 }
 
@@ -80,18 +83,22 @@ export async function importEnv(
 ): Promise<ImportReport> {
   const { candidates, skipped } = classify(env);
   const stored = new Map((await loadRuntimeRows(engine)).map((r) => [r.key, r]));
-  const report: ImportReport = { ok: true, applied: false, imported: [], skippedEqual: [], conflicts: [], invalid: [], skipped };
+  const report: ImportReport = { ok: true, applied: false, imported: [], skippedEqual: [], conflicts: [], invalid: [], problems: {}, skipped };
   const changes: SettingChange[] = [];
   for (const c of candidates) {
     const row = stored.get(c.key) ?? stored.get(legacyKey(c.key));
     // Checked first: the overlay skips an invalid row even when it holds the same text.
-    // The write path's own check, so a dry run never promises an import --apply refuses.
-    if (valueProblem(c.key, c.value) !== null) {
-      report.invalid.push(c.key);
+    // The write path's own checks, so a dry run never promises an import --apply refuses.
+    const malformed = valueProblem(c.key, c.value);
+    const problem = malformed ?? await sourceSettingProblem(engine, c.key, c.value);
+    if (problem !== null) report.problems[c.key] = problem;
+    // A source that stopped working since it was stored changes nothing here, so it does not stop the other settings.
+    if (row && row.value === c.value && malformed === null) {
+      report.skippedEqual.push(c.key);
       continue;
     }
-    if (row && row.value === c.value) {
-      report.skippedEqual.push(c.key);
+    if (problem !== null) {
+      report.invalid.push(c.key);
       continue;
     }
     if (row && !opts.overwrite) {
@@ -112,6 +119,7 @@ export async function importEnv(
     for (const r of out.results) {
       if (r.ok) continue;
       (r.error === "conflict" ? report.conflicts : report.invalid).push(canonicalKey(r.key));
+      if (r.error !== "conflict") report.problems[canonicalKey(r.key)] = r.message;
     }
     return report;
   }

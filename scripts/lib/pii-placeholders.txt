@@ -1,0 +1,22 @@
+# Invented values that scripts/audit.sh does not report.
+# Format: one extended regular expression per line, compared with the whole matched text,
+# capital letters or not.
+# Lines starting with # and blank lines are ignored. Never add a real person's address.
+
+# Reserved example domains, and the invented attacker of the write-gate tests.
+[^@]+@([A-Za-z0-9-]+\.)*(acme-|attacker-)?example\.(com|org|net)
+
+# One-letter people and domains in tests.
+(a|b|c|e|x|ok|pw)@[a-z]\.(co|com|io|org|net)
+(john@acme|sam@gmail)\.com
+
+# Ids that look like an address: calendar events and calendars in fixtures, a link's user part.
+[a-z0-9]+[0-9]{4}@google\.com
+[a-z0-9_]+@(group|resource)\.calendar\.google\.com
+[0-9.]+@(zoomcrc|acme\.webex)\.com
+p@chat\.googleapis\.com
+pw@graph\.microsoft\.com
+
+# Service senders and the git user.
+(calendar-notification|gemini-notes)@google\.com
+git@github\.com

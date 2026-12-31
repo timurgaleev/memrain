@@ -1,6 +1,7 @@
 // Who can read what, in words: the one sentence for a source, and the names
 // every place shows instead of ids. No DOM, so the root test runner can load it.
-import type { CollectionsOverview, CollectionView, CredentialReadsView, FreeReader, ReaderChangeRef } from "../api-collections.ts";
+import type { AccessDiff, CollectionsOverview, CollectionView, CredentialReadsView, FreeReader, ReaderChangeRef } from "../api-collections.ts";
+import { asRead, tellApart } from "./labels.ts";
 
 /** `member:id`, `source:id` and `token|client|enrollment:id`, each with the name shown for it; the panel's own user is "You". */
 export type Names = ReadonlyMap<string, string>;
@@ -19,14 +20,15 @@ function personalSourceName(id: string, holder: string, whose: string): string {
 }
 
 /** A source nobody named yet reads as words made from its id. */
-const sourceName = (id: string) => id === "default" ? "Main notes" : asWords(id);
+export const sourceName = (id: string) => id === "default" ? "Main notes" : asWords(id);
 
 export function accessNames(view: CollectionsOverview | null): Names {
   const names = new Map<string, string>();
   if (view === null || !view.known) return names;
   for (const m of view.members) names.set(`member:${m.id}`, m.display_name || m.id);
   if (view.owner !== null) names.set(`member:${view.owner}`, YOU);
-  for (const c of view.credentials) names.set(`${c.kind}:${c.id}`, c.name);
+  // A key of two people is listed once for each, and each can carry a name of its own.
+  for (const c of view.credentials) names.set(`${c.kind}:${c.id}`, c.name).set(appKey(c), c.name);
   for (const s of view.sources) names.set(`source:${s.id}`, sourceName(s.id));
   for (const c of view.collections) {
     if (c.personal_member_id === null) continue;
@@ -50,20 +52,52 @@ export function collectionName(c: Pick<CollectionView, "display_name" | "persona
 /** Who a change is about: an app, or the Ask page reading as somebody. */
 export function readerName(r: ReaderChangeRef, names: Names): string {
   if (r.kind === "member") return isYours(names, r.id) ? "Ask" : `${nameOf(names, "member", r.id)}, in Memrain itself,`;
-  const app = names.get(`${r.kind}:${r.id}`) ?? r.id;
+  const app = names.get(appKey(r)) ?? names.get(`${r.kind}:${r.id}`) ?? r.id;
   return isYours(names, r.member) ? app : `${app} (${whoseOf(names, r.member!)} app)`;
 }
 
 type AppRef = Pick<FreeReader, "kind" | "id" | "name" | "member">;
 /** Two keys can share a name: the holder is part of which one it is. */
-const appKey = (a: AppRef) => `${a.kind}:${a.id}:${a.member ?? ""}`;
+const appKey = (a: Omit<AppRef, "name" | "kind"> & { kind: string }) => `${a.kind}:${a.id}:${a.member ?? ""}`;
+
+const SHARED_KEY = "the shared access key";
 
 /** Each app once, with whose it is where the name alone would not tell it from another of `among`. */
 export function appNames(apps: readonly AppRef[], names: Names, among: readonly AppRef[] = apps): string[] {
   const once = [...new Map(apps.map((a) => [appKey(a), a])).values()];
-  return once.map((a) => a.kind === "bearer" ? "the shared access key"
-    : !isYours(names, a.member) && among.some((b) => b.name === a.name && appKey(b) !== appKey(a)) ? `${a.name} (${whoseOf(names, a.member!)} app)` : a.name);
+  return once.map((a) => a.kind === "bearer" ? SHARED_KEY
+    : !isYours(names, a.member) && among.some((b) => asRead(b.name) === asRead(a.name) && appKey(b) !== appKey(a)) ? `${a.name} (${whoseOf(names, a.member!)} app)` : a.name);
 }
+
+/** One app by name, with whose it is where another person's app has the same name. */
+export const appName = (app: AppRef, view: CollectionsOverview, names: Names): string => appNames([app], names, view.credentials)[0]!;
+
+/**
+ * Two apps of one person can share a name, and then every list, question and answer would name either of them: each
+ * such app also carries the end of its id (labels.ts tellApart), the same part the Apps page shows.
+ */
+export function tellAppsApart(view: CollectionsOverview): CollectionsOverview {
+  if (!view.known) return view;
+  const names = accessNames(view);
+  const row = (app: AppRef) => ({ id: appKey(app), app });
+  const apps = [...view.credentials, ...view.collections.flatMap((c) => c.readers), ...view.sources.flatMap((s) => s.also)].map(row);
+  // A key is known by its whole name in the log; where two people's keys share that too, only the holder's own id is left to tell.
+  const part = ({ app }: { app: AppRef }, length: number) => (app.kind !== "token" ? app.id.slice(-length) : length > 6 && app.member !== null ? `${app.id}, ${app.member}` : app.id);
+  // As readerName writes it: whose app it is is part of what a person reads, and two people can have one name.
+  const inFull = (r: { app: AppRef }, label: string) => (r.app.kind === "bearer" || isYours(names, r.app.member) ? label : `${label} (${whoseOf(names, r.app.member!)} app)`);
+  const label = tellApart(apps, (r) => (r.app.kind === "bearer" ? SHARED_KEY : r.app.name), part, inFull);
+  // The shared key is told apart by its name in the log, which is its id here.
+  const named = <T extends AppRef>(a: T): T => (a.kind === "bearer" ? a : { ...a, name: label(row(a)) });
+  return {
+    ...view,
+    credentials: view.credentials.map(named),
+    collections: view.collections.map((c) => ({ ...c, readers: c.readers.map(named) })),
+    sources: view.sources.map((s) => ({ ...s, also: s.also.map(named) })),
+  };
+}
+
+/** What a saved change did, and where the missing part is done when it opened nothing. */
+export interface Said { text: string; link?: { href: string; label: string } }
 
 const NAMED = 3;
 /** "A, B and C"; a long list names three and counts the rest. */
@@ -73,6 +107,21 @@ export function listed(items: readonly string[], more = "more"): string {
 }
 
 const count = (n: number, one: string) => `${n} ${n === 1 ? one : `${one}s`}`;
+
+/**
+ * What ticking an app did, by the server's own answer: a saved tick opens nothing for an app that is not set up, or
+ * for a collection with nothing in it.
+ */
+export function grantSaid(c: CollectionView, app: CredentialReadsView, name: string, diff: AccessDiff): Said {
+  if (diff.gain.some((r) => r.kind === app.kind && r.id === app.id && r.sources.length > 0)) return { text: `${name} can read ${c.display_name} now.` };
+  if (app.mode === null) {
+    return { text: `Saved. ${name} still reads nothing: it is not set up yet. Choose what it can see under Permissions.`, link: { href: "#agents", label: "Open Apps" } };
+  }
+  if (c.sources.length === 0) {
+    return { text: `Saved. ${c.display_name} is empty, so ${name} has nothing to read there yet. Put a source in it.`, link: { href: "#collections", label: "Choose a source" } };
+  }
+  return { text: `Saved. ${name} did not start reading anything new. See what it can see under Permissions.`, link: { href: "#agents", label: "Open Apps" } };
+}
 
 export interface SourceReaders {
   /** `none`: in no collection. `private`: somebody's own space. `owner`: marked “Only you”. */

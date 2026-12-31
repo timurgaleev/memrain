@@ -13,6 +13,13 @@ it("normalizes every flag, rejects invalid known values even with force, and pre
   }
   expect(validateConfigValue("MEMRAIN_PG_POOL_MAX", "0004")).toEqual({ ok: true, value: "4" });
   for (const v of ["", "3.5", "1e3", "NaN", "9007199254740992"]) expect(validateConfigValue("MEMRAIN_PG_POOL_MAX", v).ok).toBe(false);
+  // A number its reader would replace is refused, not stored and shown; a zero that means something stays.
+  for (const [key, v] of [["MEMRAIN_ALERT_DISK_LOW_PERCENT", "0"], ["MEMRAIN_ALERT_DISK_LOW_PERCENT", "100"], ["MEMRAIN_ALERT_CONNECTOR_STALL_HOURS", "0"], ["MEMRAIN_ALERT_JOBS_FAILING_COUNT", "-1"], ["MEMRAIN_NOTIFICATIONS_RETENTION_DAYS", "0"]] as const) {
+    expect([key, validateConfigValue(key, v, true).ok]).toEqual([key, false]);
+  }
+  for (const [key, v] of [["MEMRAIN_ALERT_DISK_LOW_PERCENT", "1"], ["MEMRAIN_ALERT_DISK_LOW_PERCENT", "99"], ["MEMRAIN_ALERT_JOBS_FAILING_CLEAR", "0"], ["MEMRAIN_ALERT_MIN_OPEN_MINUTES", "0"], ["MEMRAIN_CHAT_RETENTION_DAYS", "0"], ["MEMRAIN_NOTIFICATIONS_RETENTION_DAYS", "4000000"]] as const) {
+    expect([key, validateConfigValue(key, v)]).toEqual([key, { ok: true, value: v }]);
+  }
   expect(validateConfigValue("MEMRAIN_REQUIRE_WRITE_PRECONDITION", "warn")).toEqual({ ok: true, value: "warn" });
   expect(validateConfigValue("MEMRAIN_ANOMALY_SIGMA", "2.5")).toEqual({ ok: true, value: "2.5" });
   expect(validateConfigValue("toString", "x").ok).toBe(false);

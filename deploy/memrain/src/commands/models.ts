@@ -34,15 +34,13 @@ export async function runModels(opts: {
         const hold = budget.reserve(model, { inputTokens: 128, outputTokens: 1 });
         if (!hold) { probes.push({ model, status: "budget_refused", hint: "Inspect the registered price and --max-cost-usd cap." }); continue; }
         try {
-          const result = await callSonnet({ system: "Reply OK.", user: "Ping.", maxTokens: 1 },
-            // One attempt: the probe reserved one call, and a timeout is itself the answer.
-            { modelId: model, operation: "models-probe", maxAttempts: 1, ...(opts.client ? { client: opts.client } : {}) });
+          const result = await budget.track(hold, () => callSonnet({ system: "Reply OK.", user: "Ping.", maxTokens: 1 },
+            // One attempt: a timeout is itself the answer.
+            { modelId: model, operation: "models-probe", maxAttempts: 1, ...(opts.client ? { client: opts.client } : {}) }));
           budget.settle(hold, model, result.usage);
           probes.push({ model, status: "ok" });
         } catch (error) {
-          // A failed transport may have been billed. Keep its worst-case cost
-          // against this run's cap rather than spending the hold again.
-          if (!hold.done) budget.settle(hold, model, { inputTokens: 128, outputTokens: 1 });
+          budget.release(hold);
           const status = isBudgetRefusal(error) ? "budget_refused" : classifyBedrockError(error);
           probes.push({ model, status, hint: status === "budget_refused" ? "Inspect the daily spend budget." : bedrockFixHint(status, model) });
         }

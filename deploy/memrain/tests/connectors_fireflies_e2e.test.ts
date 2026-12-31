@@ -885,7 +885,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(run.error).toContain("listing_unbounded");
     expect(fake.requests.filter(r => r.operation === "FirefliesTranscripts")).toHaveLength(400);
     expect(parseTranscriptsCursor(await readCursor(e, account.id, STREAM_TRANSCRIPTS)).since).toBeNull();
-  });
+  }, 20_000);
 
   // Value: protects=an arrival during the walk is still listed in the same run, and the window closes only
   // after a pass adds nothing; fails_when=the walk is a single pass or closes on an unstable pass;

@@ -33,6 +33,14 @@ describe("synthesis text check", () => {
     expect(r.removed).toBe(2);
   });
 
+  it("removes every one of several unread markers side by side, and leaves dates, n/a and prose in brackets", () => {
+    const none = { pageRefs: ["page://notes/a"], takeRefs: [] };
+    expect(removeUnreadCitations("Plan [ghost/a][ghost/b].", none)).toEqual({ text: "Plan.", removed: 2 });
+    expect(removeUnreadCitations("Plan [ghost/a][page://notes/a] [page://made/up page].", none)).toEqual({ text: "Plan[page://notes/a].", removed: 2 });
+    const kept = "On [2026/03/01], cost [n/a], [and/or] [24/7], [yes and/or no].\n  - nested  item";
+    expect(removeUnreadCitations(kept, none)).toEqual({ text: kept, removed: 0 });
+  });
+
   it("anchors relative dates once, leaves anchored and absolute ones", () => {
     const r = anchorRelativeDates("Shipped last week, reviewed yesterday (2026-03-08), due 2026-04-01.", "2026-03-09");
     expect(r.text).toBe("Shipped last week (as of 2026-03-09), reviewed yesterday (2026-03-08), due 2026-04-01.");

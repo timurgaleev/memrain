@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { tool } from "../api.ts";
 import { describeError, useAsync, useGrowingList, useNow } from "../hooks.ts";
 import type { AsyncState } from "../hooks.ts";
@@ -6,7 +6,6 @@ import { Section } from "../components/Tile.tsx";
 import { ShowMore } from "../components/LoadMore.tsx";
 import { plainName } from "../components/ReviewCards.tsx";
 import { isMeeting, pageName, recorderName } from "../lib/page-types.ts";
-import { Markdown } from "../components/Markdown.tsx";
 import { SourceLink } from "../components/SourceLink.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
 import { RadialGraph } from "../components/RadialGraph.tsx";
@@ -14,11 +13,11 @@ import { Toast } from "../components/Toast.tsx";
 import type { ToastSpec } from "../components/Toast.tsx";
 import { fmtAgo, kindOfLink } from "../lib/format.ts";
 import {
-  ToolError, parseGetLinks, parseGetTags, parseGraphNeighbors, parsePageGet, parsePageVersions, parseTagWrite,
+  ToolError, parseGetLinks, parseGetTags, parseGraphNeighbors, parsePageVersions, parseTagWrite,
 } from "../lib/tool-result.ts";
 import type { LinkGroup } from "../lib/tool-result.ts";
 import { buildHash } from "../lib/route.ts";
-import { locateQuote } from "../lib/quote-find.ts";
+import { openPage, PageTextView } from "./PageText.tsx";
 
 let toastSeq = 0;
 
@@ -37,49 +36,17 @@ export function PageViewPage({ slug, quote = null, canTag }: { slug: string | nu
   return <PageView key={slug} slug={slug} quote={quote} canTag={canTag} />;
 }
 
-const QUOTE_HIGHLIGHT = "cite-quote";
-/** The rendered elements a markdown line break separates. */
-const QUOTE_BLOCKS = "p, li, td, th, h1, h2, h3, h4, h5, h6, pre, blockquote";
-
-/**
- * Marks `quote` in the rendered body with the CSS Custom Highlight API, which
- * paints a Range without touching the DOM React owns, and scrolls it into
- * view. A browser without the API, or a quote the body no longer holds, shows
- * the page unmarked.
- */
-function useQuoteHighlight(body: React.RefObject<HTMLElement | null>, quote: string | null, rendered: unknown): void {
-  useEffect(() => {
-    const root = body.current;
-    if (!quote || !root || typeof Highlight === "undefined" || !CSS.highlights) return;
-    const nodes: Text[] = [];
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-    for (let n = walker.nextNode(); n; n = walker.nextNode()) nodes.push(n as Text);
-    const blockOf = (n: Text) => n.parentElement?.closest(QUOTE_BLOCKS) ?? null;
-    const starts = nodes.flatMap((n, i) => (i > 0 && blockOf(n) !== blockOf(nodes[i - 1]!) ? [i] : []));
-    const span = locateQuote(nodes.map((n) => n.data), quote, starts);
-    if (!span) return;
-    const range = document.createRange();
-    range.setStart(nodes[span.start[0]]!, span.start[1]);
-    range.setEnd(nodes[span.end[0]]!, span.end[1]);
-    CSS.highlights.set(QUOTE_HIGHLIGHT, new Highlight(range));
-    nodes[span.start[0]]!.parentElement?.scrollIntoView({ block: "center" });
-    return () => { CSS.highlights.delete(QUOTE_HIGHLIGHT); };
-  }, [body, quote, rendered]);
-}
-
 function PageView({ slug, quote, canTag }: { slug: string; quote: string | null; canTag: CanTag | undefined }) {
   const now = useNow(30_000);
-  const page = useAsync(async (s) => parsePageGet(await tool("page_get", { slug }, s)), [slug]);
+  const page = useAsync((s) => openPage({ slug }, s), [slug]);
   const tags = useAsync(async (s) => parseGetTags(await tool("get_tags", { slug }, s)), [slug]);
   const links = useAsync(async (s) => parseGetLinks(await tool("get_links", { slug, limit: 200 }, s)), [slug]);
   const versions = useGrowingList(async (limit, s) => parsePageVersions(await tool("page_versions", { slug, limit }, s)), [slug], { start: 10, max: 200 });
   const neighbors = useAsync(async (s) => parseGraphNeighbors(await tool("graph_neighbors", { slug, direction: "both", limit: 20 }, s)), [slug]);
   const [raw, setRaw] = useState(false);
   const [openVersion, setOpenVersion] = useState<number | null>(null);
-  const body = useRef<HTMLDivElement>(null);
 
   const p = page.data?.kind === "page" ? page.data : null;
-  useQuoteHighlight(body, quote, raw ? null : p?.page.markdown_body);
   const title = p?.page.title || plainName(slug);
 
   return (
@@ -119,7 +86,7 @@ function PageView({ slug, quote, canTag }: { slug: string; quote: string | null;
               <article className="panel">
                 <div className="meta-row">
                   {d.page.type && <span className="badge badge-read" title={d.page.type}>{pageName(d.page)}</span>}
-                  {isMeeting(d.page.type, d.page.slug) && <span className="muted">{recorderName(d.page.slug.startsWith("voicenotes/") ? "voicenotes" : d.page.connector)}</span>}
+                  {isMeeting(d.page) && <span className="muted">{recorderName(d.page.connector)}</span>}
                   {d.quarantined && <span className="badge badge-admin" title="Set aside: search and answers leave this page out">set aside</span>}
                   <span className="muted">version {d.version}</span>
                   {d.page.updated_at && <span className="muted" title={d.page.updated_at}>updated {fmtAgo(d.page.updated_at, now)}</span>}
@@ -131,7 +98,7 @@ function PageView({ slug, quote, canTag }: { slug: string; quote: string | null;
                     <button className={raw ? "active" : ""} aria-pressed={raw} onClick={() => setRaw(true)}>As written</button>
                   </div>
                 </div>
-                {raw ? <pre className="raw">{d.page.markdown_body}</pre> : <div ref={body}><Markdown source={d.page.markdown_body} title={title} /></div>}
+                <PageTextView key={`${page.updatedAt}:${quote ?? ""}`} of={{ slug }} first={d.text} title={title} quote={quote} raw={raw} onReload={page.reload} />
               </article>
             )}
           </Section>}
@@ -195,11 +162,11 @@ function PageView({ slug, quote, canTag }: { slug: string; quote: string | null;
 
 function VersionBody({ slug, version }: { slug: string; version: number }) {
   const state = useAsync(async (signal) => {
-    const result = parsePageGet(await tool("page_get", { slug, version }, signal));
+    const result = await openPage({ slug, version }, signal);
     if (result.kind !== "page") throw new Error("The requested version could not be loaded.");
     return result;
   }, [slug, version]);
-  return <Section state={state}>{(result) => <Markdown source={result.page.markdown_body} title="" />}</Section>;
+  return <Section state={state}>{(result) => <PageTextView of={{ slug, version }} first={result.text} title="" onReload={state.reload} />}</Section>;
 }
 
 function LinkGroups({ slug, groups }: { slug: string; groups: LinkGroup[] }) {

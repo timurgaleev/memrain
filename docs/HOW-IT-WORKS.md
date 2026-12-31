@@ -21,11 +21,10 @@ write a cited answer themselves.
 
 Since 0.18 it can also read your mail, calendars and chats, work in the
 background on a schedule, tell you who is waiting on a reply, and answer
-questions in its own chat. Each of these is off until you switch it on; the
-chat and every paid background worker also need a daily cap you set. One
-exception: a brand-new install starts with a $1.00 daily cap, the Ask chat and
-the reply judge switched on (with connected accounts and background tasks).
-Sections 8 to 12 walk through them.
+questions in its own chat. A new AWS install starts with connected accounts,
+background tasks, the Ask chat and the reply judge on, under a $1.00 daily AI
+cap; you still connect each account yourself. An upgrade keeps its settings, and
+the local Docker trial makes no AI calls. Sections 8 to 12 walk through them.
 
 ## 1. How your knowledge gets in
 
@@ -98,7 +97,9 @@ per Office file). PDF, Office, OpenDocument, Outlook and RTF files are parsed in
 separate process, started without the server's environment variables and
 killed at the deadline or when it grows past
 `MEMRAIN_FILE_EXTRACT_MAX_MEMORY_MB` (512 MiB). Text past a cap is cut, and the
-result says so. A file that is password-protected, damaged, over the input cap,
+result and the page say so. A cut text may start a page, but it never replaces
+one that is clearly longer (by more than a tenth) or holds a whole text: the page stays, and the refusal names
+the limits to raise. A file that is password-protected, damaged, over the input cap,
 without text, or in another binary format (Word 6/95 and Excel 5/95 files
 included) is refused with the reason and nothing is written. A folder source
 keeps such a refusal until the file changes, except that a file refused as
@@ -151,7 +152,8 @@ A brain on a server cannot see your laptop's disk. There, `memrain folder push
 machine that has the folder: it walks it with the same rules, converts files
 locally, and sends each new or changed file's text to the brain's `POST
 /ingest` (the token needs the `write` scope; pages land in its write source at
-`folders/<id>/<path>`, with a first line naming the file and its mtime). A
+`folders/<id>/<path>`, with a first line naming the file and its mtime). The same text sent again
+keeps its job: the answer says `queued: false` and that job's `status`, and nothing new is written. A
 state file under `~/.memrain/folder-push/` remembers what was sent, so a
 repeat run sends only changes. Push does not delete: a file removed locally is
 listed in the output with its page's slug, and that page stays until someone
@@ -493,14 +495,17 @@ notifications and the open-loops sweep. Each worker
 can be paused, resumed or switched off with `memrain daemons`, and one that
 fails five times in a row pauses itself.
 
-Money is handled by a **spend wallet**. Before any paid model call, the
-wallet sets aside the most that call could cost; afterwards it books what it
-really cost. A cap therefore counts calls that are still running, and a burst
+Money is handled by a **spend wallet**. The wallet sets aside the most a
+priced model call could cost before it is sent, also when no cap is set;
+afterwards it books what it really cost. When nobody can tell whether the
+provider did the work (a timeout, a broken connection), the amount set aside
+counts for the rest of the day. A cap therefore counts calls that are still running, and a burst
 of parallel calls cannot slip past it. Caps stack and the lowest wins: the
 whole brain per day (`MEMRAIN_DAILY_BUDGET_USD`), each worker per day and per
 run, each client per day. A paid worker does not start at all until the brain
-has a daily cap. If a call ever costs more than was set aside, that kind of
-work pauses until you resume it.
+has a daily cap. Search goes on at the brain's daily cap, by words only, which
+costs nothing. If a call ever costs more than was set aside, all of it counts
+against your limits and that kind of work pauses until you resume it.
 
 When something needs you (a connector that must be reconnected, pages that
 wait to be kept or removed, a paused worker, text the write gate held), you get a
@@ -588,7 +593,8 @@ A few that are easy to miss:
   meetings is ordered by when they took place unless `sort` is given, and each
   row carries `held_at` and `recorded_by` (null: written by hand). `page_list`
   also takes `recorded_by` to list one recorder's meetings: `voicenotes`,
-  `teams_transcripts`, `fireflies` or `hand`.
+  `teams_transcripts`, `fireflies` or `hand`. `group` (`files`, `emails`,
+  `calendar`, `chats` or `notes`) lists every page that Home counts under it.
 - `search`, `query` and `page_list` accept `source_ids` to narrow the caller's
   source grant for that call. Omitting it keeps the full grant; `[]` reads
   nothing, `null` is invalid, and any forbidden source rejects the request
@@ -628,7 +634,10 @@ A few that are easy to miss:
   Restore skips versions whose page is gone, whose text a purge blocked, or
   that hold a credential, and reports a version number taken by another row
   as a conflict. A prune always leaves a page's newest version, the last one
-  of each writer, and the few that show who wrote its fact and take rows. Only an export this database's prune recorded restores. One
+  of each writer, and the few that show who wrote its fact and take rows. A page that a text sent to `/ingest`
+  still waits for is left out; the preview and the result say how many (`left_out` in the JSON), how old
+  the oldest text is, and which commands list these
+  jobs (the newest 500), show the oldest one and cancel it. Only an export this database's prune recorded restores. One
   prune removes at most 50,000 versions and 256 MB; narrow a larger rule with
   `--keep` or `--before`. `page_get {known_as_of}` refuses a time whose
   version was pruned rather than answering with an older one.
@@ -703,7 +712,14 @@ A few that are easy to miss:
   not renamed. Doctor's `mixed-script-targets` check reports bounded old/new
   examples and ambiguity; exact legacy keys still resolve.
 - A failed retrieval stage is reported alongside surviving results. `search`
-  and `query` expose `meta.degraded`; `think`, `context_pack` and
+  and `query` expose `meta.degraded`, and `search_notice` with a sentence for
+  the reader when a spending rule refused a paid step: the daily limit is
+  reached (`spend_limit_reached`), paid search is turned off by a limit of zero
+  (`spend_off`), one step costs more than the whole limit
+  (`spend_request_too_large`), another rule stopped it (`spend_stopped`), or
+  today's spending cannot be checked (`spend_unchecked`). The answer then holds
+  word matches only, or lacks one step (`paid_step_skipped`), and no other paid
+  step of that search is sent; `think`, `context_pack` and
   `volunteer_context` expose `gather_degraded` when a collector fails. Direct
   database reads return retryable `db_timeout` or `db_busy` errors instead of
   reporting an empty collection after a transient database failure.

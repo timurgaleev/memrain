@@ -22,7 +22,7 @@ import type { Engine } from "./engine/interface.ts";
 import { readBrainAccess } from "./caller-access.ts";
 import { tenantFailClosedEnabled } from "./auth-info.ts";
 import { credentialReadSetsAround, type CredentialReads } from "./unread-sources.ts";
-import { lockSourceRow, ownChatsHold, setSourceOwnerOnly } from "./owner-only.ts";
+import { alwaysOwnerOnly, lockSourceRow, ownChatsHold, setSourceOwnerOnly } from "./owner-only.ts";
 import { setSourceFederated } from "./sources.ts";
 import { GROUP_ONLY_SOURCE_KINDS, UNSHARED_SOURCE_KINDS } from "./groups.ts";
 import type { RuleActor } from "./folder-rules.ts";
@@ -156,7 +156,7 @@ function withFingerprint(shape: SourceShape, change: Omit<ReaderChange, "fingerp
 export type SetSourceFlagResult =
   | { ok: true; source_id: string; owner_only?: boolean; federated?: boolean }
   | { ok: false; code: "not_found" }
-  | { ok: false; code: "owner_slack"; message: string }
+  | { ok: false; code: "owner_slack" | "always_owner_only"; message: string }
   | { ok: false; code: "preview_changed"; message: string };
 
 /**
@@ -165,7 +165,7 @@ export type SetSourceFlagResult =
  * transaction under the source row lock: the change and its audit row land
  * together, and the recorded `from` is the value the change replaced. Turning
  * owner-only off while the owner's own Slack or Teams still reads into the source
- * is refused, and the refusal is audited too. `preview` is the one the caller
+ * is refused, as it is for an address book, and the refusal is audited too. `preview` is the one the caller
  * confirmed (sourceFlagReaders): a missing fingerprint, or one the same preview
  * no longer gives under the lock, is refused, so no change is applied blind.
  */
@@ -186,6 +186,11 @@ export async function setSourceFlag(
       [outcome, sourceId, JSON.stringify({ setting: flag, from: before[flag], to: on, ...extra }), who.actor, who.via],
     );
     if (flag === "owner_only" && !on) {
+      const always = await alwaysOwnerOnly(tx, sourceId);
+      if (always !== null) {
+        await audit("refused", { reason: always });
+        return { ok: false, code: "always_owner_only", message: always } as const;
+      }
       const held = await ownChatsHold(tx, sourceId);
       if (held !== null) {
         await audit("refused", { reason: held });

@@ -31,6 +31,7 @@ import { OperationError } from "./operation-error.ts";
 import { andSourceScope } from "./source-scope.ts";
 import { deadlockSafeTransaction } from "./retry.ts";
 import { hashBody, tombstoneLockKey } from "./pages.ts";
+import { lockLoopMutes, pageThreadRef } from "./loops/conversations.ts";
 import { andMemberLineage, assertMemberWritable, currentWriteFence } from "./member-isolation.ts";
 import { purgeSecretOriginals } from "./secret-store.ts";
 import { dropRetiredPageFacts } from "./page-facts.ts";
@@ -333,6 +334,12 @@ async function retireDerived(tx: Engine, pages: ReadonlyArray<PurgedPage>, purge
   await dropHeldTakes(tx, pages.flatMap((p) => pageMirrorDocIds(p.slug, p.source_id)));
   const tombstoned = tombstone ? await tombstonePages(tx, pages, purgeId) : 0;
   const secretOriginals = await purgeSecretOriginals(tx, pages.map((p) => p.slug));
+  // A mute made from a page's name would silence the next page of that name. A mail or chat thread's own id stays.
+  for (const source of [...new Set(pages.map((p) => p.source_id))].sort()) {
+    await lockLoopMutes(tx, source);
+    await tx.query(`DELETE FROM loop_suppressions WHERE source_id = $1 AND kind = 'thread' AND value_hash = ANY($2::text[])`,
+      [source, pages.filter((p) => p.source_id === source).map((p) => pageThreadRef(source, p.slug))]);
+  }
   return { facts_retired: factIds.length, synthesis, tombstoned, secret_originals: secretOriginals };
 }
 

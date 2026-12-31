@@ -117,6 +117,7 @@ async function preview(deps: AdminEvalDeps, query: string) {
     intent: classifyIntentZeroLlm(query),
     noCache: true,
     noTelemetry: true,
+    refuseOverLimit: true,
     rerank: false,
     graphRerank: false,
     expansion: false,

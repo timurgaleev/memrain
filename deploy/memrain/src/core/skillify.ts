@@ -169,12 +169,7 @@ export async function draftSkill(
     const response = await client.send(command, {
       requestTimeout: chatTimeoutMs(utilityTimeoutMs(), MAX_OUTPUT_TOKENS),
     });
-    if (response.usage) {
-      meter.report({
-        inputTokens: response.usage.inputTokens ?? 0,
-        outputTokens: response.usage.outputTokens ?? 0,
-      });
-    }
+    meter.report(response.usage);
     return responseText(response.output?.message?.content);
   });
   if (typeof text !== "string" || text.trim().length === 0) {

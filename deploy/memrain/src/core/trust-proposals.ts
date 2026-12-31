@@ -26,9 +26,10 @@ import { forgetInTx } from "./facts-recall.ts";
 import { deadlockSafeTransaction } from "./retry.ts";
 import { factRemoteEligibleSql } from "./fact-visibility.ts";
 import { readFence, renderFence, rowHash } from "./fence-guard.ts";
-import type { FenceKind } from "./fence-shared.ts";
+import { escapeFenceCell, type FenceKind } from "./fence-shared.ts";
 import type { ParsedFact } from "./facts-fence.ts";
 import type { ParsedFenceTake } from "./synthesis/takes-fence.ts";
+import { escapeLike } from "./links.ts";
 import { putPage, VersionConflictError } from "./pages.ts";
 import { reconcileFactsForPage } from "./facts-reconcile.ts";
 import { syncTakesForPage } from "./synthesis/takes-canon.ts";
@@ -233,6 +234,13 @@ export async function contestForget(
   return { proposal_id: Number(id), fact_id: factId, fact_tier: factTier };
 }
 
+/** One field a proposal would change while the text stays the same. */
+export interface ProposedChange {
+  field: string;
+  from: string | null;
+  to: string | null;
+}
+
 export interface TrustProposal {
   id: number;
   /** `forget`: a remote caller asked to forget the fact; accepting applies the forget. */
@@ -254,6 +262,14 @@ export interface TrustProposal {
   /** Fact text, for the owner's own review surfaces only. */
   old_fact: string | null;
   new_fact: string | null;
+  /** Accepting ends the fact or take: it is forgotten, or its row is struck. */
+  removes: boolean;
+  /** What accepting changes besides the text. Holds stored values, so it is withheld wherever the text is. */
+  changes: ProposedChange[];
+  /** A pending forget: how many other live copies of the claim accepting forgets with it. Null for everything else, and for an ontology value, which is forgotten alone. */
+  copies: number | null;
+  /** The more trusted fact is still in use. False for one replaced since: accepting a forget then only withdraws its claim. */
+  in_use: boolean;
   proposer_principal: string | null;
   status: TrustProposalStatus;
   created_at: string;
@@ -261,35 +277,98 @@ export interface TrustProposal {
   decided_by: string | null;
 }
 
+export interface ListTrustProposalsOptions {
+  status?: "pending" | "all";
+  limit?: number;
+  /** Only proposals with a higher id. */
+  after?: number;
+  /** Part of the page name, dimension, source or either text, in any case. */
+  query?: string;
+  /** Sources whose text the caller withholds: a search never answers from it. */
+  withheldSources?: readonly string[];
+}
+
+const stored = <T>(v: unknown): T | null => (typeof v === "string" ? JSON.parse(v) as T : (v as T | null) ?? null);
+
+/** Every field that differs, except the text, the row's number and whether it is struck. */
+function changedFields(from: object, to: object): ProposedChange[] {
+  const a = from as Record<string, unknown>;
+  const b = to as Record<string, unknown>;
+  const text = (v: unknown) => (v === undefined || v === null ? null : String(v));
+  return [...new Set([...Object.keys(a), ...Object.keys(b)])]
+    .filter(k => k !== "claim" && k !== "rowNum" && k !== "active" && text(a[k]) !== text(b[k]))
+    .map(field => ({ field, from: text(a[field]), to: text(b[field]) }));
+}
+
+/** The fields of a stored fact its owner would want to see change, under the names a page's table uses. */
+const factFieldsSql = (f: string) =>
+  `jsonb_build_object('kind', ${f}.kind, 'confidence', ${f}.confidence, 'notability', ${f}.notability, 'visibility', ${f}.visibility, 'validFrom', ${f}.valid_from, 'validUntil', ${f}.valid_until)`;
+
 /** Proposals, oldest first: pending only, or every one. */
-export async function listTrustProposals(
-  q: Queryable,
-  opts: { status?: "pending" | "all"; limit?: number } = {},
-): Promise<TrustProposal[]> {
+export async function listTrustProposals(q: Queryable, opts: ListTrustProposalsOptions = {}): Promise<TrustProposal[]> {
+  return (await trustProposalsPage(q, opts)).proposals;
+}
+
+/** One page of proposals, oldest first; `next` is the `after` of the page that follows, or null on the last. */
+export async function trustProposalsPage(q: Queryable, opts: ListTrustProposalsOptions = {}): Promise<{ proposals: TrustProposal[]; next: number | null }> {
   const limit = Math.min(Math.max(opts.limit ?? 200, 1), 1000);
+  const found: TrustProposal[] = [];
+  let after = opts.after ?? 0;
+  while (true) {
+    const rows = await readProposals(q, opts, after, limit + 1);
+    for (const r of rows) if (r.matches) found.push(r.proposal);
+    if (found.length > limit) return { proposals: found.slice(0, limit), next: found[limit - 1]!.id };
+    if (rows.length <= limit) return { proposals: found, next: null };
+    after = rows.at(-1)!.proposal.id;
+  }
+}
+
+/** `matches` is false when only the page around the row holds the words searched for. */
+async function readProposals(q: Queryable, opts: ListTrustProposalsOptions, after: number, limit: number): Promise<Array<{ proposal: TrustProposal; matches: boolean }>> {
+  const words = opts.query?.trim().toLowerCase() ?? "";
+  const like = (s: string) => `%${escapeLike(s)}%`;
   const r = await q.query<Record<string, unknown>>(
     // scope: operator-only the owner's review queue
-    `SELECT tp.id, tp.action, tp.guard, tp.source_id, tp.target_id, tp.related_id, tp.before_state, tp.proposer_principal, tp.status,
-            tp.created_at::text AS created_at, tp.decided_at::text AS decided_at, tp.decided_by,
-            tp.fence, tp.row_num, tp.proposed_row->>'claim' AS proposed_claim, pg.markdown_body,
-            COALESCE(tp.page_slug, o.entity_slug) AS entity_slug, o.dimension, o.fact AS old_fact, n.fact AS new_fact
-       FROM trust_proposals tp
-       LEFT JOIN entity_facts o ON o.id = tp.target_id
-       LEFT JOIN entity_facts n ON n.id = tp.related_id
-       LEFT JOIN pages pg ON pg.slug = tp.page_slug AND pg.deleted_at IS NULL AND tp.status = 'pending'
-      WHERE ($1::text = 'all' OR tp.status = 'pending')
-      ORDER BY tp.id
+    `SELECT * FROM (
+       SELECT tp.id, tp.action, tp.guard, tp.source_id, tp.target_id, tp.related_id, tp.before_state, tp.proposer_principal, tp.status,
+              tp.created_at::text AS created_at, tp.decided_at::text AS decided_at, tp.decided_by,
+              tp.fence, tp.row_num, tp.proposed_row, pg.markdown_body,
+              COALESCE(tp.page_slug, o.entity_slug) AS entity_slug, o.dimension, o.fact AS old_fact, n.fact AS new_fact,
+              ${factFieldsSql("o")} AS old_fields, ${factFieldsSql("n")} AS new_fields, o.forgotten_at IS NULL AS in_use,
+              CASE WHEN tp.action = 'forget' AND tp.status = 'pending' AND o.dimension IS NULL THEN (
+                SELECT COUNT(*)::int FROM entity_facts c
+                 WHERE c.source_id = o.source_id AND c.visibility = o.visibility AND c.entity_slug = o.entity_slug AND c.id <> o.id
+                   AND memrain_fact_claim_key(c.fact) = memrain_fact_claim_key(o.fact) AND c.forgotten_at IS NULL AND c.dimension IS NULL
+              ) END AS copies,
+              ($4::text = '%%' OR LOWER(CONCAT_WS(' ', tp.page_slug, o.entity_slug, o.dimension)) LIKE $4 OR LOWER(tp.source_id) LIKE $4
+                OR (tp.source_id <> ALL($6::text[]) AND (LOWER(o.fact) LIKE $4 OR LOWER(n.fact) LIKE $4 OR LOWER(tp.proposed_row->>'claim') LIKE $4))) AS hit
+         FROM trust_proposals tp
+         LEFT JOIN entity_facts o ON o.id = tp.target_id
+         LEFT JOIN entity_facts n ON n.id = tp.related_id
+         LEFT JOIN pages pg ON pg.slug = tp.page_slug AND pg.deleted_at IS NULL AND tp.status = 'pending'
+        WHERE ($1::text = 'all' OR tp.status = 'pending') AND tp.id > $3::bigint
+     ) p
+      WHERE p.hit OR (p.source_id <> ALL($6::text[]) AND LOWER(p.markdown_body) LIKE $5)
+      ORDER BY p.id
       LIMIT $2`,
-    [opts.status ?? "pending", limit],
+    [opts.status ?? "pending", limit, after, like(words), like(escapeFenceCell(words)), [...(opts.withheldSources ?? [])]],
   );
   return r.rows.map((row) => {
-    const before = (typeof row.before_state === "string" ? JSON.parse(row.before_state) : row.before_state) as {
-      old: { tier: TrustTier }; new: { tier: TrustTier };
-    };
+    const before = stored<{ old: { tier: TrustTier }; new: { tier: TrustTier } }>(row.before_state)!;
     const fence = (row.fence as FenceKind | null) ?? null;
     const current = fence === null || typeof row.markdown_body !== "string" ? undefined
       : readFence(row.markdown_body, fence).rows.find(x => x.rowNum === Number(row.row_num));
-    return {
+    const proposed = stored<ParsedFact | ParsedFenceTake>(row.proposed_row);
+    const old_fact = (row.old_fact as string | null) ?? current?.claim ?? null;
+    const new_fact = (row.new_fact as string | null) ?? proposed?.claim ?? null;
+    let changes: ProposedChange[] = [];
+    if (current && proposed) {
+      changes = changedFields(current, proposed);
+      if (!current.active && proposed.active) changes.unshift({ field: "active", from: "no", to: "yes" });
+    } else if (row.status === "pending" && old_fact !== null && new_fact !== null) {
+      changes = changedFields(stored<object>(row.old_fields)!, stored<object>(row.new_fields)!);
+    }
+    const proposal: TrustProposal = {
       id: Number(row.id),
       action: row.action as TrustProposalAction,
       guard: row.guard as TrustProposalGuard,
@@ -302,14 +381,19 @@ export async function listTrustProposals(
       row_num: row.row_num === null ? null : Number(row.row_num),
       old_tier: before.old.tier,
       new_tier: before.new.tier,
-      old_fact: (row.old_fact as string | null) ?? current?.claim ?? null,
-      new_fact: (row.new_fact as string | null) ?? (row.proposed_claim as string | null) ?? null,
+      old_fact,
+      new_fact,
+      removes: row.action === "forget" || (proposed?.active === false && current?.active !== false),
+      changes,
+      copies: row.copies === null ? null : Number(row.copies),
+      in_use: row.in_use !== false,
       proposer_principal: (row.proposer_principal as string | null) ?? null,
       status: row.status as TrustProposalStatus,
       created_at: String(row.created_at),
       decided_at: (row.decided_at as string | null) ?? null,
       decided_by: (row.decided_by as string | null) ?? null,
     };
+    return { proposal, matches: Boolean(row.hit) || (current?.claim.toLowerCase().includes(words) ?? false) };
   });
 }
 

@@ -220,4 +220,22 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await db.close();
     }
   });
+
+  it("the card counts only calls that were made, and says how many of them have no known cost", async () => {
+    const db = await open();
+    const e = db.storage.engine();
+    try {
+      await e.query(`INSERT INTO mcp_spend_log (operation, model, spend_cents, input_tokens, outcome, cost_incomplete) VALUES
+        ('think', 'priced', 150, 10, 'ok', false),
+        ('think', 'no-price', NULL, 10, 'ok', false),
+        ('think', 'half', 20, 10, 'ok', true),
+        ('think', 'priced', 0, NULL, 'refused', false),
+        ('think', 'priced', 0, NULL, 'rejected', false)`);
+      const card = await buildValueCard(e);
+      expect(card.rows.find((r) => r.id === "model_spend")?.value).toEqual({ usd: 1.7, calls: 3, unknown_calls: 2 });
+      expect(renderValueCard(card)).toContain("Paid model spend: $1.70 over 3 calls, 2 with no known cost");
+    } finally {
+      await db.close();
+    }
+  });
 });

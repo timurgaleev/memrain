@@ -125,6 +125,7 @@ export async function runCodeRetrievalEval(
         k: Math.max(k * 4, 20),
         noCache: true,
         noTelemetry: true,
+        refuseOverLimit: true,
         ...(opts.embedQuery ? { embedQuery: opts.embedQuery } : {}),
       });
       const paths = distinctInOrder(hits.map((h) => h.sourcePath));

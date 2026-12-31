@@ -105,10 +105,10 @@ export function NotificationsPage({ param, onChange }: { param: string | null; o
           ) : (
             <>
               {r.summary.unread > 0 && (
-                <div className="mb-2"><button className="btn btn-secondary btn-sm" onClick={() => markRead("all")}>Mark all read</button></div>
+                <div className="mt-2 mb-2"><button className="btn btn-secondary btn-sm" onClick={() => markRead("all")}>Mark all read</button></div>
               )}
               <div className="table-wrap">
-                <table className="stack-table">
+                <table className="stack-table problems-table">
                   <thead>
                     <tr><th>What</th><th>Opened</th><th>What to do</th><th><span className="sr-only">Actions</span></th></tr>
                   </thead>
@@ -126,7 +126,7 @@ export function NotificationsPage({ param, onChange }: { param: string | null; o
                         </td>
                         <td data-label="What to do">
                           {n.hint}
-                          {n.resolved_at === null && <Fix link={actionLink(n.kind)} />}
+                          {n.resolved_at === null && <Fix link={actionLink(n.kind, n.ref)} />}
                         </td>
                         <td className="row-actions">
                           {n.read_at === null && n.resolved_at === null && (

@@ -72,7 +72,7 @@ export async function loadDemo(storage: Storage, memberId: string, opts: { embed
   }
   const taken = await engine.query(`SELECT 1 FROM sources WHERE id = $1 UNION ALL SELECT 1 FROM groups WHERE id = $1`, [source]);
   if (taken.rows.length > 0) {
-    throw new OnboardingError("demo_unavailable", 409, "The demo cannot be loaded: its name is already in use on this brain. Ask the brain operator.");
+    throw new OnboardingError("demo_unavailable", 409, "The demo cannot be loaded: its name is already in use here by another source or group.");
   }
   // The source, the group and the grant commit together, so the demo is
   // either this member's or not there at all.
@@ -85,7 +85,7 @@ export async function loadDemo(storage: Storage, memberId: string, opts: { embed
       [source, `/${source}/`],
     );
     if (made.rows.length === 0) {
-      throw new OnboardingError("demo_unavailable", 409, "The demo cannot be loaded: its name is already in use on this brain. Ask the brain operator.");
+      throw new OnboardingError("demo_unavailable", 409, "The demo cannot be loaded: its name is already in use here by another source or group.");
     }
     await tx.query(`INSERT INTO groups (id, display_name) VALUES ($1, 'Demo memory')`, [source]);
     await tx.query(`INSERT INTO group_members (group_id, member_id) VALUES ($1, $2)`, [source, memberId]);

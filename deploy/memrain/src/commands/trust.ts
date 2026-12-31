@@ -11,7 +11,7 @@
  */
 import { loadConfig } from "../core/config.ts";
 import { Storage } from "../core/storage.ts";
-import { decideTrustProposal, listTrustProposals, type TrustDecisionStatus } from "../core/trust-proposals.ts";
+import { decideTrustProposal, trustProposalsPage, type TrustDecisionStatus, type TrustProposal } from "../core/trust-proposals.ts";
 import { withStorage } from "./with-storage.ts";
 
 export interface TrustCmdOptions {
@@ -35,7 +35,12 @@ export async function runTrust(opts: TrustCmdOptions): Promise<number> {
   return withStorage(storage, async () => {
     const engine = storage.engine();
     if (opts.sub === "proposals") {
-      const rows = await listTrustProposals(engine, { status: opts.all ? "all" : "pending" });
+      const rows: TrustProposal[] = [];
+      for (let after: number | null = 0; after !== null;) {
+        const page = await trustProposalsPage(engine, { status: opts.all ? "all" : "pending", limit: 1000, after });
+        rows.push(...page.proposals);
+        after = page.next;
+      }
       if (opts.json) {
         console.log(JSON.stringify(rows, null, 2));
         return 0;
@@ -51,8 +56,9 @@ export async function runTrust(opts: TrustCmdOptions): Promise<number> {
         console.log(`#${p.id}  ${p.created_at}  ${p.guard}  ${p.source_id}  ${what}  ${p.old_tier} ${p.fence ? `row ${p.row_num} of the ${p.fence} table` : `fact ${p.target_id}`} <- ${change}  ${state}`);
         // Fact text may be outside text: JSON-quoted so it cannot pose as CLI output.
         console.log(`      current:  ${JSON.stringify(p.old_fact ?? "")}`);
-        if (p.action === "forget") console.log("      proposed: forget it (accept forgets the fact, reject keeps it)");
-        else console.log(`      proposed: ${JSON.stringify(p.new_fact ?? "")}`);
+        if (p.action === "forget") console.log(`      proposed: forget it (accept forgets the fact and all matching copies, including any added before you accept${p.copies ? `; ${p.copies} other cop${p.copies === 1 ? "y" : "ies"} now` : ""}; reject keeps it)`);
+        else console.log(`      proposed: ${JSON.stringify(p.new_fact ?? "")}${p.removes ? " struck (accept removes the row's claim)" : ""}`);
+        for (const c of p.changes) console.log(`      ${c.field}: ${JSON.stringify(c.from)} -> ${JSON.stringify(c.to)}`);
       }
       return 0;
     }

@@ -3,17 +3,18 @@
  * sweep concludes from them, and the owner's mutes and closes.
  *
  * One SQL text for both engines. A loop closes by changing its status, never
- * by deletion; `closed_by` is a short code (reply, owner, muted, unmuted,
+ * by deletion; `closed_by` is a short code (reply, muted, unmuted,
  * page_deleted, staleness (no activity for months, or for a promise read out of
  * a page no longer current: freshness.ts), expired, cancelled, transactional (a
  * promise read out of automated mail: transactional.ts), not_reply_needed: the reply
  * judge in reply-judge.ts found no reply owed; owner_not_needed and
- * owner_done: the owner said so from Telegram, core/telegram/actions.ts). Every read takes a source scope (source-scope.ts): the
+ * owner_done: the owner said so, wherever; stored as `owner` before 2026-12-31). Every read takes a source scope (source-scope.ts): the
  * operator passes none, a caller with no grant reads nothing.
  */
 import { andFolderPage, andFolderRow, andFolderSlug } from "../folder-access.ts";
 import type { Engine } from "../engine/interface.ts";
 import { andSourceScope, type SourceScope } from "../source-scope.ts";
+import { escapeLike } from "../links.ts";
 import { modelReadablePageSql } from "../model-read-opt-out.ts";
 import { judgeFailedSql, replyNeededSql, replyCheckKeySql } from "./daemon.ts";
 import { handedToMemberSql, holderSql } from "../speaker-owner.ts";
@@ -23,6 +24,7 @@ import { isLoopSignals, mergeThreadSignals, signalsActivityAt, type LoopSignals,
 import { askablePromiseSql, closeStaleExtracted, staleCutoffs, staleLoopSql } from "./freshness.ts";
 import { andNotRepeatedSql } from "./repeats.ts";
 import { mailTurns, promisedSentence, sameSentence } from "./mail-attribution.ts";
+import { lockLoopMutes } from "./conversations.ts";
 
 export type LoopStatus = "open" | "done" | "dropped" | "stale";
 export const LOOP_STATUSES: readonly LoopStatus[] = ["open", "done", "dropped", "stale"];
@@ -47,6 +49,8 @@ export interface OpenLoopRow {
   reply_check_reason: string | null;
   /** The owner postponed it to then ("Later"); null when they did not, put it back on the list, or a newer message did. */
   snoozed_until: string | null;
+  /** When the answer in force was given (closed, postponed or kept); null in a list that does not read it. */
+  answered_at: string | null;
 }
 
 const toIso = (v: unknown): string | null => {
@@ -84,7 +88,7 @@ export async function recordLoopThread(engine: Engine, input: { sourceId: string
   const r = await engine.query<{ page_slug: string }>(
     `INSERT INTO loop_threads (page_slug, source_id, kind, thread_ref, signals, last_activity_at)
      SELECT p.slug, p.source_id, $3, $4, $5::text::jsonb, $6::timestamptz FROM pages p
-      WHERE p.slug = $1 AND p.source_id = $2
+      WHERE p.slug = $1 AND p.source_id = $2 FOR KEY SHARE
      ON CONFLICT (page_slug) DO UPDATE SET
        kind = EXCLUDED.kind, thread_ref = EXCLUDED.thread_ref, signals = EXCLUDED.signals,
        last_activity_at = EXCLUDED.last_activity_at,
@@ -373,7 +377,7 @@ export async function listLoops(engine: Engine, scope: SourceScope, opts: ListLo
     `SELECT l.id, l.source_id, l.loop_type, l.status, l.kind, l.summary, l.counterparty_label, l.page_slug,
             l.due_at, l.opened_at, l.last_activity_at, l.closed_at, l.closed_by, l.reply_check, l.reply_check_reason, ${snoozedSql("l.")}
        FROM open_loops l LEFT JOIN pages p ON p.slug = l.page_slug
-      WHERE ${where.join(" AND ")}${scoped}${loopFolderSql("l")}${andNotRepeatedSql("l", "p", scope, params, opts.remote === true)}
+      WHERE ${where.join(" AND ")}${scoped}${loopFolderSql("l")}${andNotRepeatedSql("l", scope, params, opts.remote === true)}
       ORDER BY l.last_activity_at DESC, l.id DESC
       LIMIT ${limit}`,
     params,
@@ -448,6 +452,8 @@ export async function digestLoops(
     reader?: { member: string | null; ownerMember: string | null };
     /** `now` of the digest, and the start of its day: a promise asked about earlier that day is asked in every copy of it. */
     ask?: { now: Date; since: string };
+    /** Only the promises the lists leave out: read out of a text that names no person and no date. */
+    unnamed?: boolean;
   },
 ): Promise<DigestLoopRow[]> {
   const cap = Math.max(1, Math.trunc(opts.cap));
@@ -484,7 +490,7 @@ export async function digestLoops(
     const old = `COALESCE(l.loop_type = ANY($2::text[]) AND ${staleLoopSql("l.", activity!, due!)}, false)`;
     return { stale: old, askHere: `(${mine} AND ${askablePromiseSql("l.", now!)} AND (l.asked_at IS NULL OR l.asked_at >= ${since}::timestamptz))` };
   })();
-  const r = await engine.query<Record<string, unknown>>(
+  const r = await queryWithoutJit<Record<string, unknown>>(engine,
     `SELECT * FROM (
        SELECT y.*, row_number() OVER (PARTITION BY y.section, y.checked ORDER BY y.due_at ASC NULLS LAST, y.opened_at ASC, y.id ASC) AS rn
          FROM (
@@ -497,7 +503,7 @@ export async function digestLoops(
          FROM open_loops l LEFT JOIN pages p ON p.slug = l.page_slug LEFT JOIN loop_threads t ON t.page_slug = l.page_slug
         WHERE l.status = 'open' AND l.loop_type = ANY($1::text[]) AND (l.page_slug IS NULL OR p.deleted_at IS NULL)
           AND NOT ${postponedSql("l.")} AND (NOT ${stale} OR ${askHere})
-          AND (l.loop_type <> 'commitment_owed_by_me' OR l.detector <> 'llm_extract' OR l.counterparty_label IS NOT NULL OR l.due_at IS NOT NULL OR l.kept_at IS NOT NULL)${opts.excludeDiary ? ` AND ${notDiaryPageSql("p")}` : ""}${andSourceScope("l.source_id", scope, params)}${own}${andFolderSlug("l.source_id", "l.page_slug")}${andFolderPage("l.page_slug")}${andFolderRow("fact", "l.fact_id")}${andNotRepeatedSql("l", "p", scope, params, opts.excludeDiary === true)}
+          AND ${opts.unnamed ? "" : "NOT "}(l.loop_type = 'commitment_owed_by_me' AND l.detector = 'llm_extract' AND l.counterparty_label IS NULL AND l.due_at IS NULL AND l.kept_at IS NULL)${opts.excludeDiary ? ` AND ${notDiaryPageSql("p")}` : ""}${andSourceScope("l.source_id", scope, params)}${own}${andFolderSlug("l.source_id", "l.page_slug")}${andFolderPage("l.page_slug")}${andFolderRow("fact", "l.fact_id")}${andNotRepeatedSql("l", scope, params, opts.excludeDiary === true, undefined, (k) => ` AND ${k}.loop_type = ANY($1::text[])`)}
          ) y
      ) x
      WHERE (x.rn > $3 AND x.rn <= $4) OR (x.remind AND $3 = 0)
@@ -523,8 +529,16 @@ export function loopFolderSql(alias: string): string {
   return `${andFolderSlug(`${alias}.source_id`, `${alias}.page_slug`)}${andFolderPage(`${alias}.page_slug`)}${andFolderRow("fact", `${alias}.fact_id`)}`;
 }
 
+/** SQL, to append to a WHERE over loops `l`: the page it came from is not deleted. No list shows such a loop, so an old button must not change it either. */
+const pageThereSql = (l: string): string =>
+  // scope: upstream `l` is a loop the caller may change; of its page only whether it is deleted is asked
+  ` AND NOT EXISTS (SELECT 1 FROM pages lp WHERE lp.slug = ${l}.page_slug AND lp.deleted_at IS NOT NULL)`;
+
+/** SQL: when the answer in force on a loop (table alias with its dot, or empty) was given. */
+const answeredSql = (l: string): string => `CASE WHEN ${l}status = 'open' THEN ${l}kept_at ELSE ${l}closed_at END`;
+
 const loopColumns = (l: string): string =>
-  `${["id", "source_id", "loop_type", "status", "kind", "summary", "counterparty_label", "page_slug", "due_at", "opened_at", "last_activity_at", "closed_at", "closed_by", "reply_check", "reply_check_reason"].map((c) => l + c).join(", ")}, ${snoozedSql(l)}`;
+  `${["id", "source_id", "loop_type", "status", "kind", "summary", "counterparty_label", "page_slug", "due_at", "opened_at", "last_activity_at", "closed_at", "closed_by", "reply_check", "reply_check_reason"].map((c) => l + c).join(", ")}, ${snoozedSql(l)}, ${answeredSql(l)} AS answered_at`;
 const LOOP_COLUMNS = loopColumns("");
 
 function toLoopRow(row: Record<string, unknown>): OpenLoopRow {
@@ -541,16 +555,24 @@ function toLoopRow(row: Record<string, unknown>): OpenLoopRow {
     opened_at: toIso(row["opened_at"])!,
     last_activity_at: toIso(row["last_activity_at"])!,
     closed_at: toIso(row["closed_at"]),
-    closed_by: (row["closed_by"] as string | null) ?? null,
+    closed_by: row["closed_by"] === "owner" ? (row["status"] === "done" ? "owner_done" : "owner_not_needed") : (row["closed_by"] as string | null) ?? null,
     reply_check: (row["reply_check"] as string | null | undefined) ?? null,
     reply_check_reason: (row["reply_check_reason"] as string | null | undefined) ?? null,
     snoozed_until: toIso(row["snoozed_until"]),
+    answered_at: toIso(row["answered_at"]),
   };
 }
 
 /**
- * Closes a reopen undoes: the reply judge's, the owner's one-tap closes from
- * Telegram, a later message that settled a promise or decision (llm_resolved),
+ * SQL: why loop `a` (alias with its dot, or empty) was closed. Closes from an
+ * app or the command line used to be stored as `owner`, whatever the answer
+ * was; the status tells which, here as in toLoopRow.
+ */
+const closeReasonSql = (a: string): string =>
+  `CASE WHEN ${a}closed_by = 'owner' THEN CASE ${a}status WHEN 'done' THEN 'owner_done' ELSE 'owner_not_needed' END ELSE ${a}closed_by END`;
+
+/**
+ * Closes a reopen undoes: the reply judge's, the owner's own, a later message that settled a promise or decision (llm_resolved),
  * and for one read out of a page the freshness close (staleness) and the
  * automated-mail cleanup (transactional).
  */
@@ -558,12 +580,12 @@ export const REOPENABLE_CLOSES: readonly string[] = ["not_reply_needed", "owner_
 
 /** SQL: a closed loop (table alias with its dot, or empty) a reopen may undo; a staleness close only of a read-out loop. */
 const reopenableSql = (a: string, closesParam: string): string =>
-  `${a}status IN ('dropped', 'done', 'stale') AND ${a}closed_by = ANY(${closesParam}::text[])
+  `${a}status IN ('dropped', 'done', 'stale') AND ${closeReasonSql(a)} = ANY(${closesParam}::text[])
    AND (${a}closed_by NOT IN ('staleness', 'transactional') OR ${a}detector = 'llm_extract')`;
 
 /**
  * The owner puts back a loop the reply judge closed (closed_by
- * `not_reply_needed`), the owner closed from Telegram (`owner_not_needed`,
+ * `not_reply_needed`), the owner closed (`owner_not_needed`,
  * `owner_done`), or that was set aside as no longer current, as automated mail
  * or as settled (`llm_resolved`; `staleness` and `transactional` for read-out loops only). It reopens with
  * the verdict `needed` stored for its current state, so the judge leaves it
@@ -571,11 +593,14 @@ const reopenableSql = (a: string, closesParam: string): string =>
  * kept_at, so the freshness close leaves it alone until a newer revision.
  * An open loop they postponed (snoozeLoop) is back on the list at once.
  * Null when no such loop is in scope; a loop closed any other way is not
- * touched. A dry run writes nothing.
+ * touched. `answer`: an Undo's, the answered_at it was offered for; one answered
+ * again since stays as it is, and so does any for null. A dry run writes nothing.
  */
-export async function reopenJudgedLoop(engine: Engine, scope: SourceScope, id: number, opts: { dryRun?: boolean } = {}): Promise<OpenLoopRow | null> {
+export async function reopenJudgedLoop(engine: Engine, scope: SourceScope, id: number, opts: { dryRun?: boolean; answer?: string | null } = {}): Promise<OpenLoopRow | null> {
   const params: unknown[] = [id, [...REOPENABLE_CLOSES]];
-  const where = `WHERE id = $1 AND ((${reopenableSql("", "$2")}) OR (status = 'open' AND snoozed_until > now()))${andSourceScope("source_id", scope, params)}${loopFolderSql("open_loops")}`;
+  const where = `WHERE id = $1 AND ((${reopenableSql("", "$2")}) OR (status = 'open' AND snoozed_until > now()))${andSourceScope("source_id", scope, params)}${loopFolderSql("open_loops")}${pageThereSql("open_loops")}${
+    // As exact as answered_at is handed out.
+    opts.answer === undefined ? "" : ` AND date_trunc('milliseconds', ${answeredSql("")}) <= $${params.push(opts.answer)}::text::timestamptz`}`;
   const r = await engine.query<Record<string, unknown>>(
     // scope: upstream `where` carries andSourceScope
     opts.dryRun
@@ -592,16 +617,18 @@ export async function reopenJudgedLoop(engine: Engine, scope: SourceScope, id: n
 /**
  * The owner closes a loop (done or dropped). Null when no open loop with that
  * id is in scope. A dry run returns the loop as it is and writes nothing.
+ * A drop stores no verdict on the reply, unlike ownerCloseLoop: an app drops a
+ * loop for any reason, and the reply judge would read it as "no reply needed".
  */
 export async function closeLoop(engine: Engine, scope: SourceScope, id: number, status: "done" | "dropped", opts: { dryRun?: boolean } = {}): Promise<OpenLoopRow | null> {
   const params: unknown[] = [id];
-  const where = `WHERE id = $1 AND status = 'open'${andSourceScope("source_id", scope, params)}${loopFolderSql("open_loops")}`;
+  const where = `WHERE id = $1 AND status = 'open'${andSourceScope("source_id", scope, params)}${loopFolderSql("open_loops")}${pageThereSql("open_loops")}`;
   params.push(status);
   const r = await engine.query<Record<string, unknown>>(
     // scope: upstream `where` carries andSourceScope
     opts.dryRun
       ? `SELECT ${LOOP_COLUMNS} FROM open_loops ${where}`
-      : `UPDATE open_loops SET status = $${params.length}, closed_at = NOW(), closed_by = 'owner', updated_at = NOW()
+      : `UPDATE open_loops SET status = $${params.length}, closed_at = NOW(), closed_by = '${status === "done" ? "owner_done" : "owner_not_needed"}', updated_at = NOW()
           ${where} RETURNING ${LOOP_COLUMNS}`,
     opts.dryRun ? params.slice(0, -1) : params,
   );
@@ -609,7 +636,7 @@ export async function closeLoop(engine: Engine, scope: SourceScope, id: number, 
 }
 
 /**
- * The owner closes an open loop from Telegram. `not_needed`: dropped with
+ * The owner closes an open loop from the digest or a list of promises. `not_needed`: dropped with
  * closed_by `owner_not_needed` and the stored verdict `not_needed` (the reply
  * judge reads it as the owner's word on that thread); `done`: done with
  * closed_by `owner_done`. Both reopen through reopenJudgedLoop. Null when no
@@ -617,7 +644,7 @@ export async function closeLoop(engine: Engine, scope: SourceScope, id: number, 
  */
 export async function ownerCloseLoop(engine: Engine, scope: SourceScope, id: number, action: "not_needed" | "done"): Promise<OpenLoopRow | null> {
   const params: unknown[] = [id];
-  const where = `WHERE id = $1 AND status = 'open'${andSourceScope("source_id", scope, params)}${loopFolderSql("open_loops")}`;
+  const where = `WHERE id = $1 AND status = 'open'${andSourceScope("source_id", scope, params)}${loopFolderSql("open_loops")}${pageThereSql("open_loops")}`;
   const set = action === "not_needed"
     ? `status = 'dropped', closed_by = 'owner_not_needed', reply_check = 'not_needed', reply_check_key = ${replyCheckKeySql("")},
        reply_check_reason = 'owner: not needed', reply_checked_at = NOW()`
@@ -639,11 +666,12 @@ export const SNOOZE_MAX_DAYS = 365;
  * `needed` and kept_at, so neither the judge nor the freshness close takes it
  * away; a newer message in its thread makes it a new question and shows it
  * early (wokenSql), and what settles it (a reply, a sentence that says so) still closes
- * it. Null when no open loop with that id is in scope. A dry run writes nothing.
+ * it. Null when no open loop with that id is in scope, or it is postponed and
+ * `unlessPostponed`. A dry run writes nothing.
  */
-export async function snoozeLoop(engine: Engine, scope: SourceScope, id: number, until: Date | null, opts: { dryRun?: boolean } = {}): Promise<OpenLoopRow | null> {
+export async function snoozeLoop(engine: Engine, scope: SourceScope, id: number, until: Date | null, opts: { dryRun?: boolean; unlessPostponed?: boolean } = {}): Promise<OpenLoopRow | null> {
   const params: unknown[] = [id];
-  const where = `WHERE id = $1 AND status = 'open'${andSourceScope("source_id", scope, params)}${loopFolderSql("open_loops")}`;
+  const where = `WHERE id = $1 AND status = 'open'${opts.unlessPostponed ? ` AND NOT ${postponedSql("")}` : ""}${andSourceScope("source_id", scope, params)}${loopFolderSql("open_loops")}${pageThereSql("open_loops")}`;
   if (!opts.dryRun) params.push(until === null ? null : until.toISOString());
   const r = await engine.query<Record<string, unknown>>(
     // scope: upstream `where` carries andSourceScope
@@ -680,7 +708,7 @@ export async function reopenForAdvice(engine: Engine, scope: SourceScope, id: nu
     `UPDATE open_loops SET status = 'open', closed_at = NULL, closed_by = NULL, asked_at = NOW(), updated_at = NOW(),
             ${shut("'needed'", "reply_check")}, ${shut(replyCheckKeySql(""), "reply_check_key")},
             ${shut(`'${ADVISED_REASON}'`, "reply_check_reason")}, ${shut("NOW()", "reply_checked_at")}
-      WHERE id = $1 AND ((status = 'open' AND NOT ${postponedSql("")}) OR ${adviceReopensSql("")})${andSourceScope("source_id", scope, params)}${loopFolderSql("open_loops")}
+      WHERE id = $1 AND ((status = 'open' AND NOT ${postponedSql("")}) OR ${adviceReopensSql("")})${andSourceScope("source_id", scope, params)}${loopFolderSql("open_loops")}${pageThereSql("open_loops")}
       RETURNING ${LOOP_COLUMNS}`,
     params,
   );
@@ -709,25 +737,143 @@ export async function markAsked(engine: Pick<Engine, "query">, ids: readonly num
       AND CASE WHEN snoozed_until IS NOT NULL THEN snoozed_until <= NOW() ELSE kept_at IS NULL OR kept_at < last_activity_at END`, [[...ids]]);
 }
 
-/** The loops postponed in scope and under the folder rules, the next one back first; at most `limit`, no diary pages with `excludeDiary`. */
+export interface PagedLoopRow extends OpenLoopRow {
+  /** The keyset position after this row: the exact time its list is ordered by (microseconds, UTC) and its id. */
+  cursor: string;
+}
+
+/** `t` is a time as answers and cursors carry it, on a day there is: Date reads 31 February on into March, Postgres refuses it. */
+export const isInstant = (t: string): boolean =>
+  /^[1-9]\d{3}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.(?:\d{3}){1,2}Z$/.test(t) && !Number.isNaN(Date.parse(t)) && new Date(t).toISOString().slice(0, 19) === t.slice(0, 19);
+
+/** A list cursor: `<time ISO, microseconds>_<id>`. */
+const LOOP_CURSOR_RE = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z)_([1-9]\d{0,14})$/;
+
+/** False for anything the set-aside lists did not write. */
+export const isLoopCursor = (cursor: string): boolean => isInstant(LOOP_CURSOR_RE.exec(cursor)?.[1] ?? "");
+
+/** SQL: the cursor of a row of `l` in a list ordered by the time `at`, then id. */
+const cursorSql = (at: string): string => `to_char(${at} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') || '_' || l.id AS cursor`;
+
+/** SQL, to append to a WHERE: the rows of `l` past `cursor` in a list ordered by the time `at`, then id. */
+function pastCursorSql(at: string, op: "<" | ">", cursor: string | null | undefined, params: unknown[]): string {
+  const m = cursor ? LOOP_CURSOR_RE.exec(cursor) : null;
+  if (!m) return "";
+  params.push(m[1], Number(m[2]));
+  // `::text` first: a bare timestamptz parameter goes through the driver's Date on Postgres and loses the microseconds.
+  return ` AND (${at}, l.id) ${op} ($${params.length - 1}::text::timestamptz, $${params.length}::bigint)`;
+}
+
+/** The loops postponed in scope and under the folder rules, the next one back first, `limit` at a time after `cursor`; no diary pages with `excludeDiary`. */
 export async function postponedLoops(
-  engine: Engine, scope: SourceScope, opts: { limit: number; ids?: readonly number[]; excludeDiary?: boolean },
-): Promise<OpenLoopRow[]> {
+  engine: Engine, scope: SourceScope, opts: { limit: number; cursor?: string | null; ids?: readonly number[]; excludeDiary?: boolean },
+): Promise<PagedLoopRow[]> {
   const params: unknown[] = [];
+  const after = pastCursorSql("l.snoozed_until", ">", opts.cursor, params);
   let only = "";
   if (opts.ids !== undefined) {
     params.push([...opts.ids]);
     only = ` AND l.id = ANY($${params.length}::bigint[])`;
   }
   const r = await engine.query<Record<string, unknown>>(
-    `SELECT ${loopColumns("l.")}
+    `SELECT ${loopColumns("l.")}, ${cursorSql("l.snoozed_until")}
        FROM open_loops l LEFT JOIN pages p ON p.slug = l.page_slug
-      WHERE ${postponedSql("l.")} AND (l.page_slug IS NULL OR p.deleted_at IS NULL)${only}${opts.excludeDiary ? ` AND ${notDiaryPageSql("p")}` : ""}${andSourceScope("l.source_id", scope, params)}${andFolderSlug("l.source_id", "l.page_slug")}${andFolderPage("l.page_slug")}${andFolderRow("fact", "l.fact_id")}
+      WHERE ${postponedSql("l.")} AND (l.page_slug IS NULL OR p.deleted_at IS NULL)${after}${only}${opts.excludeDiary ? ` AND ${notDiaryPageSql("p")}` : ""}${andSourceScope("l.source_id", scope, params)}${andFolderSlug("l.source_id", "l.page_slug")}${andFolderPage("l.page_slug")}${andFolderRow("fact", "l.fact_id")}
       ORDER BY l.snoozed_until, l.id
       LIMIT ${Math.min(Math.max(Math.trunc(opts.limit), 1), 200)}`,
     params,
   );
-  return r.rows.map(toLoopRow);
+  return r.rows.map((row) => ({ ...toLoopRow(row), cursor: String(row["cursor"]) }));
+}
+
+/** The parts of the page of promises, as the morning digest divides them; `ask` is its "Still open?". */
+export type PromiseSection = "owe" | "owed" | "waiting" | "ask";
+export const PROMISE_SECTIONS: readonly PromiseSection[] = ["owe", "owed", "waiting", "ask"];
+
+export interface PromiseRow extends PagedLoopRow {
+  /** Since when it counts: a conversation can be read long after it was said (content.ts saidAt). */
+  since: string;
+  /** As in DigestLoopRow. */
+  dueIsDate: boolean;
+}
+
+/** A cursor of openPromises: `<due, or none>_<since>_<id>_<when the first page was read>`, times as in LOOP_CURSOR_RE, the last with milliseconds. */
+const PROMISE_CURSOR_RE = /^(none|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z)_(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z)_([1-9]\d{0,14})_(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)$/;
+
+export interface PromiseCursor { due: string | null; since: string; id: number; asOf: Date }
+/** Null for anything openPromises did not write. */
+export function parsePromiseCursor(cursor: string): PromiseCursor | null {
+  const m = PROMISE_CURSOR_RE.exec(cursor);
+  if (!m || [m[1]!, m[2]!, m[4]!].some((t) => t !== "none" && !isInstant(t))) return null;
+  return { due: m[1] === "none" ? null : m[1]!, since: m[2]!, id: Number(m[3]), asOf: new Date(m[4]!) };
+}
+
+/** Bounds of a time, each optional: at or after `from`, before `to` (ISO instants). */
+export interface TimeBounds { from?: string; to?: string }
+
+/** One read whose SQL Postgres would compile for longer than it runs. Inside a caller's transaction it runs as it is: the setting would outlive it there. */
+async function queryWithoutJit<T>(engine: Engine, sql: string, params: unknown[]): Promise<{ rows: T[] }> {
+  if (engine.kind !== "postgres" || engine.root !== undefined) return engine.query<T>(sql, params);
+  return engine.transaction(async (tx) => {
+    await tx.exec("SET LOCAL jit = off");
+    return tx.query<T>(sql, params);
+  });
+}
+
+/**
+ * One person's open promises of one section, the one due first leads, then the oldest; `limit` at a time after
+ * `cursor`. `now` is when the first page was read, for every page (PromiseCursor.asOf): what counts as old, and so the
+ * order, goes by it. Whether one is still open and may be read is asked anew. The digest's rules (digestLoops) without its limits: nothing is left out for naming nobody, for having been
+ * asked about, or for the reply judge not having read it yet. `scope` is the person's write scope; `reader` keeps to
+ * what is their own in it. `due`: "none", or the bounds of the due day (`days`: UTC midnights, for a due date without a
+ * time) with the same bounds as instants in the reader's zone (`times`).
+ */
+export async function openPromises(
+  engine: Engine, scope: SourceScope,
+  opts: {
+    section: PromiseSection; limit: number; cursor?: string | null; now: Date; excludeDiary?: boolean;
+    reader: { member: string | null; ownerMember: string | null };
+    kinds?: readonly string[]; words?: readonly string[]; since?: TimeBounds; due?: "none" | { days: TimeBounds; times: TimeBounds };
+  },
+): Promise<PromiseRow[]> {
+  const cutoffs = staleCutoffs(opts.now);
+  const params: unknown[] = [cutoffs.activity, cutoffs.due];
+  const push = (v: unknown): string => `$${params.push(v)}`;
+  const ofType = (l: string, types: readonly string[]) => `${l}.loop_type IN (${types.map((t) => `'${t}'`).join(", ")})`;
+  const types = opts.section === "owed" ? ["commitment_owed_to_me"] : opts.section === "waiting" ? DIGEST_WAITING_TYPES : ["commitment_owed_by_me"];
+  const stale = `COALESCE(${staleLoopSql("l.", "$1", "$2")}, false)`;
+  const since = `CASE WHEN l.loop_type LIKE 'commitment%' AND (l.kind <> 'mail' OR ${stale}) THEN l.last_activity_at ELSE l.opened_at END`;
+  const dueIsDate = `(l.due_at IS NOT NULL AND (l.detector = 'llm_extract' OR (l.kind = 'calendar' AND ${allDayEventSql("t", "p")})))`;
+  const within = (at: string, b: TimeBounds): string =>
+    ["true", ...(b.from === undefined ? [] : [`${at} >= ${push(b.from)}::text::timestamptz`]), ...(b.to === undefined ? [] : [`${at} < ${push(b.to)}::text::timestamptz`])].join(" AND ");
+  const where = [ofType("l", types)];
+  if (opts.section === "owe" || opts.section === "ask") where.push(`${opts.section === "ask" ? "" : "NOT "}${stale}`);
+  if (opts.kinds !== undefined) where.push(`l.kind = ANY(${push([...opts.kinds])}::text[])`);
+  for (const w of opts.words ?? []) {
+    const like = push(`%${escapeLike(w)}%`);
+    where.push(`(l.summary ILIKE ${like} OR l.counterparty_label ILIKE ${like})`);
+  }
+  if (opts.since) where.push(within(since, opts.since));
+  if (opts.due === "none") where.push("l.due_at IS NULL");
+  else if (opts.due) where.push(`l.due_at IS NOT NULL AND CASE WHEN ${dueIsDate} THEN ${within("l.due_at", opts.due.days)} ELSE ${within("l.due_at", opts.due.times)} END`);
+  const after = opts.cursor ? parsePromiseCursor(opts.cursor) : null;
+  if (after) {
+    // `::text` as in pastCursorSql.
+    where.push(`(COALESCE(l.due_at, 'infinity'), ${since}, l.id) > (${push(after.due ?? "infinity")}::text::timestamptz, ${push(after.since)}::text::timestamptz, ${push(after.id)}::bigint)`);
+  }
+  const text = (at: string) => `to_char(${at} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
+  const r = await queryWithoutJit<Record<string, unknown>>(engine,
+    `SELECT ${loopColumns("l.")}, ${since} AS since, ${dueIsDate} AS due_is_date,
+            COALESCE(${text("l.due_at")}, 'none') || '_' || ${text(since)} || '_' || l.id AS cursor
+       FROM open_loops l LEFT JOIN pages p ON p.slug = l.page_slug LEFT JOIN loop_threads t ON t.page_slug = l.page_slug
+      WHERE l.status = 'open' AND ${where.join(" AND ")} AND NOT ${postponedSql("l.")} AND ${ownSourceSql("l.source_id", opts.reader, params)}
+        AND (l.page_slug IS NULL OR p.deleted_at IS NULL)${opts.excludeDiary ? ` AND ${notDiaryPageSql("p")}` : ""}${andSourceScope("l.source_id", scope, params)}${loopFolderSql("l")}${
+    andNotRepeatedSql("l", scope, params, opts.excludeDiary === true, undefined, (k) => ` AND ${ofType(k, types)} AND ${ownSourceSql(`${k}.source_id`, opts.reader, params)}`)}
+      ORDER BY COALESCE(l.due_at, 'infinity'), ${since}, l.id
+      LIMIT ${Math.min(Math.max(Math.trunc(opts.limit), 1), 200)}`,
+    params,
+  );
+  return r.rows.map((row) => ({ ...toLoopRow(row), since: toIso(row["since"])!, dueIsDate: row["due_is_date"] === true, cursor: `${String(row["cursor"])}_${opts.now.toISOString()}` }));
 }
 
 /** Loops by id in scope (and the folder rules), whatever their state; for telling "closed already" from "not yours". */
@@ -735,19 +881,11 @@ export async function loopsById(engine: Engine, scope: SourceScope, ids: readonl
   if (ids.length === 0) return [];
   const params: unknown[] = [[...ids]];
   const r = await engine.query<Record<string, unknown>>(
-    `SELECT ${LOOP_COLUMNS} FROM open_loops WHERE id = ANY($1::bigint[])${andSourceScope("source_id", scope, params)}${loopFolderSql("open_loops")}`,
+    `SELECT ${LOOP_COLUMNS} FROM open_loops WHERE id = ANY($1::bigint[])${andSourceScope("source_id", scope, params)}${loopFolderSql("open_loops")}${pageThereSql("open_loops")}`,
     params,
   );
   return r.rows.map(toLoopRow);
 }
-
-export interface ClosedLoopRow extends OpenLoopRow {
-  /** The keyset position after this row: its exact close time (microseconds, UTC) and id. */
-  cursor: string;
-}
-
-/** A closed-list cursor: `<closed_at ISO, microseconds>_<id>`. */
-export const CLOSED_CURSOR_RE = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z)_([1-9]\d{0,14})$/;
 
 /**
  * Loops closed one of the ways a reopen undoes (`closedBy`, a subset of
@@ -759,17 +897,12 @@ export const CLOSED_CURSOR_RE = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z)_
 export async function closedLoops(
   engine: Engine, scope: SourceScope,
   opts: { closedBy: readonly string[]; limit: number; cursor?: string | null; ids?: readonly number[]; excludeDiary?: boolean },
-): Promise<ClosedLoopRow[]> {
+): Promise<PagedLoopRow[]> {
   const closedBy = opts.closedBy.filter((c) => REOPENABLE_CLOSES.includes(c));
   if (closedBy.length === 0) return [];
   const limit = Math.min(Math.max(Math.trunc(opts.limit), 1), 200);
   const params: unknown[] = [closedBy];
-  let after = "";
-  const m = opts.cursor ? CLOSED_CURSOR_RE.exec(opts.cursor) : null;
-  if (m) {
-    params.push(m[1], Number(m[2]));
-    after = ` AND (l.closed_at, l.id) < ($${params.length - 1}::timestamptz, $${params.length}::bigint)`;
-  }
+  const after = pastCursorSql("l.closed_at", "<", opts.cursor, params);
   let only = "";
   if (opts.ids !== undefined) {
     params.push([...opts.ids]);
@@ -778,7 +911,7 @@ export async function closedLoops(
   const r = await engine.query<Record<string, unknown>>(
     `SELECT l.id, l.source_id, l.loop_type, l.status, l.kind, l.summary, l.counterparty_label, l.page_slug,
             l.due_at, l.opened_at, l.last_activity_at, l.closed_at, l.closed_by, l.reply_check, l.reply_check_reason, ${snoozedSql("l.")},
-            to_char(l.closed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') || '_' || l.id AS cursor
+            ${cursorSql("l.closed_at")}
        FROM open_loops l LEFT JOIN pages p ON p.slug = l.page_slug
       WHERE ${reopenableSql("l.", "$1")} AND l.closed_at IS NOT NULL
         AND (l.page_slug IS NULL OR p.deleted_at IS NULL)${after}${only}${opts.excludeDiary ? ` AND ${notDiaryPageSql("p")}` : ""}${andSourceScope("l.source_id", scope, params)}${andFolderSlug("l.source_id", "l.page_slug")}${andFolderPage("l.page_slug")}${andFolderRow("fact", "l.fact_id")}
@@ -855,7 +988,7 @@ export async function muteLoop(
   if (!first) return null;
   if (opts.dryRun) return { ...await run(engine, first), dry_run: true };
   return engine.transaction(async (tx) => {
-    await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`memrain:loop-mutes:${first.source_id}`]);
+    await lockLoopMutes(tx, first.source_id);
     // Read the key again under the lock: an unmute that held it may have re-keyed the loop.
     const row = await readLoop(tx);
     return row ? run(tx, row) : null;

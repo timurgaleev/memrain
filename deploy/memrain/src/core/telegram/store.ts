@@ -16,7 +16,10 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Engine } from "../engine/interface.ts";
 import { loadKek, seal, telegramBotTokenAad, unseal, VaultError, type Kek } from "../connectors/vault.ts";
 import { OWNER_DIGEST_KEY, OWNER_DIGEST_SQL } from "../digest/daemon.ts";
+import type { InlineKeyboard } from "./actions.ts";
 import { sendFailure } from "./api.ts";
+import { startLockHeartbeat, tryAcquireDbLock, type DbLockHandle } from "../db-lock.ts";
+import { deadlockSafeTransaction } from "../retry.ts";
 
 const PATH_PREFIX = "mtg_";
 /** A path segment must look like one before anything is hashed against it. */
@@ -311,9 +314,10 @@ export async function listChats(engine: Engine, opts: { limit?: number; cursor?:
 
 /**
  * The maintenance cycle's Telegram purge, in bounded batches: unconfirmed
- * chats past their confirm time, link codes past the day the hourly limit
- * and the audit need them, send leases run out, and update ids past their
- * 14 days (telegram_updates_received_idx).
+ * chats past their confirm time, link codes past the day the hourly limit and
+ * the audit need them, send leases run out, holds of runs that died
+ * (holdUpdate), and update ids past their 14 days
+ * (telegram_updates_received_idx).
  */
 export async function purgeTelegram(
   engine: Pick<Engine, "query">, batch = 1000,
@@ -330,6 +334,11 @@ export async function purgeTelegram(
   );
   const leases = await engine.query(
     `DELETE FROM telegram_send_leases WHERE id IN (SELECT id FROM telegram_send_leases WHERE expires_at < now() LIMIT $1) RETURNING 1`,
+    [batch],
+  );
+  await engine.query(
+    `DELETE FROM cycle_locks WHERE id IN (
+       SELECT id FROM cycle_locks WHERE id LIKE 'telegram:%' AND last_refreshed_at < now() - interval '1 hour' LIMIT $1)`,
     [batch],
   );
   const updates = await engine.query(
@@ -427,14 +436,57 @@ export async function takeSendLease(
 ): Promise<string | null> {
   return engine.transaction(async (tx) => {
     await lockChat(tx, chatId);
-    if (!(await allowed(tx))) return null;
-    const r = await tx.query<{ id: string }>(
-      `INSERT INTO telegram_send_leases (chat_id, link_id, expires_at)
-       SELECT chat_id, link_id, to_timestamp($2::double precision / 1000) FROM telegram_chats WHERE chat_id = $1::bigint
-       RETURNING id::text AS id`,
-      [chatId, leaseClock.now() + UNCERTAIN_SEND_MS],
-    );
-    return r.rows[0]?.id ?? null;
+    return insertLease(tx, chatId, allowed);
+  });
+}
+
+async function insertLease(tx: Engine, chatId: string, allowed: (tx: Engine) => Promise<boolean>): Promise<string | null> {
+  if (!(await allowed(tx))) return null;
+  const r = await tx.query<{ id: string }>(
+    `INSERT INTO telegram_send_leases (chat_id, link_id, expires_at)
+     SELECT chat_id, link_id, to_timestamp($2::double precision / 1000) FROM telegram_chats WHERE chat_id = $1::bigint
+     RETURNING id::text AS id`,
+    [chatId, leaseClock.now() + UNCERTAIN_SEND_MS],
+  );
+  return r.rows[0]?.id ?? null;
+}
+
+/**
+ * A reply's send starts within this time of taking its lease, or the job waits
+ * and takes it again (job.ts sendReply). With TELEGRAM_SEND_TIMEOUT_MS on top
+ * it ends well inside UPDATE_HOLD_MINUTES, so a send is over before another
+ * run can take the update.
+ */
+export const SEND_START_MS = 30_000;
+
+export type ReplyLease =
+  /** `uncertain`: a run before this one may have sent the reply already. */
+  | { lease: string; uncertain: boolean }
+  | { stop: "finished" | "revoked" };
+
+/**
+ * takeSendLease for the reply to an update, by the run that holds it (`own`).
+ * The update names its latest lease (pending_lease): one still there when a
+ * run begins to send is from a run that stopped in its send.
+ */
+export async function takeReplyLease(
+  engine: Engine, updateId: number, chatId: string, own: (tx: Engine) => Promise<void>, allowed: (tx: Engine) => Promise<boolean>,
+): Promise<ReplyLease> {
+  return engine.transaction(async (tx) => {
+    await lockChat(tx, chatId);
+    await own(tx);
+    const row = (await tx.query<{ state: UpdateState; pending_reply: string | null; id: string | null }>(
+      `SELECT u.state, u.pending_reply, l.id::text AS id
+         FROM telegram_updates u LEFT JOIN telegram_send_leases l ON l.id = u.pending_lease WHERE u.update_id = $1`,
+      [updateId],
+    )).rows[0];
+    if (row !== undefined && isFinished(row.state)) return { stop: "finished" };
+    const lease = await insertLease(tx, chatId, allowed);
+    if (lease === null) return { stop: "revoked" };
+    const kept = row?.pending_reply != null ? readPending(row.pending_reply) : null;
+    await tx.query(`UPDATE telegram_updates SET pending_lease = $2::bigint, pending_reply = $3 WHERE update_id = $1`,
+      [updateId, lease, kept !== null ? JSON.stringify({ text: kept.text, markup: kept.markup }) : null]);
+    return { lease, uncertain: row?.id != null && kept?.waits !== true };
   });
 }
 
@@ -475,7 +527,7 @@ export async function setChatThread(engine: Engine, chatId: string, threadId: st
 
 // ---- updates ----
 
-/** Take an update id once. False when it was taken before (a re-delivery). The cycle clears old ids (purgeTelegram). */
+/** Take the update id of a link code once. False when it was taken before (a re-delivery). The cycle clears old ids (purgeTelegram). */
 export async function claimUpdate(engine: Engine, updateId: number): Promise<boolean> {
   const r = await engine.query(
     `INSERT INTO telegram_updates (update_id) VALUES ($1) ON CONFLICT (update_id) DO NOTHING RETURNING update_id`,
@@ -484,20 +536,109 @@ export async function claimUpdate(engine: Engine, updateId: number): Promise<boo
   return r.rows.length > 0;
 }
 
-/** Whether an update id was taken already; reads only. */
-export async function updateSeen(engine: Engine, updateId: number): Promise<boolean> {
-  return (await engine.query(`SELECT 1 FROM telegram_updates WHERE update_id = $1`, [updateId])).rows.length > 0;
-}
-
 export async function releaseUpdate(engine: Engine, updateId: number): Promise<void> {
   await engine.query(`DELETE FROM telegram_updates WHERE update_id = $1 AND state = 'received'`, [updateId]).catch(() => {});
 }
 
 export type UpdateState = "received" | "queued" | "answering" | "answered" | "failed" | "dropped";
 
-/** Move a just-taken update to `queued`, unless its job already moved it further. */
-export async function markQueued(engine: Engine, updateId: number): Promise<void> {
-  await engine.query(`UPDATE telegram_updates SET state = 'queued' WHERE update_id = $1 AND state = 'received'`, [updateId]);
+function isFinished(state: UpdateState | null): boolean {
+  return state === "answered" || state === "failed" || state === "dropped";
+}
+
+/** SQL: the update is not finished. A finished one never changes again. */
+const UNFINISHED = "telegram_updates.state NOT IN ('answered', 'failed', 'dropped')";
+
+/** The state an update ended in; null while it has not. */
+export async function finishedState(engine: Engine, updateId: number): Promise<UpdateState | null> {
+  const state = await updateState(engine, updateId);
+  return isFinished(state) ? state : null;
+}
+
+/** How long a run holds its update without renewing it: a run that died gives it up after that. */
+const UPDATE_HOLD_MINUTES = 1;
+/** The same for the takeover: the wait an operator sets for other locks would outlast the queue's patience with a waiting job. */
+const TAKEOVER_SECONDS = UPDATE_HOLD_MINUTES * 60;
+const RENEW_HOLD_MS = 15_000;
+
+/** Another run holds the update now: this one must stop. */
+export class UpdateLostError extends Error {
+  constructor() {
+    super("telegram_update: another run holds this update");
+    this.name = "UpdateLostError";
+  }
+}
+
+/** One run's hold on an update. */
+export interface UpdateRun {
+  id: number;
+  /** Aborts when the job is stopped or the hold is lost. */
+  signal: AbortSignal;
+  /**
+   * Inside a transaction: its writes count only while this run holds the
+   * update, and no other run takes it before they are saved. Throws
+   * UpdateLostError once another run has it.
+   */
+  own: (tx: Engine) => Promise<void>;
+  /** `fn` in a transaction this run owns. */
+  write: <T>(fn: (tx: Engine) => Promise<T>) => Promise<T>;
+  lost: () => boolean;
+  release: () => Promise<void>;
+}
+
+/**
+ * Hold an update for the whole of one run, so two runs of it never work at the
+ * same time; null while another run holds it. The hold is a `cycle_locks` row,
+ * renewed until the run ends or its job is stopped. A run that died leaves it
+ * to run out (purgeTelegram clears the row).
+ */
+export async function holdUpdate(engine: Engine, updateId: number, signal?: AbortSignal): Promise<UpdateRun | null> {
+  const lock = await tryAcquireDbLock(engine, `telegram:update:${updateId}`, UPDATE_HOLD_MINUTES, TAKEOVER_SECONDS);
+  if (lock === null) return null;
+  const beat = startLockHeartbeat(lock, { intervalMs: RENEW_HOLD_MS });
+  signal?.addEventListener("abort", beat.stop, { once: true });
+  let lost = false;
+  const own = async (tx: Engine) => {
+    if (await lock.refresh(tx)) return;
+    lost = true;
+    throw new UpdateLostError();
+  };
+  return {
+    id: updateId,
+    signal: signal !== undefined ? AbortSignal.any([signal, beat.signal]) : beat.signal,
+    own,
+    write: (fn) => deadlockSafeTransaction(engine, async (tx) => {
+      await own(tx);
+      return fn(tx);
+    }),
+    lost: () => lost || beat.signal.aborted,
+    release: async () => {
+      beat.stop();
+      // One that cannot be deleted now runs out on its own.
+      await lock.release().catch(() => {});
+    },
+  };
+}
+
+/** Put an update on record as queued. False when it is there already, further than `received`. */
+export async function openUpdate(tx: Engine, updateId: number): Promise<boolean> {
+  const r = await tx.query(
+    `INSERT INTO telegram_updates (update_id, state) VALUES ($1, 'queued')
+     ON CONFLICT (update_id) DO UPDATE SET state = 'queued' WHERE telegram_updates.state = 'received'
+     RETURNING update_id`,
+    [updateId],
+  );
+  return r.rows.length > 0;
+}
+
+/**
+ * The turn to redraw one message: redraws of it go one after another, each
+ * from the items as they stand by then, so an older view never lands last.
+ * Null while another run has it. Like an update's hold it runs out by itself;
+ * a redraw that begins within SEND_START_MS ends before that.
+ */
+export async function takeRedraw(engine: Engine, chatId: string, messageId: number): Promise<DbLockHandle | null> {
+  return tryAcquireDbLock(engine, `telegram:redraw:${chatId}:${messageId}`, UPDATE_HOLD_MINUTES, TAKEOVER_SECONDS);
 }
 
 /**
@@ -515,28 +656,48 @@ export async function claimAnswer(engine: Engine, updateId: number): Promise<boo
   return r.rows.length > 0;
 }
 
-/** Set an update's state; a reply waiting out a 429 (holdPendingReply) is cleared with it. */
+/** Set an update's state unless it is finished; a reply kept for the next run (holdPendingReply) is cleared with it. */
 export async function setUpdateState(engine: Engine, updateId: number, state: UpdateState): Promise<void> {
   await engine.query(
     `INSERT INTO telegram_updates (update_id, state) VALUES ($1, $2)
-     ON CONFLICT (update_id) DO UPDATE SET state = EXCLUDED.state, pending_reply = NULL, pending_lease = NULL`,
+     ON CONFLICT (update_id) DO UPDATE SET state = EXCLUDED.state, pending_reply = NULL, pending_lease = NULL WHERE ${UNFINISHED}`,
     [updateId, state],
   );
 }
 
-/** Keep a reply Telegram rate limited, and the lease holding its chat, until the job runs again. */
-export async function holdPendingReply(engine: Engine, updateId: number, text: string, lease: string): Promise<void> {
-  await engine.query(`UPDATE telegram_updates SET pending_reply = $2, pending_lease = $3::bigint WHERE update_id = $1`, [updateId, text, lease]);
+/** `waits`: Telegram refused it for now, so no send of it is under way and its lease only holds the chat. */
+interface PendingReply { text: string; markup: InlineKeyboard | null; waits?: boolean }
+
+/**
+ * Keep a reply not sent yet with its button, and (one Telegram rate limited) the lease holding its chat, until the job runs
+ * again. A button press keeps its toast here until the message is redrawn.
+ */
+export async function holdPendingReply(engine: Engine, updateId: number, reply: PendingReply, lease: string | null): Promise<void> {
+  await engine.query(
+    `UPDATE telegram_updates SET pending_reply = $2, pending_lease = COALESCE($3::bigint, pending_lease)
+      WHERE update_id = $1 AND ${UNFINISHED}`,
+    [updateId, JSON.stringify(lease !== null ? { ...reply, waits: true } : reply), lease]);
 }
 
-/** The reply waiting to be sent for an update, with its lease; null when none waits. */
-export async function pendingReply(engine: Engine, updateId: number): Promise<{ text: string; lease: string | null } | null> {
+/** The reply waiting to be sent for an update, with the lease that holds its chat while it waits out a rate limit; null when none waits. */
+export async function pendingReply(engine: Engine, updateId: number): Promise<PendingReply & { lease: string | null } | null> {
   const r = await engine.query<{ pending_reply: string | null; pending_lease: string | null }>(
     `SELECT pending_reply, pending_lease::text AS pending_lease FROM telegram_updates WHERE update_id = $1`,
     [updateId],
   );
   const row = r.rows[0];
-  return row?.pending_reply != null ? { text: row.pending_reply, lease: row.pending_lease } : null;
+  if (row?.pending_reply == null) return null;
+  const { text, markup, waits } = readPending(row.pending_reply);
+  return { text, markup, lease: waits === true ? row.pending_lease : null };
+}
+
+/** An earlier release kept the bare text. */
+function readPending(kept: string): PendingReply {
+  try {
+    const r = JSON.parse(kept) as Partial<PendingReply> | null;
+    if (typeof r?.text === "string") return { text: r.text, markup: r.markup ?? null, waits: r.waits === true };
+  } catch { /* bare text */ }
+  return { text: kept, markup: null };
 }
 
 export async function updateState(engine: Engine, updateId: number): Promise<UpdateState | null> {

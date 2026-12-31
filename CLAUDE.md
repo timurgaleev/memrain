@@ -97,8 +97,10 @@ lost disk data is high.
 - Memrain calls Bedrock for embeddings (Amazon Titan Text Embeddings v2)
   and for Claude models: Haiku for cheap utility calls (query expansion,
   rerank, connector facts) and, by default, the Ask chat; Sonnet for facts,
-  synthesis and `think`; Opus for the deep synthesis tier. Every Claude call is an opt-in paid
-  feature, off by default, and held against its own budget. Ask, the paid
+  synthesis and `think`; Opus for the deep synthesis tier. Every Claude call is a paid
+  feature, off in the code, and held against its own budget. The first start of
+  a new database turns on Ask and the reply check under a $1.00 daily cap
+  (`src/core/fresh-install.ts`). Ask, the paid
   daemons and connectors also need the brain's daily spend cap
   (`MEMRAIN_DAILY_BUDGET_USD`) and refuse without it; other paid paths count
   against that cap only when it is set.

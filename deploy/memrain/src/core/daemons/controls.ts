@@ -13,6 +13,8 @@ import type { Engine } from "../engine/interface.ts";
 import { appendAudit, auditDir } from "../audit-week-file.ts";
 
 export const ALL = "*";
+/** The lock the one running scheduler holds. Here, not in scheduler.ts: the digest reads it, and the scheduler loads the digest. */
+export const DAEMON_LOCK_ID = "memrain-daemons";
 /** Failed runs in a row after which the scheduler pauses a daemon. */
 export const AUTO_PAUSE_AFTER_FAILURES = 5;
 export const AUTO_PAUSE_REASON = "auto:failures";

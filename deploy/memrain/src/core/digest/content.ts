@@ -45,7 +45,7 @@ import { andFolderPage, andFolderSlug } from "../folder-access.ts";
 import { andSourceScope, type SourceScope } from "../source-scope.ts";
 import { modelReadablePageSql } from "../model-read-opt-out.ts";
 import { addDays, localDateTime, localDayStart } from "../daemons/cron.ts";
-import { allDayEventSql, digestLoops, LOOPS_MAX_SYNC_AGE_HOURS, notDiaryPageSql, REOPENED_REASON, syncFreshness, type DigestLoopRow } from "../loops/store.ts";
+import { allDayEventSql, digestLoops, LOOPS_MAX_SYNC_AGE_HOURS, notDiaryPageSql, REOPENED_REASON, syncFreshness, type DigestLoopRow, type PromiseSection } from "../loops/store.ts";
 import { providerName } from "../connectors/revocations.ts";
 import { unreadablePages } from "../loops/extract.ts";
 import { ASK_WAIT_DAYS } from "../loops/freshness.ts";
@@ -136,6 +136,8 @@ export interface DigestData {
   unchecked?: number;
   /** Promises nobody followed up, the oldest first: asked about once. */
   ask?: DigestLoop[];
+  /** Open promises without a person or a date: in no list and no total. */
+  unnamed?: number;
   /** Conversations given up on since yesterday: no reading of them gave a usable answer. */
   unread?: number;
   /** Mail, chat or calendar accounts of the reader without a clean sync for a day. */
@@ -266,15 +268,20 @@ export async function readDigest(
     const [from, to] = dayWindow(date, tz);
     const shownEvents = await dayEvents(engine, access, scope, date, tz);
 
-    const loops = new Map<number, DigestLoopRow>();
     const remindWindows = REMIND_AFTER_DAYS.map(d => dayWindow(addDays(date, -d), tz));
-    for (let page = 0; page < MAX_PAGES; page++) {
-      const offset = page * PAGE_ROWS;
-      const rows = await digestLoops(engine, scope, { cap: PAGE_ROWS, offset, remindWindows, excludeDiary: access.remote, judged, ...(reader ? { reader, ask: { now, since: from } } : {}) });
-      const closed = await closedPageSlugs(engine, rows.map(l => l.page_slug).filter((s): s is string => s !== null), access.remote);
-      for (const l of rows) if ((l.page_slug === null || !closed.has(l.page_slug)) && !advice?.covered.has(l.id)) loops.set(l.id, l);
-      if (!rows.some(l => l.rank === offset + PAGE_ROWS)) break;
-    }
+    const readLoops = async (unnamed: boolean): Promise<Map<number, DigestLoopRow>> => {
+      const loops = new Map<number, DigestLoopRow>();
+      for (let page = 0; page < MAX_PAGES; page++) {
+        const offset = page * PAGE_ROWS;
+        const rows = await digestLoops(engine, scope, { cap: PAGE_ROWS, offset, remindWindows, excludeDiary: access.remote, judged, unnamed, ...(reader ? { reader, ask: { now, since: from } } : {}) });
+        const closed = await closedPageSlugs(engine, rows.map(l => l.page_slug).filter((s): s is string => s !== null), access.remote);
+        for (const l of rows) if ((l.page_slug === null || !closed.has(l.page_slug)) && !advice?.covered.has(l.id)) loops.set(l.id, l);
+        if (!rows.some(l => l.rank === offset + PAGE_ROWS)) break;
+      }
+      return loops;
+    };
+    const loops = await readLoops(false);
+    const unnamed = (await readLoops(true)).size;
     // An unchecked loop waits for the judge only where the judge can still ask; elsewhere, and where its last call
     // gave no verdict, it is listed as it is. A failed call ends the run early, so it stands for its whole source.
     const pending = new Set<string>();
@@ -318,6 +325,7 @@ export async function readDigest(
       waitingTotal: waiting.total,
       notChecked: listed.filter(l => !l.checked && l.section !== "ask").length,
       unchecked: loops.size - listed.length,
+      ...(unnamed === 0 ? {} : { unnamed }),
       ask: ask.map(toLoop),
       ...(await gaps(engine, scope, reader, now)),
     };
@@ -418,6 +426,10 @@ function shownReasonText(reason: string | null | undefined): string | null {
   return text === REOPENED_REASON ? "kept by you" : text;
 }
 
+/** The page of promises in the person's panel at `list` (listUrl), on one of its parts. */
+export const promisesUrl = (list: string | null, section?: PromiseSection): string | null =>
+  (list === null ? null : `${list}#promises${section === undefined ? "" : `/${section}`}`);
+
 /** A numbered list of a digest. */
 export interface DigestList {
   icon: string;
@@ -425,6 +437,8 @@ export interface DigestList {
   items: DigestItemView[];
   /** Items of this list the digest does not show. */
   more: number;
+  /** Where the page of promises shows the whole list; absent when it is drawn from several of its parts. */
+  section?: PromiseSection;
   /** An italic line under the list. */
   foot?: string;
 }
@@ -453,6 +467,8 @@ export interface DigestView {
   headline: string;
   /** Today's priorities, Your promises, Waiting on you, Still open?: the ones with something in them, in this order, before the calendar. */
   lists: DigestList[];
+  /** An italic line after the lists, with the link to the whole list: the open promises no list shows. */
+  unlisted: string | null;
   events: { lines: Array<{ time: string; title: string; organizer: string | null; prep: string | null }>; more: number } | null;
   /** Italic lines at the end: items not checked yet, what may be missing. */
   notes: string[];
@@ -503,10 +519,11 @@ export function digestView(data: DigestData, date: string, tz: string): DigestVi
   const weekday = weekdayOf(date);
   const dateLine = `${weekday}, ${noon(date).getUTCDate()} ${MONTHS[noon(date).getUTCMonth()]}`;
   const unchecked = data.unchecked ?? 0;
+  const unnamed = data.unnamed ?? 0;
   const things = data.promisesTotal + data.waitingTotal;
   const shown = shownLoops(data);
   const gapLines = gapNotes(data, tz);
-  const empty = data.events.length === 0 && shown.first.length + shown.promises.length + shown.waiting.length + shown.ask.length === 0 && unchecked === 0 && gapLines.length === 0;
+  const empty = data.events.length === 0 && shown.first.length + shown.promises.length + shown.waiting.length + shown.ask.length === 0 && unchecked === 0 && unnamed === 0 && gapLines.length === 0;
   const counts: string[] = [];
   // Only what the judge (or the owner) stands behind "waits"; an unchecked item "may".
   const sure = things - (data.notChecked ?? 0);
@@ -515,24 +532,26 @@ export function digestView(data: DigestData, date: string, tz: string): DigestVi
   if (first > 0) counts.push(`${first} thing${first === 1 ? "" : "s"} to do first`);
   if (first > 0 && things > 0) counts.push(`${things} more on your list`);
   if (first === 0) counts.push(sure > 0 ? `${sure} thing${sure === 1 ? " waits" : "s wait"} for you${may > 0 ? `, ${may} more may` : ""}`
-    : may > 0 ? `${may} thing${may === 1 ? "" : "s"} may wait for you` : "Nothing waits for you");
+    : may > 0 ? `${may} thing${may === 1 ? "" : "s"} may wait for you`
+      : unnamed > 0 ? `${unnamed} promise${unnamed === 1 ? "" : "s"} without a name or date` : "Nothing waits for you");
   if (shown.ask.length > 0) counts.push(`${shown.ask.length} to confirm`);
   if (data.eventsTotal > 0) counts.push(`${data.eventsTotal} meeting${data.eventsTotal === 1 ? "" : "s"}`);
   const shownEvents = data.events.slice(0, DIGEST_TOP);
   let n = 0;
-  const list = (icon: string, title: string, loops: DigestLoop[], total: number, foot?: string): DigestList[] =>
+  const list = (icon: string, title: string, section: PromiseSection | null, loops: DigestLoop[], total: number, foot?: string): DigestList[] =>
     (loops.length === 0 ? [] : [{
-      icon, title, items: loops.map(l => itemView(++n, l, date, tz, foot !== undefined)), more: Math.max(0, total - loops.length), ...(foot === undefined ? {} : { foot }),
+      icon, title, items: loops.map(l => itemView(++n, l, date, tz, foot !== undefined)), more: Math.max(0, total - loops.length), ...(section === null ? {} : { section }), ...(foot === undefined ? {} : { foot }),
     }]);
   return {
     weekday, dateLine, empty,
     headline: empty ? EMPTY_HEADLINE : counts.join(" · "),
     lists: [
-      ...list("🎯", "Today's priorities", shown.first, shown.first.length),
-      ...list("🤝", "Your promises", shown.promises, data.promisesTotal),
-      ...list("✉️", "Waiting on you", shown.waiting, data.waitingTotal),
-      ...list("❓", "Still open?", shown.ask, shown.ask.length, `No answer: ${shown.ask.length === 1 ? "this leaves" : "these leave"} the list in ${ASK_WAIT_DAYS} days.`),
+      ...list("🎯", "Today's priorities", null, shown.first, shown.first.length),
+      ...list("🤝", "Your promises", "owe", shown.promises, data.promisesTotal),
+      ...list("✉️", "Waiting on you", "waiting", shown.waiting, data.waitingTotal),
+      ...list("❓", "Still open?", "ask", shown.ask, shown.ask.length, `No answer: ${shown.ask.length === 1 ? "this leaves" : "these leave"} the list in ${ASK_WAIT_DAYS} days.`),
     ],
+    unlisted: unnamed === 0 ? null : `${unnamed} open promise${unnamed === 1 ? "" : "s"} without a name or date ${unnamed === 1 ? "is" : "are"} not listed here.`,
     events: shownEvents.length === 0 ? null : {
       lines: shownEvents.map(e => ({ time: e.allDay ? "All day" : localDateTime(new Date(e.at), tz).clock, title: oneLine(e.title), organizer: e.organizer ? oneLine(e.organizer) : null, prep: e.prep ? oneLine(e.prep) : null })),
       more: Math.max(0, data.eventsTotal - shownEvents.length),
@@ -546,6 +565,29 @@ export function digestView(data: DigestData, date: string, tz: string): DigestVi
   };
 }
 
+/** The view keeping its first `keep` numbered items; the rest are added to "and N more" of their list. */
+export function keepItems(v: DigestView, keep: number): DigestView {
+  let room = keep;
+  return {
+    ...v,
+    lists: v.lists.map((l) => {
+      const items = l.items.slice(0, room);
+      room -= items.length;
+      // The line under a list speaks of the items above it.
+      return { ...l, items, more: l.more + l.items.length - items.length, ...(items.length === 0 ? { foot: undefined } : {}) };
+    }),
+  };
+}
+
+/** The view with as many items as `fits` allows, dropping from the end. */
+export function fitted(v: DigestView, fits: (v: DigestView) => boolean): DigestView {
+  for (let keep = v.lists.reduce((n, l) => n + l.items.length, 0); keep > 0; keep--) {
+    const kept = keepItems(v, keep);
+    if (fits(kept)) return kept;
+  }
+  return keepItems(v, 0);
+}
+
 /** One numbered item in Telegram HTML: its title line, and its italic line. */
 function itemLines(i: DigestItemView): string {
   const title = i.name === null ? escapeHtml(i.text) : `<b>${escapeHtml(i.name)}</b>${i.text === "" ? "" : ` — ${escapeHtml(i.text)}`}`;
@@ -556,41 +598,46 @@ function itemLines(i: DigestItemView): string {
  * The digest's text in Telegram HTML, at most one Telegram message. A day
  * with nothing in it still gets a short message: silence reads as a broken
  * bot. The items are numbered across all lists, so a
- * reply can name them ("not 2 and 3"). Too long a digest is cut between
- * whole items, never inside a tag, and ends with "…" instead of its closing
- * line.
- * shortcut: seven items of full length fit; only text made mostly of escaped characters cuts off the question at
- * the end, which is then asked another day. Reserve its room if titles get longer.
+ * reply can name them ("not 2 and 3"). Too long a digest leaves out whole
+ * meetings from the end (the calendar has them), then whole items, counts them
+ * in "and N more", and ends with "…" instead of its closing line. A "Still
+ * open?" item left out was not asked, so it comes another day. `list` is where
+ * the person's whole list lives (listUrl).
  */
-export function formatDigest(data: DigestData, date: string, tz: string): string {
+export function formatDigest(data: DigestData, date: string, tz: string, list: string | null = null): string {
   const v = digestView(data, date, tz);
   if (v.empty) return `☀️ <b>Good morning.</b> ${EMPTY_HEADLINE}\n${v.dateLine}\n\n${QUIET_LINE}`;
 
-  // Blocks the cut keeps or drops whole; "" is a blank line.
+  const full = telegramText(v, list, `\n${closingLine(v)}`);
+  if (full.length <= TELEGRAM_MESSAGE_MAX) return full;
+  // The closing line would claim too much, so "…".
+  const fits = (x: DigestView) => telegramText(x, list, "…").length <= TELEGRAM_MESSAGE_MAX;
+  let short = v;
+  while (short.events !== null && short.events.lines.length > 0 && !fits(short)) {
+    short = { ...short, events: { lines: short.events.lines.slice(0, -1), more: short.events.more + 1 } };
+  }
+  return telegramText(fitted(short, fits), list, "…");
+}
+
+function telegramText(v: DigestView, list: string | null, end: string): string {
+  const seeAll = (section?: PromiseSection) => {
+    const url = promisesUrl(list, section);
+    return url === null ? "" : ` <a href="${escapeHtml(url)}">See all</a>`;
+  };
   const blocks: string[] = [`☀️ <b>Good morning.</b> ${v.headline}\n${v.dateLine}`];
-  const more = (n: number) => { if (n > 0) blocks.push(`and ${n} more`); };
   for (const l of v.lists) {
     blocks.push("", `<b>${l.icon} ${l.title}</b>`, ...l.items.map(itemLines));
-    more(l.more);
+    if (l.more > 0) blocks.push(`and ${l.more} more${seeAll(l.section)}`);
     if (l.foot) blocks.push(`<i>${escapeHtml(l.foot)}</i>`);
   }
+  if (v.unlisted !== null) blocks.push("", `<i>${escapeHtml(v.unlisted)}</i>${seeAll("owe")}`);
   if (v.events) {
     blocks.push("", "<b>📅 Today</b>");
     for (const e of v.events.lines) blocks.push(`${e.time}  ${escapeHtml(e.title)}${e.organizer ? ` · ${escapeHtml(e.organizer)}` : ""}${e.prep ? `\n<i>→ ${escapeHtml(e.prep)}</i>` : ""}`);
-    more(v.events.more);
+    if (v.events.more > 0) blocks.push(`and ${v.events.more} more`);
   }
   if (v.notes.length > 0) blocks.push("", ...v.notes.map(n => `<i>${escapeHtml(n)}</i>`));
-  blocks.push("", closingLine(v));
-
-  const full = blocks.join("\n");
-  if (full.length <= TELEGRAM_MESSAGE_MAX) return full;
-  // Cut between whole blocks: each one closes every tag it opens. The closing line would claim too much, so "…".
-  let out = blocks[0]!;
-  for (const b of blocks.slice(1)) {
-    if (out.length + 1 + b.length + 2 > TELEGRAM_MESSAGE_MAX) break;
-    out += `\n${b}`;
-  }
-  return `${out.trimEnd()}\n…`;
+  return [...blocks, end].join("\n");
 }
 
 /** Items a digest names, for the delivery record. */

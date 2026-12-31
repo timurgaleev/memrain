@@ -16,7 +16,8 @@
  * limits, the same chat checks, a `telegram_update` job (core/telegram/job.ts),
  * which trusts its data for nothing but an action and an id. A re-delivered update id
  * (telegram_updates) is answered 200 and dropped before any limit is
- * charged. Then the chat's own limit (core/telegram/inbound.ts): over it the
+ * charged; a message's id is saved together with its job, so one whose intake
+ * stopped is taken again. Then the chat's own limit (core/telegram/inbound.ts): over it the
  * update is dropped with a 200, never a 429 Telegram would retry, and a
  * confirmed chat is told once an hour. Only an update the bot acts on (a
  * `/start <code>`, a confirmed chat's message) has its id taken; a stranger's
@@ -43,16 +44,17 @@ import {
   chatLabel,
   chatState,
   claimUpdate,
-  updateSeen,
-  markQueued,
+  openUpdate,
   releaseUpdate,
   setUpdateState,
   touchLastUpdate,
+  updateState,
   verifyHookCredentials,
 } from "../core/telegram/store.ts";
 import { redeemLinkCode } from "../core/telegram/link.ts";
 import { readBodyWithCap } from "./body_limit.ts";
 import { REPLIES } from "../core/telegram/reply.ts";
+import { publicBase } from "../core/digest/destinations.ts";
 import { cleanEntities } from "../core/telegram/actions.ts";
 import type { TelegramInbound } from "../core/telegram/inbound.ts";
 
@@ -145,20 +147,21 @@ export async function handleTelegramHook(req: Request, pathToken: string, deps: 
     const text = pressed !== null ? "" : msg?.text;
     if (pressed === null && (msg?.chat?.type !== "private" || typeof text !== "string" || text.trim() === "")) return ok({ accepted: false });
     if (!isId(chatId) || typeof text !== "string") return ok({ accepted: false });
-    // A re-delivery is answered before any limit is charged; nothing is written yet.
-    if (await updateSeen(engine, updateId)) return ok({ accepted: false, duplicate: true });
+    const code = pressed !== null ? null : startCode(text);
+    // A re-delivery is answered before any limit is charged; nothing is written yet. A message
+    // still `received` has no job: a version that saved the id first stopped there.
+    const seen = await updateState(engine, updateId);
+    if (seen !== null && (seen !== "received" || code !== null)) return ok({ accepted: false, duplicate: true });
     const chat = String(chatId);
     const state = await chatState(engine, chat);
     const admitted = deps.limits ? deps.limits.admit(chat, state.state === "approved") : "ok";
     if (admitted !== "ok") return admitted === "limited_notice" ? say(chatId, REPLIES.slowDown) : ok({ accepted: false, limited: true });
-    const code = pressed !== null ? null : startCode(text);
     // Only an update the bot acts on is recorded: a stranger's message costs no row.
     if (code === null && (state.state !== "approved" || !(await chatHolderLive(engine, state.memberId)))) return ok({ accepted: false });
-    // Taken once: of two concurrent deliveries of the same update, one goes on.
-    if (!(await claimUpdate(engine, updateId))) return ok({ accepted: false, duplicate: true });
-
-    try {
-      if (code !== null) {
+    if (code !== null) {
+      // Taken once: of two concurrent deliveries of the same update, one goes on.
+      if (!(await claimUpdate(engine, updateId))) return ok({ accepted: false, duplicate: true });
+      try {
         const linked = await redeemLinkCode(engine, code, chat, chatLabel(msg!.from));
         await setUpdateState(engine, updateId, "dropped");
         // Answered in the webhook answer itself (Telegram runs a method returned there), so no token is needed here.
@@ -166,40 +169,45 @@ export async function handleTelegramHook(req: Request, pathToken: string, deps: 
         if (linked.outcome === "chat_taken") return say(chatId, REPLIES.chatTaken);
         if (linked.outcome === "busy") return say(chatId, REPLIES.linkBusy);
         return ok({ accepted: false });
+      } catch (e) {
+        // Not handled: forget the id (only while still `received`) so Telegram's retry is taken again.
+        await releaseUpdate(engine, updateId);
+        throw e;
       }
-      // The chat's state was read before the limit; the job checks the linking again before it does anything.
-      if (state.state !== "approved") return ok({ accepted: false });
-      // The linking it arrived on: the job answers or saves it only while the chat is still on that one.
-      const linking = { update_id: updateId, chat_id: chat, member_id: state.memberId, link_id: state.linkId };
-      let payload: Record<string, unknown>;
-      if (pressed !== null) {
-        const pressedText = typeof pressed.message!.text === "string" ? pressed.message!.text.slice(0, MAX_TEXT_CHARS) : null;
-        payload = {
-          ...linking,
-          callback: {
-            id: pressed.id, data: pressed.data, message_id: pressed.message!.message_id,
-            ...(pressedText !== null ? { text: pressedText, entities: cleanEntities(pressed.message!.entities, pressedText) } : {}),
-          },
-        };
-      } else {
-        const m = msg!;
-        const date = typeof m.date === "number" && Number.isSafeInteger(m.date) && m.date > 0 ? new Date(m.date * 1000).toISOString() : null;
-        const replied = replyTo(m.reply_to_message);
-        payload = {
-          ...linking,
-          text: text.slice(0, MAX_TEXT_CHARS),
-          ...(m.forward_origin !== undefined || m.forward_date !== undefined ? { forwarded: true } : {}),
-          ...(date !== null ? { at: date } : {}),
-          ...(replied !== undefined ? { reply_to: replied } : {}),
-        };
-      }
-      await new Queue(engine).enqueueIfAbsent({ kind: TELEGRAM_UPDATE_JOB_KIND, id: `telegram:update:${updateId}`, payload, maxRetries: 2 });
-    } catch (e) {
-      // Not handled: forget the id (only while still `received`) so Telegram's retry is taken again.
-      await releaseUpdate(engine, updateId);
-      throw e;
     }
-    await markQueued(engine, updateId);
+    // The chat's state was read before the limit; the job checks the linking again before it does anything.
+    if (state.state !== "approved") return ok({ accepted: false });
+    // The linking it arrived on: the job answers or saves it only while the chat is still on that one.
+    const linking = { update_id: updateId, chat_id: chat, member_id: state.memberId, link_id: state.linkId };
+    let payload: Record<string, unknown>;
+    if (pressed !== null) {
+      const pressedText = typeof pressed.message!.text === "string" ? pressed.message!.text.slice(0, MAX_TEXT_CHARS) : null;
+      payload = {
+        ...linking,
+        callback: {
+          id: pressed.id, data: pressed.data, message_id: pressed.message!.message_id,
+          ...(pressedText !== null ? { text: pressedText, entities: cleanEntities(pressed.message!.entities, pressedText, publicBase()) } : {}),
+        },
+      };
+    } else {
+      const m = msg!;
+      const date = typeof m.date === "number" && Number.isSafeInteger(m.date) && m.date > 0 ? new Date(m.date * 1000).toISOString() : null;
+      const replied = replyTo(m.reply_to_message);
+      payload = {
+        ...linking,
+        text: text.slice(0, MAX_TEXT_CHARS),
+        ...(m.forward_origin !== undefined || m.forward_date !== undefined ? { forwarded: true } : {}),
+        ...(date !== null ? { at: date } : {}),
+        ...(replied !== undefined ? { reply_to: replied } : {}),
+      };
+    }
+    // The id and its job in one step: a server that stops here leaves both or neither.
+    const taken = await engine.transaction(async (tx) => {
+      if (!(await openUpdate(tx, updateId))) return false;
+      await new Queue(tx).enqueueIfAbsent({ kind: TELEGRAM_UPDATE_JOB_KIND, id: `telegram:update:${updateId}`, payload, maxRetries: 2 });
+      return true;
+    });
+    if (!taken) return ok({ accepted: false, duplicate: true });
     return ok({ accepted: true });
   } catch (e) {
     // A fixed line: the error could quote the request, and its path is a credential.

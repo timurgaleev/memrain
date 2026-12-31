@@ -30,8 +30,11 @@ export function shareTokenHash(token: string): string {
   return createHash("sha256").update(token, "utf8").digest("hex");
 }
 
+/** Names a link to its owner without opening it. */
+const SHARE_ID_CHARS = 16;
+
 export type CreateShareResult =
-  | { ok: true; token: string; expiresAt: Date }
+  | { ok: true; token: string; id: string; expiresAt: Date }
   | { ok: false; error: "not_found" | "not_shareable" | "invalid_password" }
   | { ok: false; error: "not_team_readable"; slugs: string[] };
 
@@ -51,7 +54,7 @@ export async function createShare(engine: Engine, owner: ChatOwner, messageId: n
     `INSERT INTO chat_shares (token_hash, message_id, owner_key, password_hash, expires_at) VALUES ($1, $2, $3, $4, $5::timestamptz)`,
     [shareTokenHash(token), messageId, owner.key, passwordHash, expiresAt.toISOString()],
   );
-  return { ok: true, token, expiresAt };
+  return { ok: true, token, id: shareTokenHash(token).slice(0, SHARE_ID_CHARS), expiresAt };
 }
 
 /** End every live link to the owner's answer; null when the answer is not the owner's. */
@@ -64,6 +67,19 @@ export async function revokeShares(engine: Engine, owner: ChatOwner, messageId: 
     [messageId, owner.key],
   );
   return r.rows.length;
+}
+
+/** The live links to these answers of the owner's: how many each has, which, and when the last and the first of them end. */
+export async function liveShares(engine: Engine, owner: ChatOwner, messageIds: readonly number[]): Promise<Map<number, { count: number; until: string; next: string; ids: string[] }>> {
+  const r = await engine.query<{ message_id: unknown; n: number; until: string | Date; next: string | Date; ids: string[] }>(
+    // scope: upstream a link is keyed by the owner who made it; its answer lives in that owner's thread
+    `SELECT message_id, count(*)::int AS n, max(expires_at) AS until, min(expires_at) AS next,
+            array_agg(left(token_hash, ${SHARE_ID_CHARS}) ORDER BY created_at, token_hash) AS ids FROM chat_shares
+      WHERE owner_key = $1 AND message_id = ANY($2::bigint[]) AND revoked_at IS NULL AND expires_at > NOW()
+      GROUP BY message_id`,
+    [owner.key, [...messageIds]],
+  );
+  return new Map(r.rows.map((x) => [Number(x.message_id), { count: x.n, until: new Date(x.until).toISOString(), next: new Date(x.next).toISOString(), ids: x.ids }]));
 }
 
 export interface SharedAnswer {

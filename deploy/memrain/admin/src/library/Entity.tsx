@@ -1,6 +1,6 @@
-import { useState } from "react";
-import { tool } from "../api.ts";
-import { describeError, useGrowingList, useNow } from "../hooks.ts";
+import { useState, type ReactNode } from "react";
+import { api, tool } from "../api.ts";
+import { describeError, useAsync, useGrowingList, useNow } from "../hooks.ts";
 import { Section } from "../components/Tile.tsx";
 import { ShowMore } from "../components/LoadMore.tsx";
 import { plainName } from "../components/ReviewCards.tsx";
@@ -11,6 +11,7 @@ import { buildHash } from "../lib/route.ts";
 import { PageIntro } from "../components/PageIntro.tsx";
 import { PageFinder } from "./PageFinder.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
+import { useForgetFact } from "../components/ForgetFact.tsx";
 
 export function EntityPage({ slug }: { slug: string | null }) {
   if (!slug) {
@@ -42,6 +43,31 @@ function EntityView({ slug }: { slug: string }) {
     slug, fact_limit: limit, timeline_limit: limit, ...(focus ? { query: focus } : {}),
   }, s)), [slug, focus], { start: 50, max: 200 });
   const superseded = useGrowingList(async (limit, s) => parseFacts(await tool("fact_supersessions", { entity_slug: slug, limit }, s), "supersessions"), [slug], { start: 50, max: 500 });
+  const ids = recall.data?.facts.map((f) => f.id) ?? [];
+  const mine = useAsync((s) => api.forgettable(ids, s), [ids.join(",")], { enabled: ids.length > 0 });
+  const [copiesGone, setCopiesGone] = useState<ReadonlySet<string>>(new Set());
+  const [unread, setUnread] = useState(false);
+  // The matching copies went with a forgotten fact: they are no longer among the ones to forget.
+  const dropCopies = async () => {
+    const before = mine.data ?? [];
+    try {
+      const now = await api.forgettable(ids);
+      setCopiesGone((s) => new Set([...s, ...before.filter((id) => !now.includes(id))]));
+      setUnread(false);
+    } catch {
+      setUnread(true);
+    }
+  };
+  const forget = useForgetFact({
+    forget: api.forgetFact,
+    onForgotten: () => {
+      void dropCopies();
+      superseded.reload();
+      // A search by topic costs an embedding, so that list is not read again.
+      if (focus === "") recall.reload();
+    },
+  });
+  const inForce = (facts: Fact[]) => facts.filter((f) => !forget.gone.has(f.id) && !copiesGone.has(f.id));
 
   return (
     <>
@@ -71,15 +97,25 @@ function EntityView({ slug }: { slug: string }) {
         {focus && <button className="btn-link" type="button" onClick={() => { setFocus(""); setFocusDraft(""); }}>Clear</button>}
       </form>
 
-      <h2 className="section-title">Facts{focus ? `: “${focus}” first` : ""}</h2>
+      <h2 className="section-title">
+        Facts{focus ? `: “${focus}” first` : ""}{" "}
+        <InfoTip label="Forgetting a fact">
+          When a fact is wrong, press Forget beside it. Memrain does not learn it again from the same place.
+        </InfoTip>
+      </h2>
       <section className="panel">
-        <Section state={recall} isEmpty={(d) => d.facts.length === 0} emptyText="No facts yet.">
+        {forget.ui}
+        {unread && focus !== "" && (
+          <div className="warning-bar" role="status">The matching copies may still be listed here. <button type="button" className="btn-link" onClick={() => void dropCopies()}>Refresh the list</button></div>
+        )}
+        {mine.error != null && <p className="muted small">Which facts you can forget could not be read. {describeError(mine.error)}</p>}
+        <Section state={recall} isEmpty={(d) => inForce(d.facts).length === 0} emptyText="No facts yet.">
           {(d) => (
             <>
               {d.pendingConsolidation !== null && d.pendingConsolidation > 0 && (
                 <div className="notice">{d.pendingConsolidation} new {d.pendingConsolidation === 1 ? "fact waits" : "facts wait"} to be merged with the older ones. That happens by itself.</div>
               )}
-              <FactsTable facts={d.facts} />
+              <FactsTable facts={inForce(d.facts)} mine={new Set(mine.data)} button={(f) => forget.button({ id: f.id, fact: f.fact, about: slug, page: f.source_slug })} />
               <ShowMore list={recall} shown={d.facts.length} />
             </>
           )}
@@ -137,12 +173,13 @@ function EntityView({ slug }: { slug: string }) {
   );
 }
 
-function FactsTable({ facts }: { facts: Fact[] }) {
+function FactsTable({ facts, mine, button }: { facts: Fact[]; mine: ReadonlySet<string>; button: (f: Fact) => ReactNode }) {
+  const some = facts.some((f) => mine.has(f.id));
   return (
     <div className="table-wrap">
       <table className="stack-table">
         <thead>
-          <tr><th>Fact</th><th className="num">Sure</th><th>Kind</th><th>True from</th><th>Who sees it</th><th>Saved</th></tr>
+          <tr><th>Fact</th><th className="num">Sure</th><th>Kind</th><th>True from</th><th>Who sees it</th><th>Saved</th>{some && <th><span className="sr-only">Forget</span></th>}</tr>
         </thead>
         <tbody>
           {facts.map((f) => (
@@ -154,8 +191,9 @@ function FactsTable({ facts }: { facts: Fact[] }) {
               <td data-label="Sure" className="num">{f.confidence === null ? "—" : `${Math.round(f.confidence * 100)}%`}</td>
               <td data-label="Kind">{f.kind ?? "—"}</td>
               <td data-label="True from">{f.valid_from || f.valid_until ? `${day(f.valid_from)}${f.valid_until ? ` until ${day(f.valid_until)}` : ""}` : "—"}</td>
-              <td data-label="Who sees it">{f.visibility === "world" ? "Everyone who reads the source" : f.visibility === "private" ? "Its owner only" : f.visibility ?? "—"}</td>
+              <td data-label="Who sees it">{f.visibility === "world" ? "You and the apps that read its source" : f.visibility === "private" ? "Only you" : f.visibility ?? "—"}</td>
               <td data-label="Saved">{day(f.written_at)}</td>
+              {some && <td className="row-actions">{mine.has(f.id) && button(f)}</td>}
             </tr>
           ))}
         </tbody>

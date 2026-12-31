@@ -74,6 +74,12 @@ describe("validateCitations", () => {
     expect(citations).toEqual([{ ref: "notes/plan.md", kind: "page" }]);
   });
 
+  it("a basename or key prefix that fits two gathered refs is dropped, not guessed", () => {
+    const several = { pageRefs: ["a/plan.md", "b/plan.md", "b/plan.md"], takeRefs: ["abc123def456", "abc123defaaa"] };
+    expect(validateCitations([{ ref: "plan.md", kind: "page" }, { ref: "abc123def", kind: "take" }], several).citations).toEqual([]);
+    expect(validateCitations([{ ref: "b/plan.md", kind: "page" }], several).citations).toHaveLength(1);
+  });
+
   it("recovers a shortened take-key prefix", () => {
     const { citations } = validateCitations([{ ref: "abc123de", kind: "take" }], evidence);
     expect(citations).toEqual([{ ref: "abc123def456", kind: "take" }]);

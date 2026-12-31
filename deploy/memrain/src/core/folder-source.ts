@@ -135,6 +135,23 @@ export async function folderFileRows(engine: Engine, sourceId: string): Promise<
   return r.rows.map(row => ({ ...row, size: Number(row.size), mtime_ms: Number(row.mtime_ms) }));
 }
 
+/**
+ * The pages whose file may hold more than they do: stored in part, or by a
+ * version that did not say. A page in the trash stays there until its file
+ * changes, and an image is not read for this: a model does that, for money.
+ */
+export async function maybePartSlugs(engine: Engine, sourceId: string): Promise<Set<string>> {
+  const r = await engine.query<{ slug: string }>(
+    // scope: upstream the folder sync of this one source asks about the pages it wrote
+    `SELECT f.slug FROM folder_files f JOIN pages p ON p.slug = f.slug AND p.source_id = f.source_id
+      WHERE f.source_id = $1 AND f.status = 'synced' AND p.deleted_at IS NULL
+        AND (f.reason_code = 'cut_short'
+          OR (f.reason IS NULL AND NOT jsonb_exists(p.compiled_truth, 'truncated') AND p.compiled_truth->'source_file'->>'format' <> 'image'))`,
+    [sourceId],
+  );
+  return new Set(r.rows.map(row => row.slug));
+}
+
 /** Per source: files with a page, files without one, and the newest failures with their reasons. */
 export async function folderFileSummary(engine: Engine, sourceId: string, failureLimit = 20): Promise<{
   synced: number;
@@ -174,6 +191,7 @@ export async function deleteFolderFile(engine: Engine, sourceId: string, relPath
   await engine.query(`DELETE FROM folder_files WHERE source_id = $1 AND rel_path = $2`, [sourceId, relPath]);
 }
 
+/** `last_result.offline_since`: when the scans began to find the folder offline; gone with the first one that reads it. */
 export async function recordFolderScan(
   engine: Engine,
   sourceId: string,
@@ -182,7 +200,9 @@ export async function recordFolderScan(
   result: Record<string, unknown>,
 ): Promise<void> {
   await engine.query(
-    `UPDATE folder_sources SET status = $2, last_error = $3, last_result = $4::text::jsonb, last_scan_at = now(), updated_at = now()
+    `UPDATE folder_sources SET status = $2, last_error = $3, last_scan_at = now(), updated_at = now(),
+            last_result = $4::text::jsonb || CASE WHEN $2 <> 'offline' THEN '{}'::jsonb ELSE jsonb_build_object('offline_since',
+              COALESCE(CASE WHEN folder_sources.status = 'offline' THEN COALESCE(last_result->>'offline_since', last_scan_at::text) END, now()::text)) END
       WHERE source_id = $1`,
     [sourceId, status, error, JSON.stringify(result)],
   );

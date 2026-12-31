@@ -34,7 +34,8 @@ export interface ReserveInput {
 
 export interface SettleInput {
   usd: number;
-  outcome: "ok" | "error";
+  /** "not_sent": refused before it left, or turned away by the provider: it cost nothing and may be asked again. */
+  outcome: "ok" | "error" | "not_sent";
   /** "reservation": usage was not reported, so the call is charged its worst case. */
   source: "reported" | "reservation";
   usage?: { inputTokens: number; outputTokens: number };
@@ -59,6 +60,7 @@ export type ResultRecord = Extract<LedgerRecord, { t: "result" }>;
 export class SpendLedger {
   private readonly reservations = new Map<string, ReserveRecord>();
   private readonly settled = new Map<string, number>();
+  private readonly notSent = new Set<string>();
   private readonly resultsByQuestion = new Map<string, ResultRecord>();
   private runHeader: Record<string, unknown> | null = null;
   private committed = 0;
@@ -103,6 +105,7 @@ export class SpendLedger {
         const r = this.reservations.get(rec.id);
         if (!r || this.settled.has(rec.id)) break;
         this.settled.set(rec.id, rec.usd);
+        if (rec.t === "settle" && rec.outcome === "not_sent") this.notSent.add(rec.id);
         this.committed += rec.usd - r.max_usd;
         break;
       }
@@ -146,9 +149,9 @@ export class SpendLedger {
     return [...this.reservations.values()].filter((r) => !this.settled.has(r.id));
   }
 
-  /** Questions with at least one reservation — a paid call was at least attempted. */
+  /** Questions with at least one call that was, or may have been, sent. */
   questionsWithCalls(): Set<string> {
-    return new Set([...this.reservations.values()].map((r) => r.question_id));
+    return new Set([...this.reservations.values()].filter((r) => !this.notSent.has(r.id)).map((r) => r.question_id));
   }
 
   /** Settled-or-reserved spend of one question's calls. */

@@ -6,9 +6,12 @@
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runFolder } from "../src/commands/folder.ts";
+import { importedTextHash } from "../src/core/cut-text.ts";
+import { EDITED_PAGE_REFUSAL } from "../src/core/file-extract.ts";
 import { pushSlug } from "../src/core/folder-push.ts";
 
 interface Received {
@@ -16,6 +19,7 @@ interface Received {
   type: string | null;
   slug: string | null;
   uri: string | null;
+  truncated: string | null;
   body: string;
 }
 
@@ -24,11 +28,17 @@ let root: string;
 let tokenFile: string;
 let statePath: string;
 let received: Received[];
+/** Slugs the client asked about without sending a text, and what the stand-in says of them; null: a brain that does not know the question. */
+let asked: string[];
+let pages: Map<string, { stored_in_part: boolean; edited: boolean }> | null;
+/** The last text accepted per slug: what the page holds. */
+let stored: Map<string, { stored_in_part: boolean; text_hash: string }>;
 /** Status the stand-in answers per slug; 202 when unset. */
-let answers: Map<string, { status: number; error?: string }>;
+let answers: Map<string, { status: number; error?: string; message?: string }>;
 let server: ReturnType<typeof Bun.serve>;
 
 beforeAll(() => {
+  stored = new Map();
   tmp = mkdtempSync(join(tmpdir(), "memrain-folder-push-"));
   tokenFile = join(tmp, "token");
   writeFileSync(tokenFile, "push-test-token\n");
@@ -38,16 +48,24 @@ beforeAll(() => {
     hostname: "127.0.0.1",
     async fetch(req) {
       const slug = req.headers.get("x-memrain-slug");
+      if (req.headers.has("x-memrain-check")) {
+        asked.push(slug!);
+        expect(await req.text()).toBe("");
+        return pages ? Response.json({ stored_in_part: false, edited: false, text_hash: null, ...stored.get(slug!), ...pages.get(slug!) }) : Response.json({ error: "empty_body" }, { status: 400 });
+      }
       received.push({
         auth: req.headers.get("authorization"),
         type: req.headers.get("content-type"),
         slug,
         uri: req.headers.get("x-memrain-source-uri"),
+        truncated: req.headers.get("x-memrain-truncated"),
         body: await req.text(),
       });
       const a = answers.get(slug ?? "") ?? answers.get("*");
-      if (a) return Response.json({ error: a.error ?? "refused", message: "stand-in refusal" }, { status: a.status });
-      return Response.json({ job_id: "j", message: "Accepted." }, { status: 202 });
+      if (a) return Response.json({ error: a.error ?? "refused", message: a.message ?? "stand-in refusal" }, { status: a.status });
+      const content_hash = createHash("sha256").update(received.at(-1)!.body).digest("hex");
+      stored.set(slug!, { stored_in_part: received.at(-1)!.truncated === "1", text_hash: importedTextHash(received.at(-1)!.body) });
+      return Response.json({ job_id: "j", content_hash, message: "Accepted." }, { status: 202 });
     },
   });
 });
@@ -59,6 +77,8 @@ afterAll(() => {
 
 beforeEach(() => {
   received = [];
+  asked = [];
+  pages = new Map();
   answers = new Map();
 });
 
@@ -181,6 +201,164 @@ describe("folder push", () => {
     }));
     expect((await push()).out).toMatchObject({ sent: 1, failed_unchanged: 0 });
     expect(received[0]!.body).toContain("Second page: hiring plan for the second office.");
+  });
+
+  // Value: protects=a file longer than the limit is sent as a cut text, and one the server refuses for that is not taken
+  // for sent; fails_when=the cut travels unmarked, or the refusal is forgotten or repeated every run; seam=none
+  it("says that a text was cut, and sends the file again once the limit is raised", async () => {
+    root = join(tmp, "long");
+    statePath = join(tmp, "state", "long.json");
+    mkdirSync(root, { recursive: true });
+    writeFileSync(join(root, "short.txt"), "short");
+    writeFileSync(join(root, "long.txt"), "a".repeat(100));
+    const before = process.env.MEMRAIN_FILE_EXTRACT_MAX_CHARS;
+    process.env.MEMRAIN_FILE_EXTRACT_MAX_CHARS = "40";
+    try {
+      expect((await push()).out).toMatchObject({ sent: 2, failed: 0 });
+      const of = (name: string) => received.find(r => r.slug === `folders/laptop/${name}`)!;
+      expect(of("short-txt").truncated).toBe("0");
+      expect(of("long-txt").truncated).toBe("1");
+      expect(of("long-txt").body).toEndWith(`${"a".repeat(40)}\n\n_Only part of this file's text is stored: it is longer than the extraction cap._`);
+
+      writeFileSync(join(root, "long.txt"), "b".repeat(120));
+      answers.set("folders/laptop/long-txt", { status: 409, error: "page_shrink_refused" });
+      expect((await push()).out).toMatchObject({
+        sent: 0, failed: 1, failures: [{ path: "long.txt", code: "page_shrink_refused", reason: expect.stringMatching(/longer than the limit.*MEMRAIN_FILE_EXTRACT_MAX_CHARS/) }],
+      });
+      received = [];
+      expect((await push()).out).toMatchObject({ failed_unchanged: 1 });
+      expect(received).toEqual([]);
+
+      process.env.MEMRAIN_FILE_EXTRACT_MAX_CHARS = "400";
+      answers.clear();
+      expect((await push()).out).toMatchObject({ sent: 1, failed: 0 });
+      expect(received[0]).toMatchObject({ truncated: "0", body: expect.stringMatching(/b{120}$/) });
+    } finally {
+      if (before === undefined) delete process.env.MEMRAIN_FILE_EXTRACT_MAX_CHARS; else process.env.MEMRAIN_FILE_EXTRACT_MAX_CHARS = before;
+    }
+  });
+
+  // Value: protects=a raised limit takes effect on files that did not change, and the sender learns that a page was edited;
+  // fails_when=a cut file is passed over for good, sent at every run, or its refusal is reported as the limit's; seam=none
+  it("sends a cut file again once when the limit is raised, and says when its page was edited", async () => {
+    root = join(tmp, "raised");
+    statePath = join(tmp, "state", "raised.json");
+    mkdirSync(root, { recursive: true });
+    writeFileSync(join(root, "short.txt"), "short");
+    writeFileSync(join(root, "long.txt"), "a".repeat(100));
+    const before = process.env.MEMRAIN_FILE_EXTRACT_MAX_CHARS;
+    try {
+      process.env.MEMRAIN_FILE_EXTRACT_MAX_CHARS = "40";
+      expect((await push()).out).toMatchObject({ sent: 2 });
+      expect((await push()).out).toMatchObject({ sent: 0, unchanged: 2 });
+      process.env.MEMRAIN_FILE_EXTRACT_MAX_CHARS = "20";
+      expect((await push()).out).toMatchObject({ sent: 0, unchanged: 2 });
+
+      process.env.MEMRAIN_FILE_EXTRACT_MAX_CHARS = "60";
+      answers.set("*", { status: 409, error: "page_shrink_refused", message: EDITED_PAGE_REFUSAL });
+      received = [];
+      expect((await push()).out).toMatchObject({ sent: 0, unchanged: 1, failed: 1, failures: [{ path: "long.txt", reason: EDITED_PAGE_REFUSAL }] });
+      // The page was put back since: the next run sends the file, though it did not change.
+      answers.clear();
+      expect((await push()).out).toMatchObject({ sent: 1, unchanged: 1 });
+
+      process.env.MEMRAIN_FILE_EXTRACT_MAX_CHARS = "400";
+      received = [];
+      expect((await push()).out).toMatchObject({ sent: 1, unchanged: 1 });
+      expect(received).toMatchObject([{ slug: "folders/laptop/long-txt", truncated: "0", body: expect.stringMatching(/a{100}$/) }]);
+      process.env.MEMRAIN_FILE_EXTRACT_MAX_CHARS = "800";
+      expect((await push()).out).toMatchObject({ sent: 0, unchanged: 2 });
+    } finally {
+      if (before === undefined) delete process.env.MEMRAIN_FILE_EXTRACT_MAX_CHARS; else process.env.MEMRAIN_FILE_EXTRACT_MAX_CHARS = before;
+    }
+  });
+
+  // Value: protects=a refused text does not travel again and again, and the file goes out by itself once its page is free;
+  // fails_when=every run sends the whole file to the same refusal, or it is never sent again; seam=none
+  it("asks about an edited page instead of sending the file again", async () => {
+    root = join(tmp, "held");
+    statePath = join(tmp, "state", "held.json");
+    mkdirSync(root, { recursive: true });
+    writeFileSync(join(root, "long.txt"), "a".repeat(100));
+    const slug = "folders/laptop/long-txt";
+    const held = async () => {
+      answers.set("*", { status: 409, error: "page_shrink_refused", message: EDITED_PAGE_REFUSAL });
+      expect((await push()).out).toMatchObject({ sent: 0, failed: 1, failures: [{ path: "long.txt", reason: EDITED_PAGE_REFUSAL }] });
+      received = [];
+      asked = [];
+    };
+    await held();
+    pages!.set(slug, { stored_in_part: true, edited: true });
+    for (let i = 0; i < 2; i++) expect((await push()).out).toMatchObject({ sent: 0, failed: 0, failed_unchanged: 1 });
+    // The file changed as well: still nothing to send it to.
+    writeFileSync(join(root, "long.txt"), "b".repeat(101));
+    expect((await push()).out).toMatchObject({ sent: 0, failed_unchanged: 1 });
+    expect(received).toEqual([]);
+    expect(asked).toEqual([slug, slug, slug]);
+    pages!.clear();
+    answers.clear();
+    expect((await push()).out).toMatchObject({ sent: 1, failed: 0 });
+    expect(received).toMatchObject([{ slug, body: expect.stringMatching(/b{100}$/) }]);
+    // A brain that cannot answer gets the file, as before.
+    writeFileSync(join(root, "long.txt"), "c".repeat(102)); // another length: the time may be the same millisecond
+    await held();
+    pages = null;
+    answers.clear();
+    expect((await push()).out).toMatchObject({ sent: 1, failed: 0 });
+  });
+
+  // Value: protects=files an earlier version sent in part get the rest of their text; fails_when=they are passed over for
+  // good, asked about at every run, or every file is sent again after the update; seam=none
+  it("sends a file again once that an earlier version sent in part", async () => {
+    root = join(tmp, "earlier");
+    statePath = join(tmp, "state", "earlier.json");
+    mkdirSync(root, { recursive: true });
+    writeFileSync(join(root, "short.txt"), "short");
+    writeFileSync(join(root, "long.txt"), "a".repeat(100));
+    const [long, short] = ["folders/laptop/long-txt", "folders/laptop/short-txt"];
+    const forget = () => {
+      const state = JSON.parse(readFileSync(statePath, "utf8")) as { files: Record<string, { cut?: boolean; reason?: string; unconfirmed?: string }> };
+      for (const f of Object.values(state.files)) { delete f.cut; delete f.reason; delete f.unconfirmed; }
+      writeFileSync(statePath, JSON.stringify(state));
+      received = [];
+      asked = [];
+    };
+    const before = process.env.MEMRAIN_FILE_EXTRACT_MAX_CHARS;
+    try {
+      process.env.MEMRAIN_FILE_EXTRACT_MAX_CHARS = "40";
+      expect((await push()).out).toMatchObject({ sent: 2 });
+      expect(asked).toEqual([]);
+      // A brain that does not know the question: asked once a run, nothing is sent.
+      forget();
+      pages = null;
+      expect((await push()).out).toMatchObject({ sent: 0, unchanged: 2 });
+      expect(asked).toEqual([long]);
+
+      pages = new Map([[long, { stored_in_part: true, edited: false }]]);
+      asked = [];
+      // Less can be read now than the page holds: the file counts as stored.
+      process.env.MEMRAIN_FILE_EXTRACT_MAX_CHARS = "20";
+      answers.set(long, { status: 409, error: "page_shrink_refused", message: "shorter" });
+      expect((await push()).out).toMatchObject({ sent: 0, unchanged: 2, failed: 0 });
+      expect(asked).toEqual([long, short]);
+      answers.clear();
+      expect((await push()).out).toMatchObject({ sent: 0, unchanged: 2 });
+      expect(asked).toHaveLength(2);
+
+      forget();
+      process.env.MEMRAIN_FILE_EXTRACT_MAX_CHARS = "400";
+      expect((await push()).out).toMatchObject({ sent: 1, unchanged: 1 });
+      expect(received).toMatchObject([{ slug: long, truncated: "0", body: expect.stringMatching(/a{100}$/) }]);
+      received = [];
+      expect((await push()).out).toMatchObject({ sent: 0, unchanged: 2 });
+      expect(received).toEqual([]);
+      // Asked once more whether the text sent just now is on its page, then never again.
+      expect(asked).toEqual([long, short, long]);
+      expect((await push()).out).toMatchObject({ sent: 0, unchanged: 2 });
+      expect(asked).toHaveLength(3);
+    } finally {
+      if (before === undefined) delete process.env.MEMRAIN_FILE_EXTRACT_MAX_CHARS; else process.env.MEMRAIN_FILE_EXTRACT_MAX_CHARS = before;
+    }
   });
 
   // Value: protects=argument checks before any read or send; fails_when=a plain-http remote URL, a loose token

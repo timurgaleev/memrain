@@ -6,7 +6,7 @@ import { InfoTip } from "../components/InfoTip.tsx";
 import { errorSentence } from "../lib/error-text.ts";
 import { fmtInt, fmtTime } from "../lib/format.ts";
 import { advancedHref } from "../lib/features.ts";
-import { latestOnly } from "../lib/labels.ts";
+import { latestOnly, tellCallersApart } from "../lib/labels.ts";
 import { workName } from "../lib/work-names.ts";
 
 interface Row {
@@ -31,6 +31,7 @@ export function RequestLogPage() {
   const agentFilter = useDebounced(agent.trim(), 300);
 
   const requests = useRef(latestOnly());
+  const callerName = tellCallersApart(data?.rows ?? [], (r) => r.agent_name ?? "", (r) => r.app_name ?? r.agent_name ?? "No name");
 
   const load = (page: number) => {
     // A slow answer for an earlier filter or page must not replace the newer one.
@@ -52,7 +53,7 @@ export function RequestLogPage() {
     <>
       <h1 className="page-title">Calls by apps</h1>
       <PageIntro>
-        Every time a connected app asked Memrain for something, and whether it worked. Pages that people opened are in <a href="#reads">Pages people opened</a>.{" "}
+        Every time a connected app asked Memrain for something, and whether it worked.{" "}
         <InfoTip label="Calls by apps">
           Each row is one call: which app made it, what it asked for, how long the answer took and whether it worked.
           Your own clicks in this panel are not counted.
@@ -96,7 +97,7 @@ export function RequestLogPage() {
               <tbody>
                 {data.rows.map((r) => (
                   <tr key={r.id}>
-                    <th scope="row" title={r.agent_name ?? undefined}>{r.app_name ?? r.agent_name ?? "No name"}</th>
+                    <th scope="row" title={r.agent_name ?? undefined}>{callerName(r)}</th>
                     <td data-label="Asked for" title={r.operation}>{workName(r.operation)}</td>
                     <td data-label="Result">
                       <span className={`badge badge-${r.status === "success" ? "success" : "error"}`}>{r.status === "success" ? "Worked" : "Failed"}</span>

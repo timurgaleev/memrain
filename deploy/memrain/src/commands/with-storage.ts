@@ -16,8 +16,9 @@
  *     `init()`'s diagnosis ("pglite: cannot open <path> …") is the only thing
  *     that tells an operator what actually broke.
  */
-import type { Storage } from "../core/storage.ts";
-import { setSpendLedgerEngine } from "../core/budget.ts";
+import { loadConfig } from "../core/config.ts";
+import { Storage } from "../core/storage.ts";
+import { runWithLedger, setSpendLedgerEngine } from "../core/budget.ts";
 import { applyRuntimeEnvOverlay } from "../core/runtime-config.ts";
 import { loadSecretMarkerKey } from "../core/secret-marker-key.ts";
 
@@ -29,6 +30,8 @@ export interface WithStorageOptions {
   owned?: boolean;
   /** Pinned operator operations use an existing schema without migration or seed writes. */
   migrate?: boolean;
+  /** The database is a throwaway one (`Storage.init`): it never becomes the spend ledger. */
+  scratch?: boolean;
 }
 
 export async function withStorage<T>(
@@ -44,7 +47,7 @@ export async function withStorage<T>(
       await loadSecretMarkerKey(storage.engine());
       await applyRuntimeEnvOverlay(storage.engine());
       setSpendLedgerEngine(storage.engine());
-    } else await storage.init();
+    } else await storage.init(opts.scratch ? { scratch: true } : {});
     return await body();
   } catch (e) {
     failed = true;
@@ -54,6 +57,23 @@ export async function withStorage<T>(
     // still propagates.
     if (failed) await closeQuietly(storage);
     else await storage.close();
+  }
+}
+
+/**
+ * Run a paid command that needs no brain of its own (an eval over a throwaway
+ * database, a draft) with the owner's brain as its spend ledger: the calls
+ * count there, at its prices, and stop at its daily limit. Its other stored
+ * settings are left alone, so they do not change what an eval measures, and the
+ * ledger of the process around the command stays what it was.
+ */
+export async function withSpendLedger<T>(body: () => Promise<T>): Promise<T> {
+  const storage = new Storage(loadConfig());
+  try {
+    await storage.engine().ready();
+    return await runWithLedger(storage.engine(), body);
+  } finally {
+    await closeQuietly(storage);
   }
 }
 

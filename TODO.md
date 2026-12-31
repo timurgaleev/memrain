@@ -88,7 +88,6 @@ These wait for a choice, not for code.
 
 ## Models and spend
 
-- A batch job is booked at the price in force when it is picked up, not when it was sent (`core/llm/batch/lane.ts`).
 - Very small output limits leave no text on models that always think (`core/search/intent.ts`, `core/search/expansion.ts`; the floor belongs in `generationFields`, `core/llm/gateway.ts`).
 - The pattern for the 5-generation models has no boundary, so a later "50" would match (`CLAUDE_5` in `core/llm/gateway.ts`).
 - Two comments still give temperature 0 as the reason for a larger retry (`core/llm/output-limits.ts`, `core/llm/truncation.ts`).

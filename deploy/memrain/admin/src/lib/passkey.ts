@@ -61,7 +61,7 @@ export function formatRecoveryCodes(codes: readonly string[]): string {
 }
 
 const COPY: Record<string, string> = {
-  invalid_token: "This link was already used or has expired. Ask your operator for a new one.",
+  invalid_token: "This link was already used or has expired. Make a new one on the server.",
   invalid_code: "That recovery code is not valid, or it was already used.",
   cancelled: "Nothing was created. You can try again for the next 15 minutes.",
   login_cancelled: "Sign-in was cancelled. Try again when you are ready.",
@@ -73,8 +73,8 @@ const COPY: Record<string, string> = {
   slowed: "Too many failed attempts from this network. Wait 15 minutes and try again.",
   rate_limited: "Too many attempts. Wait a few minutes and try again.",
   reauth_required: "Confirm it is you with your passkey, then try again.",
-  cooldown: "This passkey was added recently. For its first 24 hours it cannot do this; use an older passkey or ask your operator.",
-  last_passkey: "This is your only passkey. Removing it leaves only recovery codes and the operator's access.",
+  cooldown: "This passkey was added recently. For its first 24 hours it cannot do this; use an older passkey.",
+  last_passkey: "This is your only passkey. Removing it leaves only recovery codes, or a new link made on the server.",
   unsupported: "This browser cannot create or use passkeys here. Open the link in Safari or Chrome on the device you want to use.",
   ceremony_failed: "Your device could not complete the passkey step. Try again, or try another device.",
   network: "The server could not be reached. Check your connection and try again.",
@@ -115,6 +115,7 @@ const EVENT_LABELS: Record<string, string> = {
   "notice.acked": "Security notice dismissed",
   "client.renamed": "App renamed",
   "key.renamed": "Key renamed",
+  "key.revoked": "Key revoked",
   rate_limited: "Attempts slowed down",
 };
 

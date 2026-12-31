@@ -31,10 +31,11 @@
 # ---------------------------------------------------------------------------
 # Category 4 — Project-history vocabulary
 # ---------------------------------------------------------------------------
-\b(Phase|Slice|phase|slice) [0-9]+\b|HIGH|project-history|Phase/Slice numbering (case-insensitive)
+# LOW: the steps of a script are "Phase 1" and "Phase 2" too.
+\b(Phase|Slice|phase|slice) [0-9]+\b|LOW|project-history|Phase/Slice numbering (case-insensitive)
 \bband-[A-Z]\+?|HIGH|project-history|"band-X" project bracket
--v[0-9]+ (EC2|container|era)|v2 EC2|on the v2|the v2 EC|v2 instance|v2-eip\b|HIGH|project-history|"v2" / version-history markers
-\b(legacy (EFS|host-mode|plugin-runtime|SSH-clone|private-repo|var|host)|in a fork|renamed in a fork|older dream loop|the rewrite|RED-phase|Task [0-9]+|planned for slice|bump intentionally per slice|containerization refactor)\b|HIGH|project-history|Project-history narrative
+-v[0-9]+ (EC2|container|era)|\bv2 EC2|on the v2|the v2 EC|v2 instance|v2-eip\b|HIGH|project-history|"v2" / version-history markers
+\b(legacy (EFS|host-mode|plugin-runtime|SSH-clone|private-repo|var|host)|in a fork|renamed in a fork|older dream loop|the rewrite|RED-phase|Task [0-9]+|planned for slice|bump intentionally per slice|containerization refactor)\b|LOW|project-history|Project-history narrative
 
 # ---------------------------------------------------------------------------
 # Category 7 — Channel-specific IDs

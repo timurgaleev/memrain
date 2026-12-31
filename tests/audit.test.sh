@@ -185,3 +185,36 @@ if [ "$ec" -eq 1 ] && echo "$output" | grep -q "severity:"; then
 else
   die "T9 severity missing from output (exit=$ec): $output"
 fi
+
+# T10. A pattern that holds a '|' itself is searched whole.
+t10=$(new_repo t10)
+printf '%s\n' '\bTESTPII_(ONE|TWO)\b|HIGH|Synthetic pattern with an alternation' > "$t10/scripts/lib/pii-patterns.txt"
+echo "value: TESTPII_TWO" > "$t10/notes.md"
+ec=0; output=$(run_audit "$t10" 2>&1) || ec=$?
+if [ "$ec" -eq 1 ] && echo "$output" | grep -q "notes.md:1:TESTPII_TWO"; then
+  pass "T10 pattern with an alternation is found"
+else
+  die "T10 expected a hit (got exit=$ec): $output"
+fi
+
+# T11. A pattern grep cannot read stops the gate instead of passing it.
+t11=$(new_repo t11)
+printf '%s\n' 'TESTPII_(|HIGH|Broken pattern' > "$t11/scripts/lib/pii-patterns.txt"
+ec=0; output=$(run_audit "$t11" 2>&1) || ec=$?
+if [ "$ec" -eq 2 ]; then
+  pass "T11 unreadable pattern → exit 2"
+else
+  die "T11 expected exit 2 (got exit=$ec): $output"
+fi
+
+# T12. Only the invented value on a line is excused, not the real one next to it.
+t12=$(new_repo t12)
+printf '%s\n' 'TESTPII_[A-Z]+|HIGH|Synthetic value' > "$t12/scripts/lib/pii-patterns.txt"
+printf '%s\n' '# invented' 'TESTPII_FAKE' > "$t12/scripts/lib/pii-placeholders.txt"
+echo "TESTPII_FAKE and TESTPII_REAL and TESTPII_FAKER" > "$t12/notes.md"
+ec=0; output=$(run_audit "$t12" 2>&1) || ec=$?
+if [ "$ec" -eq 1 ] && echo "$output" | grep -q ":TESTPII_REAL$" && echo "$output" | grep -q ":TESTPII_FAKER$" && ! echo "$output" | grep -q ":TESTPII_FAKE$"; then
+  pass "T12 placeholder list excuses exact matches only"
+else
+  die "T12 expected REAL and FAKER only (got exit=$ec): $output"
+fi

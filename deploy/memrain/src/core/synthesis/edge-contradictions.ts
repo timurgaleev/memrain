@@ -320,7 +320,7 @@ async function run(engine: Engine, opts: EdgeContradictionsOptions, env: NodeJS.
     let modelId = model;
     let threw = false;
     try {
-      const resp = await budget.track(() => llm({ system: SYSTEM_PROMPT, user, maxTokens: MAX_OUTPUT_TOKENS }));
+      const resp = await budget.track(hold, () => llm({ system: SYSTEM_PROMPT, user, maxTokens: MAX_OUTPUT_TOKENS }));
       modelId = resp.modelId;
       try {
         budget.settle(hold, resp.modelId, resp.usage ?? { inputTokens: Math.ceil(user.length / 4), outputTokens: MAX_OUTPUT_TOKENS });

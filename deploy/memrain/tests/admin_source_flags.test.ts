@@ -21,6 +21,7 @@ import { registerSource, setSourceFederated } from "../src/core/sources.ts";
 import { addMember, bindCredential, type MemberActor } from "../src/core/members.ts";
 import { setOwner } from "../src/core/brain-owner.ts";
 import { OAuthProvider } from "../src/core/oauth-provider.ts";
+import { setSourceOwnerOnly } from "../src/core/owner-only.ts";
 import { handleAdminApi } from "../src/http/admin-api.ts";
 import { adminAccessNeedsStepUp } from "../src/http/admin-access.ts";
 import { readsExactly } from "./helpers/collections.ts";
@@ -230,6 +231,21 @@ describe("source flags from the admin", () => {
     expect((await flags("notes")).federated).toBe(true);
     await e.query(`UPDATE sources SET federated = false WHERE id = 'notes'`);
     await e.query(`DELETE FROM oauth_clients WHERE client_name = 'late'`);
+  });
+
+  // Value: protects=a success is said only of a value that was stored; fails_when=an address book's switch is "turned off",
+  // the database keeps it on, and the audit says applied.
+  it("refuses to turn owner-only off for an address book, says why, and records the refusal", async () => {
+    const e = storage.engine();
+    await registerSource(e, { id: "people-book", kind: "contacts", pathPrefix: "/people-book/" });
+    const sharing = await (await admin("GET", "/admin/api/sharing")).json() as { sources: { id: string }[] };
+    expect(sharing.sources.find((s) => s.id === "people-book")).toMatchObject({ owner_only: true, always_owner_only: true });
+    const res = await save("people-book", "owner-only", false);
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ error: "always_owner_only" });
+    await expect(setSourceOwnerOnly(e, "people-book", false)).rejects.toThrow(/address book/);
+    const rows = await e.query<{ outcome: string }>(`SELECT outcome FROM access_rule_audit WHERE action = 'flag' AND source_id = 'people-book'`);
+    expect(rows.rows.map((r) => r.outcome)).toEqual(["refused"]);
   });
 
   it("asks for a step-up only in the widening direction", () => {

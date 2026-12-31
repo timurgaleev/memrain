@@ -17,7 +17,7 @@ a Docker install). `memrain <command> --help` prints a command's own help where 
 | `apply-migrations` |  | `--down`, `--dry-run`, `--yes` |
 | `atoms-retire` |  | `--apply`, `--completed-hash`, `--plan-hash`, `--source-ref` |
 | `attendance` | `backfill` | `--apply`, `--expect`, `--json`, `--preview` |
-| `auth` | `register-client`, `list-clients`, `who-can-read`, `revoke-client`, `set-redirect-uris`, `rescope-client`, `grant-history`, `set-budget`, `min-trust`, `enroll`, `enrollments`, `revoke-enrollment`, `revoke-grant`, `invalidate-tokens`, `grant-token`, `create`, `worker`, `receipts`, `list`, `revoke`, `permissions`, `test`, `doctor` | `--access-ttl`, `--bound-slug-prefixes`, `--client`, `--client-file`, `--dry-run`, `--expect-operator`, `--expect-source`, `--expect-version`, `--expected-revision`, `--federated-read`, `--grant`, `--grant-types`, `--json`, `--label`, `--limit`, `--member`, `--min-trust`, `--profile`, `--purge`, `--reads`, `--redirect-uris`, `--refresh-ttl`, `--replaces`, `--scopes`, `--since`, `--source`, `--takes-holders`, `--tenant-mode`, `--token`, `--token-endpoint-auth-method`, `--token-file`, `--ttl` |
+| `auth` | `register-client`, `list-clients`, `who-can-read`, `revoke-client`, `set-redirect-uris`, `rescope-client`, `grant-history`, `set-budget`, `min-trust`, `enroll`, `enrollments`, `revoke-enrollment`, `revoke-grant`, `invalidate-tokens`, `grant-token`, `create`, `worker`, `receipts`, `list`, `revoke`, `permissions`, `test`, `doctor` | `--access-ttl`, `--bound-slug-prefixes`, `--client`, `--client-file`, `--dry-run`, `--expect-operator`, `--expect-source`, `--expect-version`, `--expected-revision`, `--federated-read`, `--grant`, `--grant-types`, `--id`, `--json`, `--label`, `--limit`, `--member`, `--min-trust`, `--profile`, `--purge`, `--reads`, `--redirect-uris`, `--refresh-ttl`, `--replaces`, `--scopes`, `--since`, `--source`, `--takes-holders`, `--tenant-mode`, `--token`, `--token-endpoint-auth-method`, `--token-file`, `--ttl` |
 | `backlinks` | free text | `--limit`, `--type` |
 | `backup` | `status` | `--copy-report`, `--efs-id`, `--rds-instance` |
 | `bench` |  | `--corpus`, `--family`, `--json`, `--live` |
@@ -364,7 +364,7 @@ Commands:
                                expires (default 1h, max 7d); every lookup leaves a receipt (prints once)
   auth receipts [<name>] [--since 7d] [--limit N]   what worker tokens looked up: tool and page slugs, no query text
   auth list                    JSON list of personal access tokens (no hashes)
-  auth revoke <name>           soft-revoke a personal access token
+  auth revoke <name> [--id <id>]  soft-revoke a personal access token; the id tells keys of one name apart
   auth permissions <name> set-takes-holders a,b
                                replace the token's takes-visibility allow-list
   auth test <url> --token <token>

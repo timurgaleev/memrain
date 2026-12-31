@@ -70,7 +70,7 @@ export function DeleteDataDialog({ account, kind, calls, lead, initialName = "",
           </p>
           <dl className="kv preview-counts">
             <dt>Pages</dt><dd className="num">{plural(preview.pages, "page", "pages")}</dd>
-            <dt>Chunks and vectors</dt><dd className="num">{fmtInt(preview.chunks)}</dd>
+            <dt>Search entries</dt><dd className="num">{fmtInt(preview.chunks)}</dd>
             <dt>Facts</dt><dd className="num">{fmtInt(preview.facts)}</dd>
             <dt>Timeline events</dt><dd className="num">{fmtInt(preview.timeline_events)}</dd>
           </dl>

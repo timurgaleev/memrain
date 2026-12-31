@@ -106,7 +106,7 @@ export async function chatRoute(request: Request): Promise<Response | null> {
   if (/^\/admin\/api\/chat\/messages\/[^/]+\/share$/.test(path)) {
     if (!st.share) return off;
     if (request.method === "DELETE") return Response.json({ ok: true, revoked: 1 });
-    return Response.json({ url: `/s/${"t".repeat(43)}`, expires_at: "2026-11-16T12:00:00Z" });
+    return Response.json({ url: `/s/${"t".repeat(43)}`, expires_at: "2026-11-16T12:00:00Z", id: "new-link" });
   }
   if (path === "/admin/api/chat" && request.method === "POST") {
     if (st.refuse) return Response.json(st.refuse.body, { status: st.refuse.status });

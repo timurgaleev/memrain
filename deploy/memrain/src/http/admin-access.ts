@@ -27,6 +27,7 @@ import { readBrainAccess } from "../core/caller-access.ts";
 import { MemberError, TEAM_GROUP, type MemberActor, type MemberErrorCode } from "../core/members.ts";
 import { listGroups } from "../core/groups.ts";
 import { readSourceRows } from "../core/read-shared.ts";
+import { ALWAYS_OWNER_ONLY_KIND } from "../core/owner-only.ts";
 import { OWNER_READS_MEMBERS_NOTE, ownerReadsMembersOn, readMemberSources } from "../core/member-isolation.ts";
 import {
   FolderRuleError,
@@ -138,7 +139,7 @@ async function flagRoute(req: Request, m: RegExpExecArray, engine: Engine, opts:
     const { ok: _ok, ...view } = set;
     return json(view);
   }
-  if (set.code === "owner_slack") return json({ error: "owner_slack", message: set.message }, 409);
+  if (set.code === "owner_slack" || set.code === "always_owner_only") return json({ error: set.code, message: set.message }, 409);
   // The code a stale collection preview answers with, so the panel handles both alike.
   if (set.code === "preview_changed") return json({ error: "revision_conflict", message: set.message }, 409);
   return json({ error: "not_found", message: `unknown source "${id}"` }, 404);
@@ -181,7 +182,8 @@ export async function handleAdminAccess(req: Request, url: URL, storage: Storage
     }
     if (p === "/admin/api/sharing") {
       if (req.method !== "GET") return null;
-      return json({ team_group: TEAM_GROUP, sources: await readSourceRows(engine), groups: await listGroups(engine) });
+      const sources = (await readSourceRows(engine)).map((row) => (row.kind === ALWAYS_OWNER_ONLY_KIND ? { ...row, always_owner_only: true } : row));
+      return json({ team_group: TEAM_GROUP, sources, groups: await listGroups(engine) });
     }
     if (LEGACY_REMOVED_PATHS.has(p)) {
       return json({ error: "legacy_removed", message: "Switching to and from the per-credential lists was removed in 0.55.0: every brain reads through collections." }, 410);

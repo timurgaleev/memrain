@@ -4,7 +4,7 @@
 // root test runner can load it.
 
 import type { NeighborEdge } from "./tool-result.ts";
-import { lastSegment } from "./format.ts";
+import { dotLabel } from "./format.ts";
 
 export interface RingNode {
   key: string;
@@ -73,7 +73,7 @@ export function ringLayout(center: string, edges: NeighborEdge[], radius: number
     }
     const cap = Math.min(MAX_PER_TYPE, room);
     const shown = members.length > cap ? members.slice(0, Math.max(0, cap - 1)) : members;
-    for (const s of shown) slots.push({ key: `n:${s}`, slug: s, label: lastSegment(s, 18), type: t });
+    for (const s of shown) slots.push({ key: `n:${s}`, slug: s, label: dotLabel(s, [center, ...typeOf.keys()]), type: t });
     if (shown.length < members.length) {
       slots.push({ key: `more:${t}`, slug: null, label: `+${members.length - shown.length} more`, type: t });
     }

@@ -15,11 +15,12 @@
 import { auditSecrets, guardEchoes, guardSecrets, guardSecretsDeep, guardWrite, withSecretOriginals, type EchoDictionary, type SecretFinding, type SecretOriginal, type SecretOriginalsScope } from "./secret-scan.ts";
 import { allowedSecretFingerprints, moveSecretOccurrences, sealPageOriginals } from "./secret-store.ts";
 import { createHash } from "node:crypto";
-import type { Storage } from "./storage.ts";
+import { storageWithin, type Storage } from "./storage.ts";
 import type { Engine } from "./engine/interface.ts";
-import { bumpDocumentClock, bumpPageGeneration } from "./generation.ts";
-import { pageSourcePath, pageTruthSourcePath } from "./page-index.ts";
-import { meetingAtSql, meetingPageSql, pageKindFilterSql, recordedBySql, recorderFilterSql, type MeetingRecorder, type PageKind } from "./meetings.ts";
+import { bumpPageGeneration } from "./generation.ts";
+import { removePageFromSearch } from "./page-index.ts";
+import { heldAtSql, meetingAtSql, meetingPageSql, pageGroupFilterSql, pageKindFilterSql, recordedBySql, recorderFilterSql, type MeetingRecorder, type PageGroup, type PageKind } from "./meetings.ts";
+import { renamedRecordingTruthSql } from "./webhooks/voicenotes-map.ts";
 import { stripNul, wellFormJsonbValue } from "./well-form.ts";
 import { extractAliasNorms, setPageAliases } from "./page-aliases.ts";
 import { reconnectWantedLinks } from "./wanted-links.ts";
@@ -45,7 +46,9 @@ import { assertTakeMutationHolder } from "./synthesis/takes-write.ts";
 import { storedTakeRowMax, syncTakesFromFence } from "./synthesis/takes-canon.ts";
 import { takePageEligibleSql, takePageOpenSql } from "./synthesis/takes-owner.ts";
 import { atomPageMatches, lockAtomSource, tryLockAtomSlugs, type AtomPageExpectation, type AtomSourceExpectation } from "./synthesis/atoms-source.ts";
+import { PAGE_BODY_MAX_BYTES } from "./page-window.ts";
 import { trustRank, type TrustTier } from "./trust-tier.ts";
+import { lockLoopMutes, pageThreadRef } from "./loops/conversations.ts";
 
 // Catalogue of well-known page types. Not enforced at the DB level (see
 // migration 015 comment); kept here so application code can normalise +
@@ -188,8 +191,10 @@ export interface PageInput {
    * intent to wipe the page. (An OMITTED body keeps the page's current body.)
    */
   allowEmptyBody?: boolean;
-  /** Permit a deliberate large replacement under the MCP precondition policy. */
+  /** The body is meant to replace the page whole, however much shorter it is. */
   allowShrink?: boolean;
+  /** Refuse a body that may be a part of a longer page that page_get gave out. MCP page_put sets it. */
+  refusePart?: boolean;
   /**
    * Refuse (`trust_lowering_refused`) a change that would lower the page's
    * stored trust tier, instead of writing it and lowering the tier.
@@ -296,7 +301,7 @@ export class PageShrinkRefusedError extends OperationError {
     super(
       "page_shrink_refused",
       `refusing to replace a ${storedBytes}-byte page body with ${contentBytes} bytes`,
-      "Use page_edit or page_append for partial changes, or pass allow_shrink: true to replace the body on purpose.",
+      "The text sent is shorter than the page and may be only a part of it. Change a part with page_edit, add text with page_append, or pass allow_shrink: true if the shorter text is the whole new page.",
     );
     this.name = "PageShrinkRefusedError";
   }
@@ -366,6 +371,24 @@ export async function currentPageVersion(db: Engine, slug: string): Promise<numb
     [slug],
   );
   return Number(r.rows[0]?.n ?? 0);
+}
+
+/**
+ * Give a page without version rows its first one, holding the page as it is,
+ * so a write can name the version it replaces (0 names a page that is not
+ * there). Returns the page's version.
+ */
+export async function seedFirstVersion(storage: Storage, slug: string, sourceId: string): Promise<number> {
+  return storage.engine().transaction(async (tx) => {
+    await lockPageSlugs(tx, slug);
+    await tx.query(
+      `INSERT INTO page_versions (slug, version_n, hash_prev, hash_new, body_snapshot, compiled_truth_snapshot, source_id)
+       SELECT slug, 1, NULL, content_hash, markdown_body, compiled_truth, source_id FROM pages
+        WHERE slug = $1 AND source_id = $2 AND NOT EXISTS (SELECT 1 FROM page_versions v WHERE v.slug = $1)`,
+      [slug, sourceId],
+    );
+    return currentPageVersion(tx, slug);
+  });
 }
 
 export interface PageRow {
@@ -853,8 +876,8 @@ async function putPageScanned(
     } else if (
       current !== undefined &&
       current.deleted_at === null &&
-      body.length === 0 &&
-      current.markdown_body.length > 0 &&
+      body.trim() === "" &&
+      current.markdown_body.trim() !== "" &&
       input.allowEmptyBody !== true
     ) {
       throw new OperationError(
@@ -897,21 +920,29 @@ async function putPageScanned(
     const requestedTruth = JSON.parse(truthJson) as Record<string, unknown>;
     const { [OUTSIDE_NEUTRALIZED]: _untrustedMarker, ...unmarkedTruth } = requestedTruth;
     const oldTruth = current?.compiled_truth as Record<string, unknown> | undefined;
+    // When a recording was made is known from its importer alone: a save that leaves the header out keeps it.
+    if (current?.deleted_at === null && oldTruth?.voicenotes_first_at !== undefined) unmarkedTruth.voicenotes_first_at ??= oldTruth.voicenotes_first_at;
     const proven = input.outsideText === true || (current?.deleted_at === null &&
       oldTruth?.[OUTSIDE_NEUTRALIZED] === 1 &&
       (body === current.markdown_body || preservesOutsideText(current.markdown_body, body)));
     truthJson = JSON.stringify(proven ? { ...unmarkedTruth, [OUTSIDE_NEUTRALIZED]: 1 } : unmarkedTruth);
 
     if (
-      input.preconditionPolicy !== undefined && input.allowShrink !== true &&
+      (input.preconditionPolicy !== undefined || input.refusePart === true) && input.allowShrink !== true &&
       current?.deleted_at === null && input.markdown_body !== undefined &&
       edits === undefined && appendContent === undefined
     ) {
       const storedBytes = Buffer.byteLength(current.markdown_body, "utf8");
       const contentBytes = Buffer.byteLength(body, "utf8");
-      if (storedBytes > LARGE_PAGE_BYTES && contentBytes < storedBytes / 2) {
-        throw new PageShrinkRefusedError(storedBytes, contentBytes);
-      }
+      // As it was sent: `body` can hold table rows of a more trusted writer that were put back above.
+      const sent = input.markdown_body.trim();
+      const halved = input.preconditionPolicy !== undefined && storedBytes > LARGE_PAGE_BYTES && contentBytes < storedBytes / 2;
+      // No page_get answers with a page over PAGE_BODY_MAX_BYTES at once, so any shorter text may come from a part of
+      // it. A page over half of that may have been read in windows: a text that only leaves some of it out is one.
+      const part = input.refusePart === true && (storedBytes > PAGE_BODY_MAX_BYTES
+        ? contentBytes < storedBytes
+        : storedBytes > PAGE_BODY_MAX_BYTES / 2 && sent !== "" && sent.length < current.markdown_body.trim().length && current.markdown_body.includes(sent));
+      if (halved || part) throw new PageShrinkRefusedError(storedBytes, contentBytes);
     }
 
     // An explicit purge tombstoned this text: no write brings it back, under
@@ -1328,6 +1359,8 @@ const PAGE_SORT_SQL: Record<ListPagesSort, string> = {
 
 export interface ListPagesOptions {
   includeBody?: boolean;
+  /** Only these pages, each still under every other filter. */
+  slugs?: readonly string[];
   slugPrefix?: string;
   excludeDiary?: boolean;
   type?: string;
@@ -1335,6 +1368,8 @@ export interface ListPagesOptions {
   limit?: number;
   /** Meetings only, or everything else (meetings.ts). Meetings carry `held_at` and `recorded_by`, and are listed by when they took place unless `sort` says otherwise. */
   kind?: PageKind;
+  /** One of the groups Home counts pages in. */
+  group?: PageGroup;
   /** Meetings only: those this service recorded. */
   recordedBy?: MeetingRecorder;
   /** Filter to pages carrying this tag (normalized: trim + lowercase). */
@@ -1379,7 +1414,7 @@ export async function listPagesPage(storage: Storage, opts: ListPagesOptions & {
   validateSlugPrefix(opts.slugPrefix);
   const sort = opts.sort ?? (opts.kind === "meeting" ? "held_desc" : "updated_desc");
   const context = createHash("sha256").update(JSON.stringify({
-    sort, prefix: opts.slugPrefix ?? "", type: opts.type?.toLowerCase() ?? "", ...(opts.kind ? { kind: opts.kind } : {}), ...(opts.recordedBy ? { by: opts.recordedBy } : {}),
+    sort, prefix: opts.slugPrefix ?? "", type: opts.type?.toLowerCase() ?? "", ...(opts.kind ? { kind: opts.kind } : {}), ...(opts.group ? { group: opts.group } : {}), ...(opts.recordedBy ? { by: opts.recordedBy } : {}),
     since: opts.since ?? "", tag: opts.tag?.replace(/\s+/g, " ").trim().toLowerCase() ?? "",
     includeDeleted: opts.includeDeleted === true, excludeDiary: opts.excludeDiary === true,
     sourceIds: opts.sourceIds === undefined ? null : [...new Set(opts.sourceIds)].sort(),
@@ -1428,6 +1463,7 @@ function pageListFilter(opts: ListPagesOptions): { where: string[]; lineage: str
     where.push(`type = $${params.length}`);
   }
   if (opts.kind) where.push(pageKindFilterSql("pages", opts.kind));
+  if (opts.group) where.push(pageGroupFilterSql("pages", opts.group));
   if (opts.recordedBy) where.push(recorderFilterSql("pages", opts.recordedBy));
   if (opts.since) {
     params.push(opts.since);
@@ -1439,6 +1475,10 @@ function pageListFilter(opts: ListPagesOptions): { where: string[]; lineage: str
     where.push(
       `EXISTS (SELECT 1 FROM tags t WHERE t.slug = pages.slug AND t.tag = $${params.length})`,
     );
+  }
+  if (opts.slugs !== undefined) {
+    params.push([...opts.slugs]);
+    where.push(`slug = ANY($${params.length}::text[])`);
   }
   if (opts.sourceIds !== undefined) {
     params.push([...opts.sourceIds]);
@@ -1474,7 +1514,7 @@ async function queryPageList(
            created_at::text AS created_at,
            updated_at::text AS updated_at,
            deleted_at::text AS deleted_at${meetings ? `,
-           (${meetingAtSql("pages")})::text AS held_at, ${recordedBySql("pages")} AS recorded_by` : ""}
+           ${heldAtSql("pages")} AS held_at, ${recordedBySql("pages")} AS recorded_by` : ""}
       FROM pages
       WHERE ${where.join(" AND ") || "true"}${lineage}
       ORDER BY ${order}
@@ -1904,6 +1944,38 @@ export interface RenameOptions {
   source_id?: string;
 }
 
+/** Run one statement of a rename and count the rows it returns under `label`. */
+type MoveRows = (label: string, sql: string, params: unknown[]) => Promise<void>;
+
+/**
+ * Promises follow a renamed page with everything a person decided about them. A conversation's reference is made from
+ * the page's name (`pageThreadRef`) and stands in each promise's key and in a mute, so it is made again: under the old
+ * one the next change of the page would open every promise a second time. A mail thread's reference is the provider's.
+ */
+async function movePromises(tx: Engine, move: MoveRows, fromSlug: string, toSlug: string, sourceId: string): Promise<void> {
+  const refs = [pageThreadRef(sourceId, fromSlug), pageThreadRef(sourceId, toSlug)];
+  await move("loop_threads", `UPDATE loop_threads SET page_slug = $2 WHERE page_slug = $1 RETURNING 1 AS one`, [fromSlug, toSlug]);
+  await move(
+    "open_loops",
+    `UPDATE open_loops
+        SET page_slug = CASE WHEN page_slug = $1 THEN $2 ELSE page_slug END,
+            thread_ref = CASE WHEN thread_ref = $3 THEN $4 ELSE thread_ref END,
+            dedup_key = replace(dedup_key, $3, $4),
+            evidence = (SELECT COALESCE(jsonb_agg(CASE WHEN x.e->>'page_slug' = $1 THEN jsonb_set(x.e, '{page_slug}', to_jsonb($2::text)) ELSE x.e END ORDER BY x.n), '[]'::jsonb)
+                          FROM jsonb_array_elements(evidence) WITH ORDINALITY AS x(e, n))
+      WHERE source_id = $5 AND (page_slug = $1 OR evidence @> jsonb_build_array(jsonb_build_object('page_slug', $1::text)))
+      RETURNING 1 AS one`,
+    [fromSlug, toSlug, ...refs, sourceId],
+  );
+  // No page has the new name, so a mute under it is left over from one that is gone.
+  await tx.query(`DELETE FROM loop_suppressions WHERE source_id = $1 AND kind = 'thread' AND value_hash = $2`, [sourceId, refs[1]]);
+  await move(
+    "loop_mutes",
+    `UPDATE loop_suppressions SET value_hash = $2 WHERE source_id = $3 AND kind = 'thread' AND value_hash = $1 RETURNING 1 AS one`,
+    [...refs, sourceId],
+  );
+}
+
 /**
  * Rename (or merge-forward) a page to a new slug, preserving its history WITHIN
  * the current global-slug-PK model — NO composite-PK / integer-page-id schema
@@ -1958,9 +2030,15 @@ export async function renamePage(
       srcParams.push(scope);
       srcFilter = ` AND source_id = $${srcParams.length}`;
     }
+    // Before the page's row: whoever mutes a promise holds this lock when they reach for the row.
+    // scope: upstream srcFilter holds the caller's source when there is one; the page is judged below
+    const at = (await tx.query<{ source_id: string }>(`SELECT source_id FROM pages WHERE slug = $1 AND deleted_at IS NULL${srcFilter}`, srcParams)).rows[0];
+    if (at) await lockLoopMutes(tx, at.source_id);
+    // The row stays locked to the end: whatever hangs a row on this page (a reading run, a rating) takes no address
+    // lock, and one added after its table was moved would be deleted with the old page.
     const src = await tx.query<{ source_id: string; content_hash: string; type: string }>(
       `SELECT source_id, content_hash, type FROM pages
-        WHERE slug = $1 AND deleted_at IS NULL${srcFilter}`,
+        WHERE slug = $1 AND deleted_at IS NULL${srcFilter} FOR UPDATE`,
       srcParams,
     );
     if (src.rows.length === 0 || (await closedWriteSlugs(tx, [fromSlug])).has(fromSlug)) {
@@ -2011,14 +2089,14 @@ export async function renamePage(
       `INSERT INTO pages
          (slug, type, title, compiled_truth, markdown_body,
           content_hash, source_id, created_at, updated_at, trust_tier)
-       SELECT $2, type, title, compiled_truth, markdown_body,
+       SELECT $2, type, title, ${renamedRecordingTruthSql("p")}, markdown_body,
               content_hash, source_id, created_at, NOW(), trust_tier
-         FROM pages WHERE slug = $1`,
+         FROM pages p WHERE slug = $1`,
       [fromSlug, toSlug],
     );
 
     const moved: Record<string, number> = {};
-    const move = async (label: string, sql: string, params: unknown[]): Promise<void> => {
+    const move: MoveRows = async (label, sql, params) => {
       const r = await tx.query<{ one: number }>(sql, params);
       moved[label] = r.rows.length;
     };
@@ -2031,17 +2109,18 @@ export async function renamePage(
       [fromSlug, toSlug],
     );
     // The hashes of pruned versions follow the page, so its purge still tombstones them.
-    await tx.query(`UPDATE page_version_pruned_hashes SET slug = $2 WHERE slug = $1`, [fromSlug, toSlug]);
-    await tx.query(`UPDATE trust_proposals SET page_slug = $2 WHERE page_slug = $1`, [fromSlug, toSlug]);
+    await move("page_version_pruned_hashes", `UPDATE page_version_pruned_hashes SET slug = $2 WHERE slug = $1 RETURNING 1 AS one`, [fromSlug, toSlug]);
+    await move("trust_proposals", `UPDATE trust_proposals SET page_slug = $2 WHERE page_slug = $1 RETURNING 1 AS one`, [fromSlug, toSlug]);
     // The verdicts on competing links, and the owner's dismissals, follow too. Their evidence hash holds the old
     // name, so it is marked: the next edge-contradictions run gives them the hash under the new one.
     const renamed = (col: string) => `CASE WHEN ${col} = $1 THEN $2 ELSE ${col} END`;
-    await tx.query(
+    await move(
+      "edge_contradiction_proposals",
       `UPDATE edge_contradiction_proposals
           SET subject_slug = ${renamed("subject_slug")}, a_slug = LEAST(${renamed("a_slug")}, ${renamed("b_slug")}),
               b_slug = GREATEST(${renamed("a_slug")}, ${renamed("b_slug")}),
               evidence_hash = CASE WHEN evidence_hash LIKE 'moved:%' THEN evidence_hash ELSE 'moved:' || evidence_hash END
-        WHERE $1 IN (subject_slug, a_slug, b_slug)`,
+        WHERE $1 IN (subject_slug, a_slug, b_slug) RETURNING 1 AS one`,
       [fromSlug, toSlug],
     );
     await move(
@@ -2056,7 +2135,30 @@ export async function renamePage(
     );
     // Which revision the loops extractor read: the page is not paid for again under its new name. The target name
     // can hold no row of its own: a row goes with its page, and the target has none.
-    await tx.query(`UPDATE loop_extract_scans SET page_slug = $2 WHERE page_slug = $1`, [fromSlug, toSlug]);
+    await move("loop_extract_scans", `UPDATE loop_extract_scans SET page_slug = $2 WHERE page_slug = $1 RETURNING 1 AS one`, [fromSlug, toSlug]);
+    await movePromises(tx, move, fromSlug, toSlug, ownerSource);
+    await move("timeline_event_pages", `UPDATE timeline_events SET event_slug = $2 WHERE event_slug = $1 RETURNING 1 AS one`, [fromSlug, toSlug]);
+    await move("links_origin", `UPDATE links SET origin_slug = $2 WHERE origin_slug = $1 RETURNING 1 AS one`, [fromSlug, toSlug]);
+    // People's ratings, and what the facts extractor read of this text: without them it is paid for again.
+    for (const table of ["retrieval_feedback", "retrieval_weights", "facts_window_reads", "facts_page_cuts"]) {
+      await move(table, `UPDATE ${table} SET slug = $2 WHERE slug = $1 RETURNING 1 AS one`, [fromSlug, toSlug]);
+    }
+    // No row here goes with its page, so the new name can hold one of an earlier page.
+    await move(
+      "facts_backfill_scans",
+      `UPDATE facts_backfill_scans s SET slug = $2 WHERE slug = $1 AND source_id = $3
+          AND NOT EXISTS (SELECT 1 FROM facts_backfill_scans x WHERE x.source_id = $3 AND x.slug = $2
+                             AND x.content_hash = s.content_hash AND x.extractor_version = s.extractor_version) RETURNING 1 AS one`,
+      [fromSlug, toSlug, ownerSource],
+    );
+    // The recording keeps its page, so its next update lands under the new name. A name another recording was once
+    // pinned to stays that recording's.
+    await move(
+      "webhook_recordings",
+      `UPDATE webhook_recordings r SET slug = $2 WHERE slug = $1 AND source_id = $3
+          AND NOT EXISTS (SELECT 1 FROM webhook_recordings x WHERE x.integration = r.integration AND x.source_id = $3 AND x.slug = $2) RETURNING 1 AS one`,
+      [fromSlug, toSlug, ownerSource],
+    );
     await move(
       "wanted_links",
       `UPDATE wanted_links SET from_slug = $2 WHERE from_slug = $1 RETURNING 1 AS one`,
@@ -2108,6 +2210,15 @@ export async function renamePage(
       `UPDATE tags SET slug = $2 WHERE slug = $1 RETURNING 1 AS one`,
       [fromSlug, toSlug],
     );
+    // A replacement waiting for approval is about the same person as its fact, so it follows with it. One whose fact
+    // moved to somebody else before keeps the old name, and its approval refuses (rules/standing-rules.ts).
+    await move(
+      "waiting_replacements",
+      `UPDATE standing_rules r SET entity_slug = lower($2) FROM entity_facts f
+        WHERE r.status = 'proposed' AND r.fact_action = 'replace' AND r.entity_slug = lower($1)
+          AND f.id = r.fact_id AND f.source_id = r.source_id AND f.entity_slug = $1 RETURNING 1 AS one`,
+      [fromSlug, toSlug],
+    );
     const facts = await rekeyFacts(tx, fromSlug, toSlug, null, `renamed to ${toSlug}`);
     moved.entity_facts = facts.moved;
     if (facts.retired > 0) moved.facts_retired = facts.retired;
@@ -2119,21 +2230,16 @@ export async function renamePage(
       `UPDATE hot_memory SET entity_slug = $2 WHERE entity_slug = $1 RETURNING 1 AS one`,
       [fromSlug, toSlug],
     );
-    await tx.query(
-      `UPDATE hot_memory SET source_slug = $2 WHERE source_slug = $1`,
+    await move(
+      "hot_memory_sources",
+      `UPDATE hot_memory SET source_slug = $2 WHERE source_slug = $1 RETURNING 1 AS one`,
       [fromSlug, toSlug],
     );
 
     await moveLineage(tx, fromSlug, toSlug);
 
     if (opts.manual) {
-      const mirrors = await tx.query(
-        `DELETE FROM documents WHERE source_path = ANY($1::text[])
-           AND (source_id = $2 OR (source_id IS NULL AND $2 = 'default')) RETURNING id`,
-        [[pageSourcePath(fromSlug, ownerSource), pageTruthSourcePath(fromSlug, ownerSource),
-          pageSourcePath(fromSlug), pageTruthSourcePath(fromSlug)], ownerSource],
-      );
-      if (mirrors.rows.length > 0) await bumpDocumentClock(tx);
+      await removePageFromSearch(storageWithin(tx), fromSlug, ownerSource);
     }
 
     // Drop the old row — its FK children are already moved, so nothing cascades.

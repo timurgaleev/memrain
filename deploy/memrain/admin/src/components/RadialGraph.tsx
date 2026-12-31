@@ -2,7 +2,7 @@ import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import type { NeighborEdge } from "../lib/tool-result.ts";
 import { buildHash } from "../lib/route.ts";
-import { kindOfLink, lastSegment } from "../lib/format.ts";
+import { dotLabel, kindOfLink } from "../lib/format.ts";
 import { NODE_R, OUTER_R, RING_C as C, labelScale, ringLayout } from "../lib/ring-layout.ts";
 import type { RingEdge, RingNode } from "../lib/ring-layout.ts";
 
@@ -81,7 +81,7 @@ export function RadialGraph({ center, edges, mini = false, onExpand }: Props) {
     const spread = Math.min(Math.PI / 2, 0.16 * others.length);
     const nodes: RingNode[] = others.map(([s, e], i) => {
       const angle = anchor.angle - spread / 2 + (others.length > 1 ? (spread * i) / (others.length - 1) : 0);
-      return { key: `o:${s}`, slug: s, label: lastSegment(s, 14), type: e.type, angle, x: C + OUTER_R * Math.cos(angle), y: C + OUTER_R * Math.sin(angle) };
+      return { key: `o:${s}`, slug: s, label: dotLabel(s, [...taken, ...others.map(([o]) => o)], 14), type: e.type, angle, x: C + OUTER_R * Math.cos(angle), y: C + OUTER_R * Math.sin(angle) };
     });
     const oedges: RingEdge[] = nodes.map((n, i) => {
       const e = (others[i] as [string, NeighborEdge])[1];
@@ -203,7 +203,7 @@ export function RadialGraph({ center, edges, mini = false, onExpand }: Props) {
         <g className="g-center">
           <title>{center}</title>
           <circle cx={C} cy={C} r={NODE_R + 5} />
-          <text x={C} y={C + NODE_R + 20} textAnchor="middle">{lastSegment(center, 24)}</text>
+          <text x={C} y={C + NODE_R + 20} textAnchor="middle">{dotLabel(center, layout.nodes.map((n) => n.slug ?? ""), 24)}</text>
         </g>
       </svg>
       {allTypes.length > 0 && (

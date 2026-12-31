@@ -28,13 +28,15 @@ import {
   type IndexResult,
 } from "./indexer.ts";
 import { AUTO_MARKDOWN_RECHUNK_VERSION } from "./chunkers/recursive.ts";
-import type { Storage } from "./storage.ts";
+import { storageWithin, type Storage } from "./storage.ts";
 import { logIngest } from "./ingest-log.ts";
 import type { QuarantineVerdict } from "./quarantine.ts";
 import { reconcileUnownedMirrors } from "./page-mirror-adoption.ts";
 import { mirrorPageSlugSql } from "./model-read-opt-out.ts";
 import { lockPageSlugs } from "./pages.ts";
+import { deadlockSafeTransaction } from "./retry.ts";
 import type { Engine } from "./engine/interface.ts";
+import { bumpDocumentClock } from "./generation.ts";
 import { phaseFenceCheck } from "./cycle/phase-context.ts";
 
 const SYNTHESIZED_SLUG_PATTERN = "^(?:atoms|concepts|patterns|reflections|synthesis|drafts/think|drift-reports)/";
@@ -106,7 +108,8 @@ export const PAGE_TRUTH_PATH_SQL =
  * mirror: an H1 (title + marker, searchable) followed by one readable
  * `key: value` line per entry, keys sorted so the serialization — and its
  * hash — is deterministic. Empty / non-object truth serializes to "" (the
- * caller removes the mirror instead of indexing a husk).
+ * caller removes the mirror instead of indexing a husk). That a file is stored
+ * whole is nothing to search for, and would index every such page again.
  */
 export function serializeCompiledTruth(
   title: string | null,
@@ -115,7 +118,7 @@ export function serializeCompiledTruth(
 ): string {
   if (!truth || typeof truth !== "object" || Array.isArray(truth)) return "";
   const entries = Object.entries(truth as Record<string, unknown>)
-    .filter(([, v]) => v !== null && v !== undefined && v !== "")
+    .filter(([k, v]) => v !== null && v !== undefined && v !== "" && !(k === "truncated" && v === false))
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   if (entries.length === 0) return "";
   const lines = entries.map(([k, v]) => {
@@ -567,19 +570,44 @@ export async function reconcilePageMirrors(
 }
 
 /**
- * Drop a page's mirror documents — body AND compiled-truth — (idempotent).
- * `sourceId` selects the tenant's mirror ids — omitted/'default' targets the
- * legacy `page://<slug>` document, so existing single-tenant callers are
- * unchanged. `removed` reports the body mirror (the pre-truth contract).
+ * Drop a page's mirror documents — body AND compiled-truth, also under the
+ * path without its source an older version gave them — (idempotent). One path
+ * can name the pages of two sources, so only a document that belongs to this
+ * page's source and mirrors its slug goes. `removed` reports the body mirror
+ * (the pre-truth contract).
  */
 export async function removePageFromSearch(
   storage: Storage,
   slug: string,
   sourceId?: string | null,
 ): Promise<{ removed: boolean }> {
-  const body = await removeDocument(storage, pageSourcePath(slug, sourceId));
-  await removeDocument(storage, pageTruthSourcePath(slug, sourceId));
-  return body;
+  const owner = sourceId || "default";
+  return storage.raw().transaction(async (tx) => {
+    const gone = await tx.query<{ source_path: string }>(
+      `DELETE FROM documents d WHERE d.source_path = ANY($1::text[]) AND COALESCE(d.source_id, 'default') = $2 AND ${mirrorPageSlugSql("d")} = $3
+       RETURNING d.source_path`,
+      [[pageSourcePath(slug, owner), pageTruthSourcePath(slug, owner), pageSourcePath(slug), pageTruthSourcePath(slug)], owner, slug],
+    );
+    if (gone.rows.length > 0) await bumpDocumentClock(tx);
+    return { removed: gone.rows.some((d) => d.source_path.startsWith("page://")) };
+  });
+}
+
+/**
+ * The same for a page deleted a moment ago, asked again under the page's lock:
+ * a page saved at that address since keeps its place in search.
+ */
+export function removeGonePageFromSearch(storage: Storage, slug: string): Promise<void> {
+  return deadlockSafeTransaction(storage.engine(), async (tx) => {
+    await lockPageSlugs(tx, slug);
+    // scope: upstream whether the page just deleted is still gone, and whose it was; nothing of it is returned
+    const row = (await tx.query<{ source_id: string | null; gone: boolean }>(
+      "SELECT source_id, deleted_at IS NOT NULL AS gone FROM pages WHERE slug = $1",
+      [slug],
+    )).rows[0];
+    if (row && !row.gone) return;
+    await removePageFromSearch(storageWithin(tx), slug, row?.source_id);
+  });
 }
 
 export interface MirrorPageOptions {

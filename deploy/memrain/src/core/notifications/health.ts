@@ -41,6 +41,10 @@
  *   client_secret_ending   the client secret of a saved OAuth app ends within 30 days, or has ended,
  *                          by the date the owner gave (connector_oauth_clients.secret_ends_on). Told
  *                          once more 7 days before. Clears when a later date or a new secret is saved.
+ *   folder_stopped         a folder source that the folder_sync daemon reads: its scans found the folder
+ *                          offline for 6 hours (`offline:<source>`; quiet hours do not count), or many of its
+ *                          files gone at once, whose pages were kept (`held:<source>`). Clears with the first
+ *                          scan that reads the folder, or that no longer holds deletions.
  *
  * Every one of these stays open at least MEMRAIN_ALERT_MIN_OPEN_MINUTES (30)
  * once opened, so a flapping check does not page twice in a few minutes;
@@ -59,15 +63,15 @@ import { endingSecrets, SECRET_REMIND_DAYS } from "../connectors/oauth-clients.t
 import { CONNECTOR_SYNC_DAEMON } from "../connectors/sync-daemon.ts";
 import { envSwitches, readControls, resolveControl } from "../daemons/controls.ts";
 import { inQuietHours, quietWindow } from "../jobs/quiet-hours.ts";
+import { FOLDER_SYNC_DAEMON } from "../folder-daemon.ts";
+import { listFolderSources } from "../folder-source.ts";
 import { VOICENOTES_WEBHOOK_JOB_KIND } from "../jobs/kinds.ts";
 import { loadBotToken, TelegramStateError } from "../telegram/store.ts";
 import { webhookHealth } from "../telegram/webhook-health.ts";
 import { HOOKS_PREFIX } from "../../http/hooks.ts";
 import { NOTIFICATIONS_JOB_KIND } from "./daemon.ts";
+import { HEALTH_KINDS, type HealthKind } from "./health-kinds.ts";
 import { unreadSources } from "../unread-sources.ts";
-
-export const HEALTH_KINDS = ["webhook_failing", "connector_stalled", "telegram_webhook_lost", "jobs_failing", "disk_low", "source_unread", "client_secret_ending"] as const;
-export type HealthKind = (typeof HEALTH_KINDS)[number];
 
 export interface HealthProblem {
   kind: HealthKind;
@@ -111,6 +115,7 @@ const SWITCH_ENV: Record<HealthKind, string> = {
   disk_low: "MEMRAIN_ALERT_DISK_LOW",
   source_unread: "MEMRAIN_ALERT_SOURCE_UNREAD",
   client_secret_ending: "MEMRAIN_ALERT_CLIENT_SECRET_ENDING",
+  folder_stopped: "MEMRAIN_ALERT_FOLDER_STOPPED",
 };
 const GB = 1024 ** 3;
 
@@ -119,6 +124,7 @@ const HOUR_MS = 3_600_000;
 /** Two sync slots: a run can start late in its slot and take most of the next. */
 const STALL_GRACE_MS = 30 * MINUTE_MS;
 const STEP_MS = 15 * MINUTE_MS;
+const FOLDER_OFFLINE_MS = 6 * HOUR_MS;
 const VOICENOTES_WINDOW_MS = 7 * 24 * HOUR_MS;
 /** Telegram's own delivery error this recent, with updates waiting, means the hook is failing. */
 const HOOK_ERROR_WINDOW_MS = 30 * MINUTE_MS;
@@ -403,6 +409,29 @@ async function clientSecretEnding(engine: Engine, now: Date): Promise<HealthProb
   }));
 }
 
+async function folderStopped(engine: Engine, open: Set<string>, env: NodeJS.ProcessEnv): Promise<HealthProblem[]> {
+  const folders = await listFolderSources(engine);
+  if (folders.length === 0) return [];
+  const daemons = envSwitches(env);
+  const controls = await readControls(engine);
+  const out: HealthProblem[] = [];
+  for (const f of folders) {
+    const control = resolveControl(controls, FOLDER_SYNC_DAEMON.name, f.source_id);
+    // A folder nobody reads on a schedule opens nothing; what is open stays until a scan says otherwise.
+    const read = daemons.on && !daemons.disabled.has(FOLDER_SYNC_DAEMON.name) && control.pausedBy === null
+      && (control.enabled ?? FOLDER_SYNC_DAEMON.defaultEnabled) === true;
+    const offline = f.status === "offline";
+    // Up to the last scan: after it nobody knows whether the folder is back.
+    const long = offline && activeMsBetween(Date.parse(String(f.last_result?.["offline_since"])), new Date(f.last_scan_at ?? "").getTime(), FOLDER_OFFLINE_MS, env) >= FOLDER_OFFLINE_MS;
+    const held = Number(f.last_result?.["deletions_held"] ?? 0) > 0;
+    for (const [what, opens, stays] of [["offline", long, offline], ["held", held, held || offline]] as const) {
+      const ref = `${what}:${f.source_id}`;
+      if (open.has(key("folder_stopped", ref)) ? stays : read && opens) out.push({ kind: "folder_stopped", ref, source_id: f.source_id });
+    }
+  }
+  return out;
+}
+
 export interface HealthOptions {
   now?: Date;
   env?: NodeJS.ProcessEnv;
@@ -430,6 +459,7 @@ export async function healthProblems(engine: Engine, opts: HealthOptions = {}): 
     ...(c.switches.disk_low ? await diskLow(c, open, opts.statfs ?? systemStatfs) : []),
     ...(c.switches.source_unread ? await sourceUnread(engine) : []),
     ...(c.switches.client_secret_ending ? await clientSecretEnding(engine, now) : []),
+    ...(c.switches.folder_stopped ? await folderStopped(engine, open, env) : []),
   ];
   const seen = new Set(found.map(p => key(p.kind, p.ref)));
   const minOpenMs = c.minOpenMinutes * MINUTE_MS;

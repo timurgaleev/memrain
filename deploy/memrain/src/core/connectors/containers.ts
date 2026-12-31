@@ -26,6 +26,7 @@
  * (`scope_revision`) is left alone: only that change's confirm settles it.
  */
 import type { Engine } from "../engine/interface.ts";
+import { deadlockSafeTransaction } from "../retry.ts";
 import type { EmbedFn } from "../indexer.ts";
 import { mirrorPage } from "../page-index.ts";
 import { reconcileFactsForPage } from "../facts-reconcile.ts";
@@ -331,7 +332,7 @@ export async function restoreWithParts(
   );
   const slugs = pages.rows.map((p) => p.slug);
   if (slugs.length === 0) return { found: false, unsearchable: [] };
-  const restored = await engine.transaction(async (tx) => {
+  const restored = await deadlockSafeTransaction(engine, async (tx) => {
     await lockPageSlugs(tx, ...slugs);
     const done = new Set<string>();
     for (const s of slugs) if ((await restorePage(storage, s, by.writtenBy, account.sourceId, { tx })).restored) done.add(s);

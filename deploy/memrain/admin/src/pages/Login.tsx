@@ -4,7 +4,8 @@ import { errorCodeOf, normalizeRecoveryInput, passkeyErrorCopy, setEnrollSource 
 import { PublicAddressTip } from "../components/PublicAddressTip.tsx";
 import { passkeySignIn, passkeysUsableHere, signInErrorCopy } from "../lib/passkey-ceremony.ts";
 
-type PasskeyState = "checking" | "ready" | "unconfigured" | "unsupported";
+/** `unknown`: the server did not answer the question, which says nothing about whether passkeys work. */
+type PasskeyState = "checking" | "ready" | "unconfigured" | "unsupported" | "unknown";
 
 // Trust model: the bootstrap token is NEVER stored in browser JS state (no
 // localStorage/sessionStorage, no React state past the submit). After a
@@ -16,6 +17,7 @@ export function LoginPage({ onLogin }: { onLogin: () => void }) {
   const [loading, setLoading] = useState(false);
 
   const [passkey, setPasskey] = useState<PasskeyState>("checking");
+  const [asked, setAsked] = useState(0);
   const [passkeyError, setPasskeyError] = useState("");
   const [signingIn, setSigningIn] = useState(false);
 
@@ -25,15 +27,17 @@ export function LoginPage({ onLogin }: { onLogin: () => void }) {
 
   useEffect(() => {
     let live = true;
+    setPasskey("checking");
     passkeyApi.status()
       .then((r) => {
         if (!live) return;
-        if (r.ok && r.body.available === true) setPasskey(passkeysUsableHere() ? "ready" : "unsupported");
+        if (!r.ok) setPasskey("unknown");
+        else if (r.body.available === true) setPasskey(passkeysUsableHere() ? "ready" : "unsupported");
         else setPasskey("unconfigured");
       })
-      .catch(() => { if (live) setPasskey("unconfigured"); });
+      .catch(() => { if (live) setPasskey("unknown"); });
     return () => { live = false; };
-  }, []);
+  }, [asked]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -95,9 +99,11 @@ export function LoginPage({ onLogin }: { onLogin: () => void }) {
       <div className="login-hint mt-1">First time here? Open the setup link you were sent.</div>
     </div>
   );
-  const noPasskeys = (passkey === "unconfigured" || passkey === "unsupported") && (
-    <div className="notice mb-5">
-      {passkey === "unconfigured"
+  const noPasskeys = (passkey === "unconfigured" || passkey === "unsupported" || passkey === "unknown") && (
+    <div className="notice mb-5" role={passkey === "unknown" ? "alert" : undefined}>
+      {passkey === "unknown"
+        ? <>We could not check whether passkeys work here. <button type="button" className="btn-link" onClick={() => setAsked((n) => n + 1)}>Try again</button>, or use another way below.</>
+        : passkey === "unconfigured"
         ? <>Passkeys do not work here yet: this Memrain has no web address set. Use the option below. <PublicAddressTip /></>
         : "This browser cannot use passkeys here. Open this page in Safari or Chrome over https, or use the options below."}
     </div>
@@ -172,7 +178,7 @@ export function LoginPage({ onLogin }: { onLogin: () => void }) {
         {ready}
         {noPasskeys}
         {recovery}
-        <details className="mb-4" open={passkey === "unconfigured" || undefined}>
+        <details className="mb-4" open={passkey === "unconfigured" || passkey === "unknown" || undefined}>
           <summary className="summary-muted">
             Other ways to sign in
           </summary>

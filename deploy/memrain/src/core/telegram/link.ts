@@ -27,7 +27,7 @@
  * time frees the chat (the maintenance cycle deletes it). A person may keep
  * several confirmed chats.
  *
- * A reply to a chat goes out under a send lease (store.ts takeSendLease).
+ * A reply to a chat goes out under a send lease (store.ts insertLease).
  * While a lease of another linking is live, a /start in that chat and a
  * confirmation of it answer `busy`, and nothing is spent: they are tried
  * again once the send is done, so a reply never reaches the next holder.
@@ -60,6 +60,20 @@ export async function memberLinkOn(engine: Pick<Engine, "query">): Promise<boole
   } catch {
     return false;
   }
+}
+
+/** A code's name on screen and in answers: the first characters of its stored SHA-256, which open nothing. */
+const MARK_CHARS = 12;
+export const linkMark = (code: string): string => sha256Hex(code).slice(0, MARK_CHARS);
+
+/** The marks of this person's codes of the last hour that no longer work: opened in Telegram, or replaced by a newer one. */
+export async function usedLinks(engine: Engine, memberId: string | null): Promise<string[]> {
+  const r = await engine.query<{ mark: string }>(
+    `SELECT left(code_hash, ${MARK_CHARS}) AS mark FROM telegram_link_codes
+      WHERE member_id IS NOT DISTINCT FROM $1 AND used_at IS NOT NULL AND created_at > now() - interval '1 hour'`,
+    [memberId],
+  );
+  return r.rows.map((row) => row.mark);
 }
 
 /** The bot's deep link that redeems `code`. */

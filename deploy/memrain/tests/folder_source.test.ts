@@ -3,20 +3,24 @@
  * then edited, renamed, emptied, unplugged and pruned, with the CLI's add and
  * status on top. The push client is covered in folder_push.test.ts.
  */
-import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import { runMigrationsSwitched } from "./helpers/collections.ts";
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Storage } from "../src/core/storage.ts";
-import { getPageExact, pageVersions, renamePage } from "../src/core/pages.ts";
+import { appendPage, deletePage, getPageExact, pageVersions, putPage, renamePage, restorePage, revertPage } from "../src/core/pages.ts";
+import { mirrorPage, pageSourcePath } from "../src/core/page-index.ts";
+import { storageEngines } from "./helpers/storage-engines.ts";
 import { OperationError } from "../src/core/operation-error.ts";
+import { applyVersionPrune, planVersionPrune } from "../src/core/page-version-prune.ts";
+import { assertImportFits, lastImport } from "../src/core/cut-text.ts";
 import { getSource } from "../src/core/sources.ts";
 import { addFolderSource, folderFileSummary, getFolderSource, upsertFolderFile } from "../src/core/folder-source.ts";
 import { folderMassDelete, syncFolderSource } from "../src/core/folder-sync.ts";
 import { folderSlug, isExcluded, isIncluded } from "../src/core/folder-files.ts";
 import { runFolder, runSourcesAdd } from "../src/commands/folder.ts";
-import { revertMigration, runMigrations } from "../src/core/migrate.ts";
+import { revertMigration } from "../src/core/migrate.ts";
 import { migrationIdsFrom, revertLaterThan } from "./helpers/migrations.ts";
 import { deterministicEmbed } from "./det-embed.ts";
 
@@ -210,9 +214,23 @@ describe("folder sync (PGLite)", () => {
     expect(held.errors[0]).toContain("mass_delete_refused");
     expect(await live("folders/bulk/n0-md")).toBe("note 0");
 
+    // A scan that could not look everywhere, or found no folder at all, settles nothing: the three still wait.
+    const waiting = async () => (await getFolderSource(storage.engine(), "bulk"))?.last_result?.["deletions_held"];
+    mkdirSync(join(root, "closed"));
+    chmodSync(join(root, "closed"), 0o000);
+    try {
+      expect(await sync("bulk")).toMatchObject({ status: "partial", retired: 0, deletions_held: 3 });
+      expect(await waiting()).toBe(3);
+    } finally { chmodSync(join(root, "closed"), 0o755); }
+    renameSync(root, `${root}-unplugged`);
+    expect((await sync("bulk")).status).toBe("offline");
+    expect(await waiting()).toBe(3);
+    renameSync(`${root}-unplugged`, root);
+
     const { value: code, out } = await quietly(() => runFolder({ sub: "sync", sourceId: "bulk", allowMassDelete: true, storage }));
     expect(code).toBe(0);
     expect(JSON.parse(out)).toMatchObject({ ok: true, retired: 3 });
+    expect(await waiting()).toBe(0);
     expect(await deletedAt("folders/bulk/n0-md")).not.toBeNull();
   });
 
@@ -264,6 +282,37 @@ describe("folder sync (PGLite)", () => {
     expect(await sync("legacy")).toMatchObject({ created: 0, unchanged: 1, failed: 0, failed_unchanged: 1 });
   });
 
+  // Value: protects=the page of a file that grew past the limit; fails_when=its first part replaces the whole text, a cut
+  // page does not say so, or the file stays refused once the limit is raised; seam=none
+  it("keeps a complete page when the file is cut at the limit, and reads it again once the limit is raised", async () => {
+    const root = folder("long", { "grew.txt": "complete text", "new.txt": `[Source: x] ${"n".repeat(100)}` });
+    await addFolderSource(storage.engine(), { root, id: "long" });
+    const before = process.env.MEMRAIN_FILE_EXTRACT_MAX_CHARS;
+    process.env.MEMRAIN_FILE_EXTRACT_MAX_CHARS = "40";
+    try {
+      expect(await sync("long")).toMatchObject({ created: 2, failed: 0 });
+      const cut = await getPageExact(storage, "folders/long/new-txt");
+      expect(cut?.markdown_body).toEndWith("nnn\n\n_Only part of this file's text is stored: it is longer than the extraction cap._");
+      expect(cut?.compiled_truth.truncated).toBe(true);
+
+      writeFileSync(join(root, "grew.txt"), "c".repeat(100));
+      // The same first part of a longer file: the page has it already.
+      writeFileSync(join(root, "new.txt"), `[Source: x] ${"n".repeat(120)}`);
+      const r = await sync("long");
+      expect(r).toMatchObject({ failed: 1, unchanged: 1, updated: 0 });
+      expect(r.failures[0]).toMatchObject({ path: "grew.txt", code: "page_shrink_refused", reason: expect.stringMatching(/longer than the limit.*MEMRAIN_FILE_EXTRACT_MAX_CHARS/) });
+      expect(await live("folders/long/grew-txt")).toBe("complete text");
+      expect(await sync("long")).toMatchObject({ failed: 0, failed_unchanged: 1 });
+
+      process.env.MEMRAIN_FILE_EXTRACT_MAX_CHARS = "400";
+      expect(await sync("long")).toMatchObject({ updated: 2, failed: 0 });
+      expect(await live("folders/long/grew-txt")).toBe("c".repeat(100));
+      expect(await live("folders/long/new-txt")).toEndWith("n".repeat(120));
+    } finally {
+      if (before === undefined) delete process.env.MEMRAIN_FILE_EXTRACT_MAX_CHARS; else process.env.MEMRAIN_FILE_EXTRACT_MAX_CHARS = before;
+    }
+  });
+
   // Value: protects=sources add refusals; fails_when=a relative path, a missing directory or another kind's id is
   // accepted; why_new=new; seam=none
   it("refuses a relative or missing path and an id of another kind", async () => {
@@ -299,4 +348,224 @@ describe("folder sync (PGLite)", () => {
       await own.close();
     }
   });
+});
+
+for (const engine of storageEngines(process.env["MEMRAIN_TEST_POSTGRES_URL"])) describe(`a page filled from the first part of a file (${engine.name})`, () => {
+  const LIMITS = ["MEMRAIN_FILE_EXTRACT_MAX_CHARS", "MEMRAIN_FILE_EXTRACT_MAX_ROWS"] as const;
+  const before = LIMITS.map((k) => process.env[k]);
+  const chars = (n: number) => { process.env.MEMRAIN_FILE_EXTRACT_MAX_CHARS = String(n); };
+  const text = `${"abc def ".repeat(24)}tail`;
+  let db: Awaited<ReturnType<typeof engine.open>>;
+  beforeAll(async () => { db = await engine.open(); }, 60_000);
+  afterAll(async () => { await db.close(); });
+  afterEach(() => { LIMITS.forEach((k, i) => { if (before[i] === undefined) delete process.env[k]; else process.env[k] = before[i]; }); });
+
+  const run = (id: string) => syncFolderSource(db.storage, id, { embedFn });
+  const page = async (id: string) => (await getPageExact(db.storage, `folders/${id}/memo-txt`))!;
+  const versions = async (id: string) => (await pageVersions(db.storage, `folders/${id}/memo-txt`)).length;
+  /** A folder with one file, its first 40 characters stored. */
+  async function partly(id: string): Promise<{ file: string; slug: string }> {
+    const root = folder(`${id}-${engine.name}`, { "memo.txt": text });
+    await addFolderSource(db.storage.engine(), { root, id });
+    chars(40);
+    expect(await run(id)).toMatchObject({ created: 1, failed: 0 });
+    expect((await page(id)).compiled_truth.truncated).toBe(true);
+    return { file: join(root, "memo.txt"), slug: `folders/${id}/memo-txt` };
+  }
+
+  // Value: protects=what a person or an app wrote on such a page; fails_when=a longer part or the whole file is written
+  // over it, or the file is passed over without a word; seam=none
+  for (const [kind, edit] of Object.entries({
+    text: (slug: string, id: string) => appendPage(db.storage, { slug, content: "My handwritten correction", source_id: id, written_by: "owner" }),
+    title: async (slug: string, id: string) => putPage(db.storage, { slug, type: "note", title: "My own title", source_id: id, written_by: "owner", compiled_truth: (await page(id)).compiled_truth }),
+    property: async (slug: string, id: string) => putPage(db.storage, { slug, type: "note", title: "memo.txt", source_id: id, written_by: "some-app", compiled_truth: { ...(await page(id)).compiled_truth, status: "checked" } }),
+  })) it(`keeps an edited ${kind} through every later import, and says which file was held back`, async () => {
+    const id = `edit-${kind}`;
+    const { file, slug } = await partly(id);
+    await edit(slug, id);
+    const edited = await page(id);
+    const kept = { markdown_body: edited.markdown_body, title: edited.title, compiled_truth: edited.compiled_truth };
+
+    chars(100);
+    writeFileSync(file, `${text} and more`);
+    const cut = await run(id);
+    expect(cut).toMatchObject({ failed: 1, updated: 0, failures: [{ path: "memo.txt", code: "page_edited", reason: expect.stringMatching(/was changed.*delete the page and import again/) }] });
+    expect(await page(id)).toMatchObject(kept);
+    chars(400);
+    writeFileSync(file, `${text} and still more`);
+    expect(await run(id)).toMatchObject({ failed: 1, updated: 0 });
+    expect(await page(id)).toMatchObject(kept);
+    expect(await run(id)).toMatchObject({ failed: 0, failed_unchanged: 1, updated: 0 });
+    expect((await folderFileSummary(db.storage.engine(), id)).failures).toMatchObject([{ path: "memo.txt", code: "page_edited" }]);
+
+    // The page deleted, as the message says, or the edit taken back: the file's text is taken, though the file did not change.
+    if (kind === "property") await revertPage(db.storage, slug, 1, "owner", id);
+    else await deletePage(db.storage, slug, "owner", id);
+    expect(await run(id)).toMatchObject({ failed: 0, failed_unchanged: 0 });
+    expect(await page(id)).toMatchObject({ markdown_body: `${text} and still more`, title: "memo.txt" });
+  }, 60_000);
+
+  it("keeps the edit when the file is renamed", async () => {
+    const { file, slug } = await partly("edit-moved");
+    await appendPage(db.storage, { slug, content: "My handwritten correction", source_id: "edit-moved", written_by: "owner" });
+    renameSync(file, file.replace("memo.txt", "memo-2.txt"));
+    // The renamed file holds nothing the page did not get, so there is nothing to report either.
+    expect(await run("edit-moved")).toMatchObject({ failed: 0, renamed: 1 });
+    expect((await getPageExact(db.storage, "folders/edit-moved/memo-2-txt"))?.markdown_body).toContain("My handwritten correction");
+  }, 60_000);
+
+  const moved = async (id: string) => (await getPageExact(db.storage, `folders/${id}/memo-2-txt`))!;
+  /** Remove the versions of a page a prune took, the way it leaves them. */
+  async function lose(slug: string, versions: number[]): Promise<void> {
+    const e = db.storage.engine();
+    const { rows } = await e.query<{ id: string }>(
+      `INSERT INTO page_version_prunes (pages, versions, bytes, plan_hash, export_file, export_sha256) VALUES (1, 1, 1, 'x', 'x', repeat('0', 64)) RETURNING id::text AS id`);
+    await e.query(
+      `INSERT INTO page_version_pruned_hashes (slug, content_hash, written_at, version_n, prune_id)
+       SELECT slug, hash_new, written_at, version_n, $3::bigint FROM page_versions WHERE slug = $1 AND version_n = ANY($2::int[])`, [slug, versions, rows[0]!.id]);
+    await e.query(`DELETE FROM page_versions WHERE slug = $1 AND version_n = ANY($2::int[])`, [slug, versions]);
+  }
+
+  // Value: protects=an edit on a page whose file was moved, after the owner pruned its history; fails_when=the prune takes the
+  // imported version, because the rename is the newest one the import wrote, and the file is then written over the edit.
+  it("keeps the edit after the file was renamed and the page's history pruned", async () => {
+    const id = "edit-pruned";
+    const { file, slug } = await partly(id);
+    await appendPage(db.storage, { slug, content: "one correction", source_id: id, written_by: "owner" });
+    await appendPage(db.storage, { slug, content: "My handwritten correction", source_id: id, written_by: "owner" });
+    renameSync(file, file.replace("memo.txt", "memo-2.txt"));
+    expect(await run(id)).toMatchObject({ failed: 0, renamed: 1 });
+    const e = db.storage.engine();
+    const plan = await planVersionPrune(e, { keep: 1 });
+    // Only the first of the two edits goes.
+    expect(plan.rows.filter((r) => r.slug.startsWith(`folders/${id}/`)).map((r) => r.version_n)).toEqual([2]);
+    await applyVersionPrune(e, { keep: 1, expect: plan.plan_hash, exportPath: join(tmp, `export-${engine.name}.jsonl`) });
+    chars(400);
+    expect(await run(id)).toMatchObject({ failed: 1, updated: 0, failures: [{ code: "page_edited" }] });
+    expect((await moved(id)).markdown_body).toContain("My handwritten correction");
+  }, 60_000);
+
+  // Value: protects=an edit whose own version was pruned, because the same person deleted and restored the page after it;
+  // fails_when=the version left by the restore is not taken as a sign, and the file is written over the edit.
+  for (const renamed of [false, true]) it(`keeps an edit of which a prune left only the restore${renamed ? ", also after a rename" : ""}`, async () => {
+    const id = `edit-restored-${renamed}`;
+    const { file, slug } = await partly(id);
+    for (const n of ["one", "two"]) await appendPage(db.storage, { slug, content: `correction ${n}`, source_id: id, written_by: "owner" });
+    await deletePage(db.storage, slug, "owner", id);
+    await restorePage(db.storage, slug, "owner", id);
+    if (renamed) renameSync(file, file.replace("memo.txt", "memo-2.txt"));
+    await run(id);
+    const now = renamed ? `folders/${id}/memo-2-txt` : slug;
+    await lose(now, [2, 3, 4]);
+    chars(400);
+    expect(await run(id)).toMatchObject({ updated: 0 });
+    expect((await getPageExact(db.storage, now))?.markdown_body).toContain("correction two");
+  }, 60_000);
+
+  // Value: protects=a note saved where the page of a moved or removed file was, and its place in search; fails_when=search
+  // is cleared after the page is gone, outside its lock; why_new=nobody wrote there during a sync; seam=engine.transaction
+  for (const what of ["moved", "removed"] as const) it(`keeps a note in search that was saved where the page of a ${what} file was`, async () => {
+    const id = `left-${what}`;
+    const { file, slug } = await partly(id);
+    if (what === "moved") renameSync(file, file.replace("memo.txt", "memo-2.txt"));
+    else {
+      writeFileSync(file.replace("memo.txt", "other.txt"), "stays");
+      rmSync(file);
+    }
+    const e = db.storage.engine();
+    const transaction = e.transaction.bind(e);
+    let saved = false;
+    const spy = spyOn(e, "transaction").mockImplementation((async (fn: Parameters<typeof e.transaction>[0]) => {
+      const done = await transaction(fn);
+      if (!saved && (await getPageExact(db.storage, slug)) === null) {
+        saved = true;
+        // The address of a moved page redirects, so a page is written there only by a rename.
+        const at = what === "moved" ? `notes/${id}` : slug;
+        const put = await putPage(db.storage, { slug: at, markdown_body: "a new note", written_by: "person", source_id: id });
+        if (what === "moved") expect((await renamePage(db.storage, at, slug, { source_id: id, written_by: "person" })).renamed).toBe(true);
+        await mirrorPage(db.storage, { slug, title: null, markdown_body: "a new note", content_hash: put.content_hash, source_id: id }, { remote: false, embedFn });
+      }
+      return done;
+    }) as typeof e.transaction);
+    try { await syncFolderSource(db.storage, id, { embedFn, allowMassDelete: true }); } finally { spy.mockRestore(); }
+    expect(saved).toBe(true);
+    expect((await getPageExact(db.storage, slug))?.markdown_body).toBe("a new note");
+    const found = await e.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM chunks c JOIN documents d ON d.id = c.document_id WHERE d.source_path = $1`, [pageSourcePath(slug, id)]);
+    expect(found.rows[0]!.n).toBe(1);
+  }, 60_000);
+
+  // Value: protects=both an edit and a page nobody touched, where an earlier prune took the imported version already;
+  // fails_when=the edit is written over, or a page that only lost its history is never updated again.
+  for (const [what, held] of [["an edit", true], ["an edit behind a deletion and a restore", true], ["nothing", false], ["Memrain's own table", false], ["an edit an import replaced later", false], ["an edit of a whole file", false]] as const) {
+    it(`takes ${what} on a page whose imported version is gone as ${held ? "a reason to hold the file" : "no reason to hold it"}`, async () => {
+      const id = `lost-${what.replace(/[^a-z]+/gi, "-").toLowerCase()}`;
+      const { file, slug } = await partly(id);
+      const edit = () => appendPage(db.storage, { slug, content: "My handwritten correction", source_id: id, written_by: "owner" });
+      const gone = [1];
+      if (what.startsWith("an edit") && held) await edit();
+      if (what === "an edit behind a deletion and a restore") {
+        await deletePage(db.storage, slug, "owner", id);
+        await restorePage(db.storage, slug, "owner", id);
+        gone.push(2, 3);
+      }
+      if (what === "Memrain's own table") await appendPage(db.storage, { slug, content: "## Takes", source_id: id, written_by: "takes_add" });
+      if (what === "an edit an import replaced later") {
+        await edit();
+        await revertPage(db.storage, slug, 1, "owner", id);
+        chars(80);
+        expect(await run(id)).toMatchObject({ updated: 1 });
+        gone.push(2, 4);
+      }
+      if (what === "an edit of a whole file") {
+        chars(400);
+        expect(await run(id)).toMatchObject({ updated: 1 });
+        await edit();
+        gone.push(2);
+      }
+      renameSync(file, file.replace("memo.txt", "memo-2.txt"));
+      await run(id);
+      await lose(`folders/${id}/memo-2-txt`, gone);
+      chars(400);
+      writeFileSync(file.replace("memo.txt", "memo-2.txt"), `${text} and more`);
+      expect(await run(id)).toMatchObject(held ? { failed: 1, updated: 0, failures: [{ code: "page_edited" }] } : { failed: 0, updated: 1 });
+      expect((await moved(id)).markdown_body).toEqual(held ? expect.stringContaining("My handwritten correction") : `${text} and more`);
+      if (held) {
+        await deletePage(db.storage, `folders/${id}/memo-2-txt`, "owner", id);
+        expect(await run(id)).toMatchObject({ failed: 0, failed_unchanged: 0 });
+        expect((await moved(id)).markdown_body).toBe(`${text} and more`);
+      }
+    }, 60_000);
+  }
+
+  // Value: protects=pages of files sent whole keep following their file; fails_when=pruned edits make one look like a
+  // page whose import is unknown, and it is held for good.
+  it("does not hold a page whose file was sent whole, whatever was pruned after it", async () => {
+    const slug = "folders/whole/sent-txt";
+    await putPage(db.storage, { slug, type: "note", markdown_body: "all of it", compiled_truth: { truncated: false }, source_id: "default", written_by: "webhook:laptop" });
+    for (const n of [1, 2]) await appendPage(db.storage, { slug, content: `edit ${n}`, source_id: "default", written_by: "owner" });
+    await lose(slug, [2]);
+    expect(await lastImport(db.storage.engine(), slug)).toMatchObject({ cut: false, edited: true });
+    await assertImportFits(db.storage.engine(), slug, { text: "all of it, changed", cut: false });
+  }, 60_000);
+
+  // Value: protects=a raised limit takes effect on files that did not change; fails_when=they are passed over, or read again at every run.
+  it("reads the file again once when a limit is raised, and writes only when there is more text", async () => {
+    const { file } = await partly("raised");
+    const first = await versions("raised");
+    process.env.MEMRAIN_FILE_EXTRACT_MAX_ROWS = "60000";
+    expect(await run("raised")).toMatchObject({ unchanged: 1, updated: 0, failed: 0 });
+    expect(await versions("raised")).toBe(first);
+    // Unreadable from here on: a run that opened the file would fail.
+    chmodSync(file, 0o000);
+    try { expect(await run("raised")).toMatchObject({ unchanged: 1, failed: 0 }); } finally { chmodSync(file, 0o600); }
+    chars(400);
+    expect(await run("raised")).toMatchObject({ updated: 1, failed: 0 });
+    expect((await page("raised")).markdown_body).toBe(text);
+    expect((await page("raised")).compiled_truth.truncated).toBe(false);
+    chars(800);
+    chmodSync(file, 0o000);
+    try { expect(await run("raised")).toMatchObject({ unchanged: 1, failed: 0 }); } finally { chmodSync(file, 0o600); }
+    expect(await versions("raised")).toBe(first + 1);
+  }, 60_000);
 });

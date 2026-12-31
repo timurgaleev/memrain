@@ -79,7 +79,7 @@ import { ReauthRequiredError } from "../core/connectors/types.ts";
 import { RepoListCache, sharedRepoListCache } from "../core/connectors/repo-list-cache.ts";
 import { deleteOAuthClient, listOAuthClients, readSecretEndsOn, setOAuthClient, setSecretEndsOn } from "../core/connectors/oauth-clients.ts";
 import { clearClientHold, listClientHolds, type ClientHold } from "../core/connectors/client-holds.ts";
-import { heldCounts, listOpenNotices, type HeldCounts, type OpenNotice } from "../core/connectors/sync-store.ts";
+import { heldAsks, heldCounts, listOpenNotices, type HeldCounts, type OpenNotice } from "../core/connectors/sync-store.ts";
 import {
   accountsRenewingWith,
   completeConnect,
@@ -313,6 +313,7 @@ function describeAccount(
   owners: ReadonlyMap<string, string>,
   cred: CredentialMeta | undefined,
   held: HeldCounts | undefined,
+  ask: string | undefined,
   providers: ProviderRegistry,
 ) {
   return {
@@ -320,6 +321,7 @@ function describeAccount(
     // Who connected it: null for the operator, else the member's display name (or its id when it has none).
     owner_name: account.member_id === null ? null : owners.get(account.member_id) ?? account.member_id,
     held_items: held?.items ?? 0,
+    held_ask: ask ?? null,
     held_deletes: waitingDeletes(held),
     notices: notices.filter((n) => n.account_id === account.id).map(({ kind, detail, created_at }) => ({ kind, detail, created_at })),
     credential: cred ? { scopes: cred.scopes, expires_at: cred.expires_at, granted_at: cred.granted_at } : null,
@@ -352,6 +354,7 @@ export async function handleAdminConnectors(req: Request, url: URL, deps: AdminC
     const owners = await ownerNames(engine, accounts);
     const creds = await credentialMetas(engine, ids);
     const held = await heldCounts(engine, ids);
+    const asks = await heldAsks(engine, ids);
     const facts = await factsStates(engine, ids);
     const choices = await placementChoices(engine);
     return json({
@@ -395,7 +398,7 @@ export async function handleAdminConnectors(req: Request, url: URL, deps: AdminC
       // A member's own sources are theirs to connect into from /app; the connect form offers the rest.
       ...(choices ?? {}),
       sources: await connectableSources(engine, choices !== null),
-      accounts: accounts.map((a) => ({ ...describeAccount(a, notices, statuses.get(a.id), owners, creds.get(a.id), held.get(a.id), deps.providers), ...facts.get(a.id) })),
+      accounts: accounts.map((a) => ({ ...describeAccount(a, notices, statuses.get(a.id), owners, creds.get(a.id), held.get(a.id), asks.get(a.id), deps.providers), ...facts.get(a.id) })),
       next_cursor: page.next_cursor,
       // How many accounts wait for the owner in the whole list, not on this page; `?attention=1` lists them.
       // A further page or a search does not change it, so neither counts again.

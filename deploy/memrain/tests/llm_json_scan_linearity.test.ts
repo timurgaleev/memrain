@@ -20,6 +20,9 @@ import { describe, expect, it } from "bun:test";
 import { parseClassifierJson } from "../src/core/facts-classify.ts";
 import { rerank } from "../src/core/search/two-pass.ts";
 import type { ChunkScore } from "../src/core/search/dedup.ts";
+import { useStubLedger } from "./helpers/stub-ledger.ts";
+
+useStubLedger();
 
 const CEILING_MS = 10_000;
 const RUN = 500_000;

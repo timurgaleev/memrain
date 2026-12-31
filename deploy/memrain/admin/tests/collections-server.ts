@@ -11,7 +11,7 @@ export interface CollectionsState {
 
 const CRED = (over: Json) => ({ kind: "token", unscoped: false, grants: [], reads: [], ...over });
 
-const CLI = { kind: "token", id: "cli", name: "cli", member: "tom" };
+const CLI = { kind: "token", id: "cli", name: "cli", member: null };
 
 export function switchedScenario(): Json {
   return {
@@ -64,13 +64,6 @@ export async function collectionsRoute(request: Request): Promise<Response | nul
   const url = new URL(request.url);
   const path = url.pathname;
   if (path === "/admin/api/collections" && request.method === "GET") return Response.json(collections.overview);
-  const who = /^\/admin\/api\/sources\/([^/]+)\/who-can-read$/.exec(path);
-  if (who) {
-    return Response.json(who[1] === "work-sharepoint"
-      ? { source_id: "work-sharepoint", model: "collections", known: true, collection: "work",
-        members: [{ id: "tom", via: "owner", groups: [] }], credentials: [{ kind: "token", id: "claude-web", name: "claude-web", member: "tom", via: "grant" }] }
-      : { source_id: who[1], model: "collections", known: true, collection: null, members: [], credentials: [] });
-  }
   const owned = path === "/admin/api/collections" || GRANT_RE.test(path) || path.startsWith("/admin/api/credentials/");
   if (!owned || request.method !== "POST") return null;
   const body = (await request.json().catch(() => ({}))) as Json;

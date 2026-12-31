@@ -22,8 +22,9 @@
  */
 import { fenceOwnerOnlyHits } from "../owner-only.ts";
 import { takeOwnerFilterSql } from "./takes-owner.ts";
-import { gatherDiagnostics, type GatherFailure, type OnGatherFailure } from "../gather-degraded.ts";
-import { publicSearchMeta } from "../search/search-meta.ts";
+import { keywordOnlyMode } from "../llm/gateway.ts";
+import { gatherDiagnostics, searchIncomplete, type GatherFailure, type OnGatherFailure } from "../gather-degraded.ts";
+import { publicSearchMeta, spendReason } from "../search/search-meta.ts";
 import { resolveModel } from "../llm/resolve-model.ts";
 import type { Storage } from "../storage.ts";
 import type { Engine } from "../engine/interface.ts";
@@ -101,6 +102,7 @@ export type SynthesisStatus =
   | "not_json"
   | "output_truncated"
   | "no_llm"
+  | "search_failed"
   | "model_unusable"
   | "llm_error";
 
@@ -329,7 +331,12 @@ async function dropOptedOutTakes(engine: Engine, takes: TakeGatherRow[]): Promis
  *  break out of the attribute or forge a tag — strip those (the tag structure is
  *  the model's only framing signal). */
 function attr(value: string): string {
-  return value.replace(/["<>\r\n]/g, "").slice(0, 200);
+  return refAttr(value).slice(0, 200);
+}
+
+/** `attr` for a ref: kept whole, because a citation of a cut ref matches no page. */
+function refAttr(value: string): string {
+  return value.replace(/["<>\r\n]/g, "");
 }
 
 /** Function words that match everywhere — scoring them would drag the excerpt
@@ -581,7 +588,7 @@ export function renderPagesBlock(
       const day = dates?.get(h.documentId);
       const date = day ? ` date="${attr(day)}"` : "";
       const trust = h.trust === "external" ? ' trust="external"' : "";
-      return `<page ref="${attr(h.sourcePath)}" rank="${idx + 1}"${date}${trust}>\n${frameForRead(excerpt, h)}\n</page>`;
+      return `<page ref="${refAttr(h.sourcePath)}" rank="${idx + 1}"${date}${trust}>\n${frameForRead(excerpt, h)}\n</page>`;
     })
     .join("\n\n");
 }
@@ -598,7 +605,7 @@ export function renderTakesBlock(takes: TakeGatherRow[]): string {
     .map((t) => {
       const claim = sanitizeForPrompt(t.claim_text).text;
       const domain = t.domain ? ` domain="${attr(t.domain)}"` : "";
-      return `<take ref="${attr(t.take_key)}" kind="${attr(t.kind)}" weight="${t.weight}"${domain}>\n${claim}\n</take>`;
+      return `<take ref="${refAttr(t.take_key)}" kind="${attr(t.kind)}" weight="${t.weight}"${domain}>\n${claim}\n</take>`;
     })
     .join("\n\n");
 }
@@ -626,8 +633,8 @@ async function gatherPages(
       ...(window?.since ? { since: window.since } : {}),
       ...(window?.until ? { until: window.until } : {}),
     });
-  } catch {
-    onDegraded?.("pages_failed");
+  } catch (e) {
+    onDegraded?.(isBudgetRefusal(e) ? "pages_over_budget" : "pages_failed");
     return [];
   }
 }
@@ -1107,23 +1114,19 @@ async function gatherTrajectories(
  * A ref is kept when it matches a gathered page path or take key exactly, then
  * (fallback) case-insensitively, then by a slug#row-style suffix/prefix match —
  * a model that cites `plan.md` for `notes/plan.md`, or a take-key prefix, still
- * resolves. Unresolvable refs are DROPPED (never invented refs reach the caller)
- * and returned in `dropped` for logging. Never throws; the synthesis survives a
- * missing citation.
+ * resolves, as long as it fits one gathered ref only. Unresolvable refs are
+ * DROPPED (never invented refs reach the caller) and returned in `dropped` for
+ * logging. Never throws; the synthesis survives a missing citation.
  */
 export function validateCitations(
   citations: ThinkCitation[],
   evidence: { pageRefs: string[]; takeRefs: string[] },
 ): { citations: ThinkCitation[]; dropped: string[] } {
-  const pages = evidence.pageRefs;
-  const takes = evidence.takeRefs;
-  const pagesLc = new Map(pages.map((r) => [r.toLowerCase(), r]));
-  const takesLc = new Map(takes.map((r) => [r.toLowerCase(), r]));
   const kept: ThinkCitation[] = [];
   const dropped: string[] = [];
   const seen = new Set<string>();
   for (const c of citations) {
-    const resolved = resolveRef(c, pages, takes, pagesLc, takesLc);
+    const resolved = resolveRef(c, evidence);
     if (!resolved) {
       dropped.push(c.ref);
       continue;
@@ -1136,52 +1139,72 @@ export function validateCitations(
   return { citations: kept, dropped };
 }
 
-/** Resolve one citation to a gathered ref, or null. Exact → case-insensitive →
- *  suffix (page path) / prefix (take key) fallback. */
-function resolveRef(
-  c: ThinkCitation,
-  pages: string[],
-  takes: string[],
-  pagesLc: Map<string, string>,
-  takesLc: Map<string, string>,
-): ThinkCitation | null {
-  const ref = c.ref;
-  if (c.kind === "take") {
-    if (takes.includes(ref)) return c;
-    const lc = takesLc.get(ref.toLowerCase());
-    if (lc) return { ref: lc, kind: "take" };
-    // Prefix fallback: a shortened take-key hash.
-    if (ref.length >= 8) {
-      const hit = takes.find((t) => t.startsWith(ref));
-      if (hit) return { ref: hit, kind: "take" };
-    }
-    return null;
+/** The one ref the first matching test picks out; null when that test fits none or several. */
+function onlyMatch(refs: readonly string[], tests: Array<(ref: string) => boolean>): string | null {
+  for (const test of tests) {
+    const hits = new Set(refs.filter(test));
+    if (hits.size > 0) return hits.size === 1 ? [...hits][0]! : null;
   }
-  if (pages.includes(ref)) return c;
-  const lc = pagesLc.get(ref.toLowerCase());
-  if (lc) return { ref: lc, kind: "page" };
-  // slug#row-style / basename fallback: `plan.md` → `notes/plan.md`.
-  const bare = ref.split("#")[0]!;
-  const hit =
-    pages.find((p) => p === bare) ??
-    pages.find((p) => p.endsWith(`/${bare}`)) ??
-    pages.find((p) => p.toLowerCase().endsWith(`/${bare.toLowerCase()}`));
-  if (hit) return { ref: hit, kind: "page" };
   return null;
 }
 
+/** Resolve one citation to a gathered ref, or null. Exact → case-insensitive →
+ *  suffix (page path) / prefix (take key) fallback. A ref that fits several is
+ *  no citation: picking one would be a guess. */
+function resolveRef(c: ThinkCitation, evidence: { pageRefs: readonly string[]; takeRefs: readonly string[] }): ThinkCitation | null {
+  const refs = c.kind === "take" ? evidence.takeRefs : evidence.pageRefs;
+  if (refs.includes(c.ref)) return c;
+  const lc = c.ref.toLowerCase();
+  // slug#row-style / basename fallback: `plan.md` → `notes/plan.md`.
+  const bare = c.ref.split("#")[0]!;
+  const hit = onlyMatch(refs, c.kind === "take"
+    // Prefix fallback: a shortened take-key hash.
+    ? [(t) => t.toLowerCase() === lc, (t) => c.ref.length >= 8 && t.startsWith(c.ref)]
+    : [
+        (p) => p.toLowerCase() === lc,
+        (p) => p === bare,
+        (p) => bare !== "" && p.endsWith(`/${bare}`),
+        (p) => bare !== "" && p.toLowerCase().endsWith(`/${bare.toLowerCase()}`),
+      ]);
+  return hit === null ? null : { ref: hit, kind: c.kind };
+}
+
 /**
- * Whether an inline ref (page or take, kind unknown) resolves to gathered
- * evidence by the same rule validateCitations applies to the citation array,
- * so the stored-answer check (synthesis-verify.ts) never disagrees with it.
+ * The gathered page or take an inline ref (kind unknown) names, by the same
+ * rule validateCitations applies to the citation array.
  */
-export function inlineRefResolves(ref: string, evidence: { pageRefs: readonly string[]; takeRefs: readonly string[] }): boolean {
-  const pages = [...evidence.pageRefs];
-  const takes = [...evidence.takeRefs];
-  const pagesLc = new Map(pages.map((r) => [r.toLowerCase(), r]));
-  const takesLc = new Map(takes.map((r) => [r.toLowerCase(), r]));
-  return resolveRef({ ref, kind: "page" }, pages, takes, pagesLc, takesLc) !== null
-    || resolveRef({ ref, kind: "take" }, pages, takes, pagesLc, takesLc) !== null;
+export function resolveInlineRef(ref: string, evidence: { pageRefs: readonly string[]; takeRefs: readonly string[] }): string | null {
+  return (resolveRef({ ref, kind: "page" }, evidence) ?? resolveRef({ ref, kind: "take" }, evidence))?.ref ?? null;
+}
+
+/** Longest `[ref]` marker read back from an answer: a page name of 256 characters plus its source. */
+const MAX_INLINE_REF_CHARS = 600;
+
+/** Shaped like a citation: a path, a file name, a `#row` ref, or a take key or its 8+ character prefix. */
+export function refShaped(token: string): boolean {
+  return token.includes("/") || token.includes("#") || /\.[a-z][a-z0-9]{0,7}$/i.test(token) || /^[0-9a-f]{8,}$/.test(token);
+}
+
+/** Can be nothing but a citation, so it goes when it names nothing read. Dates, `n/a` and prose with a slash stay. */
+export function onlyCitation(token: string): boolean {
+  return refShaped(token) && !/^[\d\W_]+$/.test(token) && !/^(?:n\/a|and\/or)$/i.test(token)
+    && (!/\s/.test(token) || /^(?:page(?:-truth)?:\/)?\//.test(token));
+}
+
+/** A bracketed marker with the blank before it. Never `[[wikilinks]]` or `[text](links)`. */
+const INLINE_MARKER_RE = new RegExp(`[ \\t]?(?<!\\[)\\[([^[\\]\\n]{1,${MAX_INLINE_REF_CHARS}})\\](?![\\](])`, "g");
+
+/**
+ * The one reader of the `[ref]` markers in an answer: what a model names in its
+ * text, the numbers the chat shows and the check before a page is stored all
+ * go through it. `to` gives the marker's new token, "" to take the marker out,
+ * null to leave it as it stands.
+ */
+export function rewriteMarkers(text: string, to: (ref: string) => string | null): string {
+  return text.replace(INLINE_MARKER_RE, (whole, token: string) => {
+    const next = to(token.trim());
+    return next === null ? whole : next === "" ? "" : `${whole.slice(0, whole.indexOf("["))}[${next}]`;
+  });
 }
 
 /** Render the latest calibration profile into anti-bias guidance. Numbers are
@@ -1502,8 +1525,13 @@ async function runThinkSteps(
         : (t: string) => embedText(t);
 
   // Embed the question for the take VECTOR stream (fail-soft → no vector stream).
-  const questionEmbedding = embedFn
-    ? await embedFn(question).catch(() => { diagnostics.note("take_embedding_failed"); return null; })
+  // Keyword-only mode has no such stream: switched off is not a failure.
+  const questionEmbedding = embedFn && !keywordOnlyMode()
+    ? await embedFn(question).catch((e: unknown) => {
+        diagnostics.note("take_embedding_failed");
+        if (isBudgetRefusal(e)) diagnostics.note(spendReason(e));
+        return null;
+      })
     : null;
 
   const scopeIds = opts.sourceIds;
@@ -1590,10 +1618,31 @@ async function runThinkSteps(
   let usedModel: string | null = null;
   let exhausted = false;
   let status: SynthesisStatus = "ok";
-  // The evidence blocks the kept synthesis was written from, for the quote check.
+  // The evidence blocks the kept synthesis was written from, for the quote check, and the pages in them.
   let synthesisEvidence: string[] = [];
+  let synthesisPages: string[] = [];
   // Every page any round put before the model: a later round's fusion may drop one an earlier answer read.
   const shownPages = new Set<string>();
+  // A search that failed and left nothing to read is not a memory without an
+  // answer, and a model asked over nothing would be paid to say it is one.
+  const { gather_degraded: lost } = diagnostics.fields();
+  if (pages.length === 0 && takes.length === 0 && trajectoryBlock === "" && searchIncomplete(lost)) {
+    return {
+      ...diagnostics.fields(),
+      ran: true,
+      reason: "the search did not finish and found nothing to answer from",
+      synthesis: null,
+      synthesisStatus: "search_failed",
+      pagesGathered: 0,
+      takesGathered: 0,
+      spentUsd: 0,
+      modelId: null,
+      budgetExhausted: lost!.includes("pages_over_budget"),
+      intent,
+      temporal: temporalOut,
+      ...windowFields,
+    };
+  }
   for (let round = 1; round <= rounds; round++) {
     if (round > 1) {
       if (!synthesis || synthesis.gaps.length === 0 || exhausted) break;
@@ -1659,7 +1708,7 @@ async function runThinkSteps(
       // needs a different remedy: more room, not another roll of the dice. The
       // hold is widened to the COMBINED projection because the first call has
       // not been settled yet at that point.
-      const call = await budget.track(() => callWithTruncationRetry(
+      const call = await budget.track(hold, () => callWithTruncationRetry(
         "think",
         maxTokens,
         (cap) =>
@@ -1691,7 +1740,7 @@ async function runThinkSteps(
         // of the expected format occasionally, and a parse miss on round 1
         // otherwise throws away the whole gather+prompt cycle ("no
         // synthesis" with the money already spent).
-        const retry = await budget.track(() => sonnetFn({
+        const retry = await budget.track(retryHold, () => sonnetFn({
           system: THINK_SYSTEM_PROMPT,
           user,
           maxTokens,
@@ -1712,6 +1761,7 @@ async function runThinkSteps(
         synthesis = outcome.synthesis;
         // The question is not evidence: quoting its premise must not count as grounded.
         synthesisEvidence = [pagesBlock, takesBlock, trajectoryBlock];
+        synthesisPages = pages.map((p) => p.sourcePath);
       }
       if (round === 1) {
         status = outcome.synthesis ? "ok" : cut ? "output_truncated" : outcome.status;
@@ -1739,17 +1789,29 @@ async function runThinkSteps(
     }
   }
 
-  // Validate citations against the evidence actually gathered. A model ref that
+  // Validate citations against the evidence this answer was written from: a later
+  // round may have put another page of the same name in. A model ref that
   // matches nothing is DROPPED (never trust a fabricated ref) — but the answer
   // survives (never fail synthesis on a missing citation).
   let dropped: string[] = [];
+  // Each marker that names something read, written out as its exact ref, so no later reader has to guess again.
+  let exactMarkers = (text: string): string => text;
   if (synthesis) {
-    const v = validateCitations(synthesis.citations, {
-      pageRefs: pages.map((p) => p.sourcePath),
-      takeRefs: takes.map((t) => t.take_key),
+    const read = { pageRefs: synthesisPages, takeRefs: takes.map((t) => t.take_key) };
+    const listed = validateCitations(synthesis.citations, read);
+    const cited = new Set(listed.citations.map((c) => c.ref));
+    // A model may name a page in its text only, and leave it out of its citation array.
+    const inline: ThinkCitation[] = [];
+    exactMarkers = (text) => rewriteMarkers(text, (ref) => {
+      const named = resolveInlineRef(ref, read);
+      if (named === null || !(refShaped(ref) || cited.has(named))) return null;
+      if (synthesisPages.includes(named)) inline.push({ ref: named, kind: "page" });
+      return named;
     });
+    exactMarkers(synthesis.answer);
+    const v = validateCitations([...listed.citations, ...inline], read);
     synthesis = { ...synthesis, citations: v.citations };
-    dropped = v.dropped;
+    dropped = listed.dropped;
     trace({ step: "citations", count: v.citations.length, ...(dropped.length > 0 ? { note: `citation_dropped:${dropped.length}` } : {}) });
     if (dropped.length > 0) {
       process.stderr.write(`[think] dropped ${dropped.length} unresolvable citation(s): ${dropped.join(", ")}\n`);
@@ -1772,6 +1834,7 @@ async function runThinkSteps(
       synthesis = { ...synthesis, answer: check.answer };
     }
   }
+  if (synthesis) synthesis = { ...synthesis, answer: exactMarkers(synthesis.answer), gaps: synthesis.gaps.map(exactMarkers) };
 
   return withFallback({
     ...diagnostics.fields(),

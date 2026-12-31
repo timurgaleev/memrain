@@ -7,15 +7,19 @@
  * Coverage matters as much as the totals. A call on an unpriced model books an
  * unknown (NULL) cost and a call that failed before Bedrock reported usage books
  * no tokens, so both are counted and named rather than silently folded in. A
+ * call that never came back has only its hold: today's open holds are shown
+ * apart from what was spent, and one on an unpriced model counts as unpriced. A
  * call a cap refused never reached the provider: it appears under `outcomes`
  * only, never in the call counts or groups.
  */
 import type { Engine } from "./engine/interface.ts";
 import {
   brainDailyCapUsd,
-  brainDaySpendUsd,
+  brainDaySpend,
   configuredCycleDailyCapUsd,
   cycleDaySpendUsd,
+  priceFor,
+  utcDayStart,
 } from "./budget.ts";
 
 export interface SpendGroup {
@@ -24,6 +28,8 @@ export interface SpendGroup {
   usd: number;
   input_tokens: number;
   output_tokens: number;
+  /** Calls whose cost is not known, or only in part: `usd` leaves it out. The chat's own groups do not count them. */
+  unknown_calls?: number;
 }
 
 export interface SpendLatency {
@@ -63,24 +69,32 @@ export interface SpendReport {
     /** Calls whose model has no price: their cost is missing from every total. */
     unpriced_calls: number;
     unpriced_models: string[];
-    /** Calls that failed before the provider reported usage (nothing billed). */
+    /** Calls (a batch is one) whose cost the provider did not say, or said only in part; the most the rest can cost counted for its day. */
     no_usage_calls: number;
     /** Priced rows with no token counts: booked before the ledger kept tokens,
      *  so the group token sums leave them out. */
     tokens_unrecorded_calls: number;
+    /** Calls counted under `unpriced_calls`, `no_usage_calls` or both, each once. */
+    unknown_calls: number;
   };
   /** The current UTC day against the daily caps, as this process's environment
    *  configures them (null cap = none). Held calls count. */
   today: {
+    /** `spent_usd` and `set_aside_usd` together: what the daily limit counts. */
     brain_usd: number;
+    spent_usd: number;
+    /** The part of `brain_usd` only set aside: calls still running, and calls whose outcome nobody knows. */
+    set_aside_usd: number;
     brain_cap_usd: number | null;
     cycle_usd: number;
     cycle_cap_usd: number | null;
   };
 }
 
-/** Rows that stand for a call that reached the provider. */
-export const MADE = "outcome IS DISTINCT FROM 'refused'";
+/** Rows that stand for a call that may have cost something: a limit stopped the others, or the provider turned them away. `outcomes` counts those too. */
+export const MADE = "COALESCE(outcome, 'ok') NOT IN ('refused', 'rejected')";
+
+const UNKNOWN_COST = `${MADE} AND (spend_cents IS NULL OR cost_incomplete OR (input_tokens IS NULL AND spend_cents = 0))`;
 
 const GROUPS = {
   by_model: { column: "model", where: MADE, limit: "" },
@@ -121,7 +135,8 @@ export async function spendReport(engine: Engine, opts: { days?: number; now?: D
       `SELECT ${g.column} AS key, count(*)::int AS calls,
               COALESCE(SUM(spend_cents), 0)::float8 / 100 AS usd,
               COALESCE(SUM(input_tokens), 0)::float8 AS input_tokens,
-              COALESCE(SUM(output_tokens), 0)::float8 AS output_tokens
+              COALESCE(SUM(output_tokens), 0)::float8 AS output_tokens,
+              count(*) FILTER (WHERE ${UNKNOWN_COST})::int AS unknown_calls
          FROM mcp_spend_log
         WHERE created_at >= $1::timestamptz AND ${g.where}
         GROUP BY ${g.column}
@@ -135,6 +150,7 @@ export async function spendReport(engine: Engine, opts: { days?: number; now?: D
       usd: Number(row.usd),
       input_tokens: Number(row.input_tokens),
       output_tokens: Number(row.output_tokens),
+      unknown_calls: Number(row.unknown_calls),
     }));
   }
 
@@ -173,7 +189,7 @@ export async function spendReport(engine: Engine, opts: { days?: number; now?: D
 
   const cov = await engine.query<Record<string, unknown>>(
     `SELECT count(*) FILTER (WHERE spend_cents IS NULL)::int AS unpriced_calls,
-            count(*) FILTER (WHERE input_tokens IS NULL AND spend_cents = 0)::int AS no_usage_calls,
+            count(*) FILTER (WHERE cost_incomplete OR (input_tokens IS NULL AND spend_cents = 0))::int AS no_usage_calls,
             count(*) FILTER (WHERE input_tokens IS NULL AND spend_cents > 0)::int AS tokens_unrecorded_calls,
             COALESCE(array_agg(DISTINCT model) FILTER (WHERE spend_cents IS NULL), '{}') AS unpriced_models
        FROM mcp_spend_log
@@ -181,7 +197,20 @@ export async function spendReport(engine: Engine, opts: { days?: number; now?: D
     [since],
   );
   const c = cov.rows[0] ?? {};
+  // scope: operator-only the report is the operator's view of every spender
+  const open = (await engine.query<{ model: string; calls: number }>(
+    `SELECT model, count(*) FILTER (WHERE estimated_cents = 0)::int AS calls
+       FROM mcp_spend_reservations
+      WHERE status = 'pending' AND created_at >= LEAST($1::timestamptz, $2::timestamptz)
+      GROUP BY model`,
+    [since, utcDayStart(now).toISOString()],
+  )).rows;
+  // A hold of $0 for a priced model is one a chat turn used up, not an unknown cost.
+  const openUnpriced = open.filter((o) => Number(o.calls) > 0 && priceFor(o.model) === null);
+  const openCalls = openUnpriced.reduce((s, o) => s + Number(o.calls), 0);
   const byModel = groups.by_model;
+  // From one statement: a call settled between two would be in neither figure, or in both.
+  const day = await brainDaySpend(engine, now);
   return {
     since,
     days,
@@ -200,13 +229,16 @@ export async function spendReport(engine: Engine, opts: { days?: number; now?: D
       p95_ms: Number(row.p95),
     })),
     coverage: {
-      unpriced_calls: Number(c.unpriced_calls ?? 0),
-      unpriced_models: ((c.unpriced_models as (string | null)[] | null) ?? []).filter((m): m is string => !!m),
+      unpriced_calls: Number(c.unpriced_calls ?? 0) + openCalls,
+      unpriced_models: [...new Set([...((c.unpriced_models as (string | null)[] | null) ?? []), ...openUnpriced.map((o) => o.model)])].filter((m): m is string => !!m),
       no_usage_calls: Number(c.no_usage_calls ?? 0),
       tokens_unrecorded_calls: Number(c.tokens_unrecorded_calls ?? 0),
+      unknown_calls: byModel.reduce((s, g) => s + (g.unknown_calls ?? 0), 0) + openCalls,
     },
     today: {
-      brain_usd: await brainDaySpendUsd(engine, now),
+      brain_usd: day.spentUsd + day.heldUsd,
+      spent_usd: day.spentUsd,
+      set_aside_usd: day.heldUsd,
       brain_cap_usd: brainDailyCapUsd(),
       cycle_usd: await cycleDaySpendUsd(engine, now),
       cycle_cap_usd: configuredCycleDailyCapUsd(),

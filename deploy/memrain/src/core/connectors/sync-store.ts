@@ -32,6 +32,7 @@
 import { createHash } from "node:crypto";
 import type { Engine } from "../engine/interface.ts";
 import { type ExtractLimits, refusalIsStale } from "../file-extract.ts";
+import { PART_ADDRESS_TAKEN } from "../part-pages.ts";
 
 /** The cursor of the listing that fills in links of items stored before they were kept; no stream of the adapter's. */
 export const LINKS_STREAM = "source_links";
@@ -952,6 +953,18 @@ export async function heldCounts(engine: Engine, accountIds: readonly string[]):
     [accountIds],
   );
   return new Map(r.rows.map(({ account_id, ...n }) => [account_id, n]));
+}
+
+/** For each account that holds a document only a person can let in: what to do about the first one, in a sentence. */
+export async function heldAsks(engine: Engine, accountIds: readonly string[]): Promise<Map<string, string>> {
+  if (accountIds.length === 0) return new Map();
+  const r = await engine.query<{ account_id: string; ask: string }>(
+    `SELECT DISTINCT ON (account_id) account_id::text AS account_id, last_error AS ask FROM connector_items
+      WHERE account_id = ANY($1::uuid[]) AND ${ITEM_HELD} AND starts_with(last_error, $2)
+      ORDER BY account_id, external_id`,
+    [accountIds, PART_ADDRESS_TAKEN],
+  );
+  return new Map(r.rows.map((row) => [row.account_id, row.ask]));
 }
 
 /**

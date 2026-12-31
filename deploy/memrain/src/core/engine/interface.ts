@@ -84,4 +84,12 @@ export interface Engine {
    * interface unifies them so callers don't branch on `kind`.
    */
   transaction<T>(fn: (tx: Engine) => Promise<T>): Promise<T>;
+
+  /**
+   * Whether the caller runs inside an open transaction of this engine. On
+   * PGLite whatever it writes goes with that transaction's rollback; on
+   * Postgres a statement on the engine itself needs a second connection while
+   * the transaction keeps the first. Absent on a transaction handle.
+   */
+  inOpenTransaction?(): boolean;
 }

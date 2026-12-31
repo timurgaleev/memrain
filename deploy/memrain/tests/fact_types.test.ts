@@ -208,6 +208,15 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     expect(facts.filter(f => f.fact.startsWith("Ana"))).toHaveLength(1);
   });
 
+  it("asked for meetings only, the history leaves out values no meeting stated", async () => {
+    on();
+    await putPage(db.storage, { slug: "notes/b", type: "meeting", title: "Hand-over" });
+    try {
+      const facts = await matchQueryFacts(db.storage.engine(), "Who led operations at Acme Example before Bob took over?", undefined, false, {}, "meeting");
+      expect(facts.map(f => f.fact)).toEqual(["Bob took over operations at Acme Example"]);
+    } finally { await db.storage.engine().query("DELETE FROM pages WHERE slug = 'notes/b'"); }
+  });
+
   it("a history question whose only match is the old value still gets the whole history", async () => {
     on();
     const facts = await matchQueryFacts(db.storage.engine(), "Did Ana previously lead operations at Acme Example?");

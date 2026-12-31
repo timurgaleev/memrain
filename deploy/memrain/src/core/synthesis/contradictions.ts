@@ -657,7 +657,7 @@ export async function probeContradictionsPhase(
     let usedModel: string;
     let overCap = false;
     try {
-      const call = await budget.track(() => callWithTruncationRetry(
+      const call = await budget.track(hold, () => callWithTruncationRetry(
         "contradictions",
         JUDGE_MAX_TOKENS,
         (cap) =>

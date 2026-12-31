@@ -11,7 +11,7 @@
 - Containers run on a single EC2; deploy = `git pull && docker compose up -d --build` over SSM.
 - Memrain Lite is one person's brain: 119 MCP tools over pages, links, tags, hybrid search, facts, timelines, synthesis, the code graph, open loops and skills. It holds one member, the owner; teams and managed hosting are Memrain Pro. Pages live in the database; `memrain export` dumps them to markdown, and the search index is rebuildable from the pages (`memrain reindex`, `memrain embed`).
 - Agents reach Memrain over MCP (`POST /mcp`, through cloudflared or — with `ingress_mode = "caddy"` — a Caddy sidecar on the instance's own IP). The owner also has the admin panel (with the opt-in Ask chat) and an optional Telegram bot.
-- Every feature that calls a Claude model is off by default; paid daemons, connectors and Ask also need `MEMRAIN_DAILY_BUDGET_USD`.
+- Every feature that calls a Claude model is off in the code. The first start of a new database turns on Ask, the reply check, connectors and their tasks, under a $1.00 daily cap (`src/core/fresh-install.ts`); an existing database is left as it is. In all cases paid daemons, connectors and Ask also need `MEMRAIN_DAILY_BUDGET_USD`.
 - Callers authenticate with a personal access token (`memrain auth create <name>`) or an OAuth client (`memrain auth register-client`); collections decide what each one reads. The static public bearer is permanent, tenant-less and read-limited. Guides: `docs/clients/`.
 
 ## Required workflow — run the skill for every change

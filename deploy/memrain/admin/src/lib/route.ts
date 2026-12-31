@@ -6,7 +6,7 @@ export type RouteName =
   | "meetings" | "timeline" | "spend" | "agents" | "log" | "jobs" | "calibration" | "glossary" | "setup"
   | "enroll" | "security" | "notifications" | "connections" | "autonomy" | "approvals" | "labelling"
   | "access" | "collections" | "features" | "settings" | "activity" | "digest" | "me"
-  | "services";
+  | "services" | "promises";
 
 /** `quote` is a passage a page link asks the page view to highlight (`#page/<slug>?q=<quote>`). */
 export interface Route { name: RouteName; param: string | null; quote?: string }
@@ -16,7 +16,7 @@ export const ROUTE_NAMES: ReadonlySet<RouteName> = new Set<RouteName>([
   "meetings", "timeline", "spend", "agents", "log", "jobs", "calibration", "glossary", "setup",
   "enroll", "security", "notifications", "connections", "autonomy", "approvals", "labelling",
   "access", "collections", "features", "settings", "activity", "digest", "me",
-  "services",
+  "services", "promises",
 ]);
 
 const NAMES: ReadonlySet<string> = ROUTE_NAMES;

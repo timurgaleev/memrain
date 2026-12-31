@@ -22,6 +22,7 @@ import { Queue } from "../jobs/queue.ts";
 import type { JobHandler } from "../jobs/types.ts";
 import {
   AUTO_PAUSE_AFTER_FAILURES,
+  DAEMON_LOCK_ID,
   autoPause,
   envSwitches,
   readControls,
@@ -32,7 +33,7 @@ import {
 import { CronError, assertTimeZone, nextFire, parseCron, previousFire, windowKey } from "./cron.ts";
 import { DEFAULT_DAEMON_SOURCE, listDaemons, type DaemonSpec, type DaemonTarget } from "./registry.ts";
 
-export const DAEMON_LOCK_ID = "memrain-daemons";
+export { DAEMON_LOCK_ID };
 const LOCK_TTL_MINUTES = 5;
 const DEFAULT_TICK_MS = 60_000;
 const FIRST_TICK_MS = 5_000;

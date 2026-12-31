@@ -27,7 +27,7 @@
  */
 import type { Engine } from "../engine/interface.ts";
 import { loadKek, notificationChannelAad, seal, unseal, VaultError } from "../connectors/vault.ts";
-import { HEALTH_KINDS } from "./health.ts";
+import { HEALTH_KINDS } from "./health-kinds.ts";
 import type { ChannelType } from "./store.ts";
 import { pinnedHttpsPost, publicAddress, type AddressLookup, type PinnedTransport } from "./egress.ts";
 import { drainChannel, type DeliveryResult } from "./delivery.ts";

@@ -34,8 +34,8 @@ export function ChartFrame<T>({ title, help, state, isEmpty, empty, summary, not
         {d !== null && note && !isEmpty(d) && note(d) && <p className="hint chart-note">{note(d)}</p>}
       </header>
       <Section state={state}>
-        {(data) => (isEmpty(data)
-          ? <div className="chart-empty">{typeof empty === "function" ? (empty as (x: T) => React.ReactNode)(data) : empty}</div>
+        {(data, old) => (isEmpty(data)
+          ? <div className="chart-empty">{old ? "There was nothing to show then." : typeof empty === "function" ? (empty as (x: T) => React.ReactNode)(data) : empty}</div>
           : children(data))}
       </Section>
       {stale && now !== undefined && <div className="tile-age">updated {fmtAgo(new Date(state.updatedAt ?? 0).toISOString(), now)}</div>}

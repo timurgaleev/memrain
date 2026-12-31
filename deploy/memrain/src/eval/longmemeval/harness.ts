@@ -41,7 +41,7 @@ import type { SearchMeta } from "../../core/search/search-meta.ts";
 import { classifyIntentZeroLlm } from "../../core/search/intent.ts";
 import { chunkMarkdown } from "../../core/chunkers/recursive.ts";
 import { extractFencedCode } from "../../core/chunkers/fenced-code.ts";
-import { costUsd, worstCaseUsd } from "../../core/budget.ts";
+import { costNothing, costUsd, reportedCostUsd, worstCaseUsd } from "../../core/budget.ts";
 import { contextualLlmEnabled } from "../../core/search/contextual-llm.ts";
 import { keywordOnlyMode } from "../../core/llm/gateway.ts";
 import { DEFAULT_MODEL_ID as TITAN_EMBED_MODEL } from "../../core/embedding.ts";
@@ -102,6 +102,8 @@ export interface LmeBedrock {
     text: string;
     inputTokens: number;
     outputTokens: number;
+    /** What the owner's ledger charged; null when the provider did not report the whole usage, and the call keeps its reservation. */
+    usd?: number | null;
     /** Converse's stop reason; "max_tokens" means the output cap cut the reply. */
     stopReason?: string;
   }>;
@@ -178,6 +180,10 @@ export function acquireRunLock(outDir: string): () => void {
     rmSync(mine, { force: true });
   }
   return () => rmSync(path, { force: true });
+}
+/** The brain's own accounting refused the call before it was sent. */
+class CallRefused extends Error {
+  override name = "CallRefused";
 }
 class PaidCallFailed extends Error {
   override name = "PaidCallFailed";
@@ -324,10 +330,11 @@ function resolveModels(partial: Partial<LmeModels> = {}, retrievalOnly = false):
   return models;
 }
 
-/** Cost of one call's fixed framing plus `bytes` of input and `outputTokens` of output. */
-function boundUsd(model: string, bytes: number, outputTokens: number, calls = 1): number {
+/** Cost of one call's fixed framing plus `bytes` of input, `system` of it written to the prompt cache, and `outputTokens` of output. */
+function boundUsd(model: string, bytes: number, outputTokens: number, calls = 1, system = ""): number {
   const framing = worstCaseUsd({ operation: "longmemeval", model, worstCase: { input: "", maxOutputTokens: 0 } })!;
-  return costUsd(model, { inputTokens: bytes, outputTokens: outputTokens * calls }) + framing * calls;
+  const cached = Buffer.byteLength(system);
+  return reportedCostUsd(model, { inputTokens: bytes - cached, outputTokens: outputTokens * calls, cacheWriteInputTokens: cached }) + framing * calls;
 }
 
 export function renderSession(session: LmeSession): string {
@@ -370,11 +377,11 @@ function questionBounds(q: LmeQuestion, models: LmeModels, retrievalOnly = false
     },
     answer: retrievalOnly ? none(ANSWER_MAX_TOKENS) : {
       calls: 1, max_input_bytes: ANSWER_PROMPT_MAX_BYTES, max_tokens: ANSWER_MAX_TOKENS,
-      max_usd: boundUsd(models.answer, ANSWER_PROMPT_MAX_BYTES, ANSWER_MAX_TOKENS),
+      max_usd: boundUsd(models.answer, ANSWER_PROMPT_MAX_BYTES, ANSWER_MAX_TOKENS, 1, ANSWER_SYSTEM),
     },
     judge: retrievalOnly ? none(JUDGE_MAX_TOKENS) : {
       calls: 1, max_input_bytes: JUDGE_PROMPT_MAX_BYTES, max_tokens: JUDGE_MAX_TOKENS,
-      max_usd: boundUsd(models.judge, JUDGE_PROMPT_MAX_BYTES, JUDGE_MAX_TOKENS),
+      max_usd: boundUsd(models.judge, JUDGE_PROMPT_MAX_BYTES, JUDGE_MAX_TOKENS, 1, JUDGE_SYSTEM),
     },
   };
 }
@@ -457,12 +464,12 @@ class QuestionCalls {
     await Promise.allSettled([...this.pending]);
   }
 
-  private reserve(stage: Stage, model: string, input: string, maxInputBytes: number, maxTokens: number): { id: string; maxUsd: number } {
-    const bytes = Buffer.byteLength(input);
+  private reserve(stage: Stage, model: string, input: string, maxInputBytes: number, maxTokens: number, system = ""): { id: string; maxUsd: number } {
+    const bytes = Buffer.byteLength(system + input);
     if (bytes > maxInputBytes) {
       throw this.fail(new UnboundedInput(`${stage} input for ${this.questionId} is ${bytes} bytes, over the ${maxInputBytes}-byte bound`));
     }
-    const maxUsd = worstCaseUsd({ operation: "longmemeval", model, worstCase: { input, maxOutputTokens: maxTokens } });
+    const maxUsd = worstCaseUsd({ operation: "longmemeval", model, worstCase: { input, cachedInput: system, maxOutputTokens: maxTokens } });
     if (maxUsd === null) throw this.fail(new UnknownPrice(`no price for '${model}'`));
     try {
       const id = this.ledger.reserve({
@@ -474,8 +481,7 @@ class QuestionCalls {
     }
   }
 
-  private settle(id: string, maxUsd: number, model: string, usage: { inputTokens: number; outputTokens: number } | null): void {
-    const usd = usage ? costUsd(model, usage) : maxUsd;
+  private settle(id: string, maxUsd: number, model: string, usage: { inputTokens: number; outputTokens: number } | null, usd = usage ? costUsd(model, usage) : maxUsd): void {
     this.ledger.settle(id, {
       usd, outcome: "ok", source: usage ? "reported" : "reservation", ...(usage ? { usage } : {}),
     });
@@ -490,6 +496,10 @@ class QuestionCalls {
     try {
       return await p;
     } catch (e) {
+      if (costNothing(e)) {
+        this.ledger.settle(id, { usd: 0, outcome: "not_sent", source: "reported" });
+        throw this.fail(new CallRefused(`${this.questionId}: ${e instanceof Error ? e.message : String(e)}`));
+      }
       // Sent, so it may have been billed: charge the reservation in full.
       this.ledger.settle(id, { usd: maxUsd, outcome: "error", source: "reservation" });
       throw this.fail(new PaidCallFailed(`${this.questionId}: ${e instanceof Error ? e.message : String(e)}`));
@@ -513,12 +523,13 @@ class QuestionCalls {
     const model = stage === "answer" ? this.models.answer : this.models.judge;
     const maxTokens = stage === "answer" ? ANSWER_MAX_TOKENS : JUDGE_MAX_TOKENS;
     const maxBytes = stage === "answer" ? ANSWER_PROMPT_MAX_BYTES : JUDGE_PROMPT_MAX_BYTES;
-    const { id, maxUsd } = this.reserve(stage, model, system + user, maxBytes, maxTokens);
+    const { id, maxUsd } = this.reserve(stage, model, user, maxBytes, maxTokens, system);
     const res = await this.invoke(id, maxUsd, () => this.bedrock.converse({ modelId: model, system, user, maxTokens }));
-    const reported = res.inputTokens > 0;
-    this.settle(id, maxUsd, model, reported ? { inputTokens: res.inputTokens, outputTokens: res.outputTokens } : null);
+    const reported = res.inputTokens > 0 && res.usd !== null;
+    const usd = reported ? res.usd ?? costUsd(model, res) : maxUsd;
+    this.settle(id, maxUsd, model, reported ? { inputTokens: res.inputTokens, outputTokens: res.outputTokens } : null, usd);
     return {
-      text: res.text, usd: reported ? costUsd(model, res) : maxUsd, ...(res.stopReason ? { stopReason: res.stopReason } : {}),
+      text: res.text, usd, ...(res.stopReason ? { stopReason: res.stopReason } : {}),
     };
   }
 }
@@ -549,7 +560,7 @@ async function runQuestion(
   const storage = new Storage({ dbPath: join(dir, "brain") });
   let opened = false;
   try {
-    await storage.init();
+    await storage.init({ scratch: true });
     opened = true;
     // Paths carry only a position: the dataset's session ids can name the
     // evidence sessions, and the retrieved text must not.
@@ -816,7 +827,7 @@ async function runLocked(
         if (e instanceof CapExceeded) outcome = "cap_exceeded";
         else if (e instanceof PaidCallFailed) outcome = "call_failed";
         else if (e instanceof CeilingBreached) outcome = "ceiling_breached";
-        else if (e instanceof UnboundedInput || e instanceof UnknownPrice) outcome = "refused";
+        else if (e instanceof UnboundedInput || e instanceof UnknownPrice || e instanceof CallRefused) outcome = "refused";
         else throw e;
         message = (e as Error).message;
         break;

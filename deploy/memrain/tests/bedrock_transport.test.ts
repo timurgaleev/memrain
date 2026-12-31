@@ -14,6 +14,9 @@ import { bedrockClientConfig } from "../src/core/llm/gateway.ts";
 import { EMBED_DIMENSIONS, embedText } from "../src/core/embedding.ts";
 import { callHaiku } from "../src/core/llm/haiku.ts";
 import { expandQuery } from "../src/core/search/expansion.ts";
+import { useStubLedger } from "./helpers/stub-ledger.ts";
+
+useStubLedger();
 
 type Reply = "ok" | "throttle" | "throttle-retry-after" | "unavailable" | "hang" | "slow-converse" | "hang-long";
 

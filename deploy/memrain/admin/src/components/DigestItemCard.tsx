@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { fmtAgo, fmtDate, fmtDue } from "../lib/format.ts";
 import type { DigestItem } from "../admin-types.ts";
 import { SourceLink } from "./SourceLink.tsx";
+import { LATER } from "../lib/promises.ts";
 
 // One morning digest item, opened from a link in a Slack, Teams, Google Chat
 // or email digest. The server checks the session, that the item is from the
@@ -9,15 +10,12 @@ import { SourceLink } from "./SourceLink.tsx";
 
 type Action = "done" | "not_needed" | "later" | "reopen";
 
-/** What Later offers, in days. */
-const LATER: Array<[number, string]> = [[7, "In 1 week"], [14, "In 2 weeks"], [30, "In 1 month"]];
-
 const STATUS: Record<string, string> = { open: "Still on your list.", done: "Marked done.", dropped: "Marked not needed." };
 
 export function DigestItemCard({ refId, load, act }: {
   refId: string | null;
   load: (ref: string) => Promise<{ item: DigestItem }>;
-  act: (ref: string, action: Action, days?: number) => Promise<{ item: DigestItem; result: string }>;
+  act: (ref: string, action: Action, days?: number, answer?: string | null) => Promise<{ item: DigestItem; result: string }>;
 }) {
   const [item, setItem] = useState<DigestItem | null>(null);
   const [busy, setBusy] = useState(false);
@@ -41,7 +39,7 @@ export function DigestItemCard({ refId, load, act }: {
     setError("");
     setMessage("");
     try {
-      const r = await act(refId, action, days);
+      const r = await act(refId, action, days, action === "reopen" ? item?.answer : undefined);
       setItem(r.item);
       setMessage(r.result === "already" ? "That item had changed already." : action === "reopen" ? "Back on your list."
         : action === "later" ? "Put off. It comes back by itself, or when a newer message arrives." : "Done. Undo if that was wrong.");
@@ -70,18 +68,18 @@ export function DigestItemCard({ refId, load, act }: {
           <div className="account-actions">
             {item.can_change && item.status === "open" && !item.postponed_until && (
               <>
-                <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={() => void run("done")}>✓ Done</button>
-                <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={() => void run("not_needed")}>✕ No need</button>
+                <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={() => void run("done")}>Done</button>
+                <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={() => void run("not_needed")}>No need</button>
               </>
             )}
-            {item.can_undo && <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={() => void run("reopen")}>↩ Undo</button>}
+            {item.can_undo && <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={() => void run("reopen")}>Undo</button>}
             <SourceLink url={item.source_url} className="btn btn-secondary btn-sm" />
           </div>
           {item.can_change && item.status === "open" && !item.postponed_until && (
-            <div className="account-actions" role="group" aria-label="Later" style={{ marginTop: "var(--space-2)" }}>
-              <span className="muted small" style={{ alignSelf: "center" }}>⏰ Later:</span>
+            <div className="account-actions mt-2" role="group" aria-label="Later">
+              <span className="muted small">Later:</span>
               {LATER.map(([days, label]) => (
-                <button key={days} type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={() => void run("later", days)}>{label}</button>
+                <button key={days} type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={() => void run("later", days)}>In {label}</button>
               ))}
             </div>
           )}

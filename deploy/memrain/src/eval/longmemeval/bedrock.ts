@@ -45,7 +45,9 @@ export function bedrockBoundary(calls: BoundaryCalls = {}, operation = "longmeme
     converse: async ({ modelId, system, user, maxTokens }) => {
       const r = await converse({ system, user, maxTokens, temperature: 0 }, { modelId, operation, client: chatClient, maxAttempts: 1 });
       return {
-        text: r.text, inputTokens: r.usage.inputTokens, outputTokens: r.usage.outputTokens,
+        text: r.text,
+        inputTokens: r.usage.inputTokens, outputTokens: r.usage.outputTokens,
+        ...(r.costUsd !== undefined ? { usd: r.costUsd } : {}),
         ...(r.stopReason ? { stopReason: r.stopReason } : {}),
       };
     },

@@ -87,7 +87,7 @@ export function ChartCanvas({ title, days, series, yFormat, dataMax, refLine, to
 
   // A cap far above the data would flatten every bar, so it joins the scale
   // only when it is within reach; otherwise the legend says where it is.
-  const refInScale = refLine !== undefined && refLine.value > 0 && (dataMax === 0 || refLine.value <= dataMax * 2);
+  const refInScale = refLine !== undefined && (dataMax === 0 || refLine.value <= dataMax * 2);
   const ticks = niceTicks(Math.max(dataMax, refInScale && refLine ? refLine.value : 0));
   const yMax = ticks[ticks.length - 1] ?? 1;
   const left = M.left;
@@ -138,7 +138,7 @@ export function ChartCanvas({ title, days, series, yFormat, dataMax, refLine, to
           {series.length > 1 && series.map((s) => (
             <li key={s.key}><span className={`swatch ${toneClass(s.tone)}`} />{s.label}</li>
           ))}
-          {refLine && refLine.value > 0 && (
+          {refLine && (
             <li><span className="swatch-dash" />{refInScale ? refLine.label : `${refLine.label} (above the chart)`}</li>
           )}
         </ul>

@@ -1,6 +1,9 @@
 import { test, expect, mock } from "bun:test";
 import { embedText, resolveEmbedDimensions } from "../src/core/embedding.ts";
 import type { BedrockRuntimeClient } from "@aws-sdk/client-bedrock-runtime";
+import { useStubLedger } from "./helpers/stub-ledger.ts";
+
+useStubLedger();
 
 function mockBedrockClient(returnVector: number[]): BedrockRuntimeClient {
   // Minimal mock that returns the configured vector wrapped in the Titan response shape.

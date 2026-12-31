@@ -35,7 +35,7 @@ interface PageRow {
 
 /** YAML-ish header with the values that round-trip a page: title + type. The
  *  title is always quoted, so one like `true` or `42` stays text. */
-function frontmatterBlock(row: PageRow): string {
+export function frontmatterBlock(row: Pick<PageRow, "slug" | "type" | "title">): string {
   return (
     `---\n` +
     `title: ${JSON.stringify(row.title ?? row.slug)}\n` +

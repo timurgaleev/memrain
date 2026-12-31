@@ -143,12 +143,7 @@ export async function expandQuery(
           { abortSignal },
         ),
       );
-      if (resp.usage) {
-        meter.report({
-          inputTokens: resp.usage.inputTokens ?? 0,
-          outputTokens: resp.usage.outputTokens ?? 0,
-        });
-      }
+      meter.report(resp.usage);
       const text = responseText(resp.output?.message?.content) ?? "";
       const lowerQuery = safeQuery.toLowerCase();
       const lines = text

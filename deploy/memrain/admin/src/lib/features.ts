@@ -41,15 +41,17 @@ export interface FeatureItem {
   /**
    * "amount": the daily limit; "choice": one of `choices`; "time": a time of day (HH:MM); "timezone": an IANA zone;
    * "hours": a window of the day (HH:MM-HH:MM) or off;
-   * "text": free text; "days": a whole number of days from 1 to `maxDays` (365).
+   * "text": free text; "owner_source": the id of a source only the owner reads; "days": a whole number of days from 1 to `maxDays` (365).
    */
-  kind?: "amount" | "choice" | "time" | "timezone" | "hours" | "text" | "days";
+  kind?: "amount" | "choice" | "time" | "timezone" | "hours" | "text" | "owner_source" | "days";
   maxDays?: number;
   /** A short help behind the item's own (i) icon. */
   help?: string;
   /** The empty field's placeholder, for a "text" item. */
   placeholder?: string;
   choices?: readonly { value: string; label: string }[];
+  /** Another setting it needs a value from: its key, and what the link to it says. */
+  also?: { key: string; label: string };
   /** The price line when the docs mark the key as paid; a free key reads "Free". */
   price?: (caps: Caps) => string;
   /** Refuses every paid call while no daily limit is set (a `requiresBrainCap` path: chat, background tasks). */
@@ -186,7 +188,7 @@ export const FEATURE_GROUPS: readonly FeatureGroup[] = [
         link: { href: "#approvals/people", label: "Choose people" },
         items: [
           { key: "MEMRAIN_PEOPLE_SYNTH", name: "Pages about people", price: upTo("MEMRAIN_PEOPLE_SYNTH_DAILY_USD", "0.20", "a day") },
-          { key: "MEMRAIN_PEOPLE_SYNTH_SOURCE", name: "Save them in", kind: "text", placeholder: "A source only you read", help: "The name of a source marked “Only you” under Rules. Without one, no page is written." },
+          { key: "MEMRAIN_PEOPLE_SYNTH_SOURCE", name: "Save them in", kind: "owner_source", help: "A source marked “Only you” under Rules. Without one, no page is written." },
         ],
       }),
       feature("contradictions", {
@@ -207,7 +209,8 @@ export const FEATURE_GROUPS: readonly FeatureGroup[] = [
           { key: "MEMRAIN_ENRICH_THIN", name: "Expand short pages", price: upTo("MEMRAIN_ENRICH_THIN_BUDGET_USD", "1.0", "a run"),
             help: "Rewrites a few very short pages from the pages linked to them. The earlier version is kept." },
           { key: "MEMRAIN_AUTO_THINK", name: "Answers to saved questions", price: upTo("MEMRAIN_AUTO_THINK_BUDGET_USD", "2.0", "a run"),
-            help: "Answers the same questions again on every run and saves each answer as a draft. The questions are set under Settings; without any, nothing happens." },
+            help: "Answers the same questions again on every run and saves each answer as a draft. Without any questions nothing happens.",
+            also: { key: "MEMRAIN_AUTO_THINK_QUESTIONS", label: "Set the questions" } },
           { key: "MEMRAIN_AUTO_CHRONICLE", name: "Timeline from conversations", price: upTo("MEMRAIN_CHRONICLE_WRITE_BUDGET_USD", "0.05", "a page"),
             help: "Adds what happened, when and with whom to the timeline as soon as you save a conversation." },
         ],
@@ -228,6 +231,7 @@ export const FEATURE_GROUPS: readonly FeatureGroup[] = [
           { key: "MEMRAIN_ALERT_CLIENT_SECRET_ENDING", name: "An app's secret ends soon" },
           { key: "MEMRAIN_ALERT_JOBS_FAILING", name: "Background jobs keep failing" },
           { key: "MEMRAIN_ALERT_DISK_LOW", name: "Disk space runs low" },
+          { key: "MEMRAIN_ALERT_FOLDER_STOPPED", name: "A folder on the server is no longer read" },
           { key: "MEMRAIN_ALERT_SOURCE_UNREAD", name: "A source nobody can read" },
           { key: "MEMRAIN_ALERT_TELEGRAM_WEBHOOK", name: "The Telegram bot receives nothing" },
           { key: "MEMRAIN_ALERT_WEBHOOK_FAILING", name: "VoiceNotes meetings no longer arrive" },
@@ -316,7 +320,8 @@ export function capReader(settings: readonly SettingView[]): Caps {
  */
 export function nextValue(s: SettingView): string | null {
   if (s.locked) return s.value ?? s.default;
-  if (s.dbValue !== null) return s.dbValue;
+  // A stored value that fails its rule is skipped at the restart.
+  if (s.dbValue !== null && s.invalid === undefined) return s.dbValue;
   return s.pendingRestart ? s.default : s.value ?? s.default;
 }
 

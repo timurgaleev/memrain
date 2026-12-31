@@ -160,14 +160,16 @@ export async function persistThinkSynthesis(
   }
   const warnings: string[] = [];
   const slug = opts.slug ?? synthesisSlugFor(opts.question);
-  // Before it is stored: inline citations naming nothing the run read go,
-  // and relative dates are anchored to the day the answer was written.
+  // Before it is stored: inline citations naming nothing the answer was written
+  // from go, and relative dates are anchored to the day it was written.
   const check = {
     pageRefs: [...(opts.result.evidence?.pages ?? []), ...s.citations.filter((c) => c.kind === "page").map((c) => c.ref)],
     takeRefs: [...(opts.result.evidence?.takes ?? []), ...s.citations.filter((c) => c.kind === "take").map((c) => c.ref)],
     writtenOn: opts.result.temporal?.reference_date ?? new Date().toISOString().slice(0, 10),
   };
-  const answer = verifySynthesisText(s.answer, check);
+  // The citations hold every page the answer names; a page only another round read is not among them.
+  const cited = new Set([...s.citations.map((c) => c.ref), ...check.takeRefs]);
+  const answer = verifySynthesisText(s.answer, { ...check, cited });
   const gaps = s.gaps.map((g) => verifySynthesisText(g, check));
   const removed = answer.citationsRemoved + gaps.reduce((n, g) => n + g.citationsRemoved, 0);
   const anchored = answer.datesAnchored + gaps.reduce((n, g) => n + g.datesAnchored, 0);

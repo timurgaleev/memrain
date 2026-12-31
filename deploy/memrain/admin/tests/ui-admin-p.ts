@@ -4,13 +4,13 @@ import { join } from "node:path";
 import type { Page } from "playwright";
 import { automation, scenario } from "./automation-server.ts";
 import { collections, switchedScenario } from "./collections-server.ts";
-import { team, teamScenario } from "./team-server.ts";
+import { sharing, sharingScenario } from "./team-server.ts";
 
 type Check = (name: string, view: string, body: (page: Page) => Promise<void>, opts?: { viewport?: { width: number; height: number }; before?: () => void }) => Promise<void>;
 
 const PHONE = { width: 375, height: 800 };
 const setUp = (overview = switchedScenario) => () => {
-  team.reset(teamScenario());
+  sharing.reset(sharingScenario());
   collections.reset(overview());
   automation.reset(scenario());
 };

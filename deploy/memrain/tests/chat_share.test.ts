@@ -15,7 +15,10 @@ import { handleShareCreate, handleShareView } from "../src/http/share.ts";
 import { appendChatMessage, createChatThread, eraseOwnerChat, type ChatOwner } from "../src/core/chat/store.ts";
 import { RateLimiter } from "../src/mcp/rate_limit.ts";
 import { startServer } from "../src/http/server.ts";
+import { registerSource } from "../src/core/sources.ts";
+import { liveShares } from "../src/core/chat/share.ts";
 import { addMember, disableMember, enableMember, removeMember } from "../src/core/members.ts";
+import { seedMember } from "./helpers/member-seed.ts";
 
 setDefaultTimeout(60_000);
 
@@ -269,11 +272,66 @@ describe("chat share links", () => {
     expect((await view(await create(okAnswer), PASSWORD)).status).toBe(200);
   });
 
+  // Value: protects=links that still work being seen and ended after a reload; fails_when=an ended or expired link counts,
+  // another person's does, or a count shows while sharing is off; why_new=no answer said it was shared; seam=none
+  it("says with each answer how many of its links still work and until when", async () => {
+    process.env["MEMRAIN_CHAT_SHARE"] = "1";
+    const e = storage.engine();
+    await e.query(`DELETE FROM chat_shares`);
+    const shares = async () => {
+      const { rows } = await e.query<{ thread_id: string }>(`SELECT thread_id::text AS thread_id FROM chat_messages WHERE id = $1`, [okAnswer]);
+      const res = await admin(new Request(`${ORIGIN}/admin/api/chat/threads/${rows[0]!.thread_id}`));
+      expect(res.status).toBe(200);
+      const { messages } = await res.json() as { messages: Array<{ id: number; shares?: { count: number; until: string; next: string; ids: string[] } }> };
+      return { answer: messages.find((m) => m.id === okAnswer)!.shares, others: messages.filter((m) => m.id !== okAnswer && m.shares !== undefined).length };
+    };
+    expect(await shares()).toEqual({ answer: undefined, others: 0 });
+    for (let i = 0; i < 3; i++) await create(okAnswer);
+    await e.query(`UPDATE chat_shares SET expires_at = '2126-01-02T03:04:05Z' WHERE token_hash = (SELECT min(token_hash) FROM chat_shares)`);
+    await e.query(`UPDATE chat_shares SET expires_at = now() - interval '1 minute' WHERE token_hash = (SELECT max(token_hash) FROM chat_shares)`);
+    const left = (await shares()).answer!;
+    expect({ ...left, next: "", ids: [] }).toEqual({ count: 2, until: "2126-01-02T03:04:05.000Z", next: "", ids: [] });
+    // Which links these are, so a page that made one knows whether it still works; the names open nothing.
+    expect(new Set(left.ids).size).toBe(2);
+    const made = await (await admin(createReq(okAnswer))).json() as { url: string; id: string };
+    expect((await shares()).answer!.ids).toContain(made.id);
+    expect([made.url.includes(made.id), made.id.length]).toEqual([false, 16]);
+    await e.query(`DELETE FROM chat_shares WHERE left(token_hash, 16) = $1`, [made.id]);
+    // The one of the two that ends first: the page reads again then.
+    expect(Math.abs(Date.parse(left.next) - Date.now() - 7 * 86_400_000)).toBeLessThan(60_000);
+    expect((await liveShares(e, MEMBER, [okAnswer])).size).toBe(0);
+    delete process.env["MEMRAIN_CHAT_SHARE"];
+    expect(await shares()).toEqual({ answer: undefined, others: 0 });
+    process.env["MEMRAIN_CHAT_SHARE"] = "1";
+    await admin(new Request(`${ORIGIN}/admin/api/chat/messages/${okAnswer}/share`, { method: "DELETE", headers: { origin: ORIGIN } }));
+    expect(await shares()).toEqual({ answer: undefined, others: 0 });
+  });
+
   it("goes with the answer when the owner's chat is erased", async () => {
     process.env["MEMRAIN_CHAT_SHARE"] = "1";
     const url = await create(okAnswer);
     await eraseOwnerChat(storage.engine(), "operator", true);
     expect((await view(url, PASSWORD)).status).toBe(404);
     expect((await storage.engine().query<{ n: number }>(`SELECT count(*)::int AS n FROM chat_shares WHERE owner_key = 'operator'`)).rows[0]!.n).toBe(0);
+  });
+
+  // Value: protects=ids and titles of what others may not read staying out of a refusal; fails_when=the refusal names
+  // the sources; why_new=member_private_data covers the store, not the words; seam=none
+  it("says that an answer cannot be shared and names nothing of what others may not read", async () => {
+    process.env["MEMRAIN_CHAT_SHARE"] = "1";
+    const e = storage.engine();
+    for (const id of ["yan", "zoe"]) {
+      await registerSource(e, { id: `person-${id}`, kind: "vault", pathPrefix: `/person-${id}` });
+      await seedMember(e, id, { personalSource: `person-${id}` });
+    }
+    await putPage(storage, { slug: "closed/salaries", markdown_body: "x", title: "Salaries", source_id: "person-zoe" });
+    const t = await createChatThread(e, OPERATOR, "Closed");
+    const id = await appendChatMessage(e, t, { role: "assistant", content: "From a closed page [1].", status: "ok", citations: [{ n: 1, slug: "closed/salaries", title: "Salaries", kind: "page" }] });
+    await e.query(`INSERT INTO chat_answer_evidence (message_id, pages) VALUES ($1, '{closed/salaries}') ON CONFLICT (message_id) DO UPDATE SET pages = EXCLUDED.pages`, [id]);
+    const res = await admin(createReq(id));
+    const text = await res.text();
+    expect(res.status).toBe(409);
+    expect(JSON.parse(text)).toMatchObject({ error: "not_team_readable", message: "Memrain can't verify that this answer can be shared: it may use pages a rule closes to others. Ask again using other pages, or change the rule on Rules." });
+    expect(text).not.toContain("closed");
   });
 });

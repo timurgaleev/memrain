@@ -193,7 +193,7 @@ export function dedupeItems(raw: readonly unknown[]): unknown[] {
 
 /** A write refusal the same input will meet again on every run. */
 export function isDeterministicRefusal(e: OperationError): boolean {
-  return e instanceof SecretRejectedError || e.code === "permission_denied" || e.code === "invalid_params" || e.code === "unsupported";
+  return e instanceof SecretRejectedError || e.code === "permission_denied" || e.code === "invalid_params" || e.code === "unsupported" || e.code === "page_shrink_refused";
 }
 
 function earlierOf(a: string, b: string): string {

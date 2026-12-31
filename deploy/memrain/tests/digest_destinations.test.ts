@@ -128,6 +128,46 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(await rows("2026-12-12")).toEqual([{ type: "email", state: "sent" }, { type: "google_chat", state: "sent" }, { type: "slack", state: "sent" }]);
   });
 
+  // Value: protects=only a promise the message showed counts as shown and asked, and has a link; fails_when=the delivery keeps the
+  // ids of the whole day after a channel cut the list, so a promise nobody saw leaves the list; why_new=no real text fills
+  // Slack's 50 blocks, so nothing reached the cut in a delivery; seam=fit, the room a channel has
+  it("records as shown and asked only what a channel had room for", async () => {
+    const waiting = await openLoop("notes", "f1", "Fern <fern@example.test>");
+    // A promise nobody followed up: the digest asks once whether it is still open.
+    const old = Number((await e.query<{ id: number }>(
+      `INSERT INTO open_loops (source_id, dedup_key, loop_type, detector, kind, summary, counterparty_label, opened_at, last_activity_at, status)
+       VALUES ('notes', 'f2', 'commitment_owed_by_me', 'llm_extract', 'meeting', 'Send Gus the plan', 'Gus', now() - interval '10 days', now() - interval '10 days', 'open') RETURNING id`)).rows[0]!.id);
+    const asked = async () => (await e.query<{ yes: boolean }>("SELECT asked_at IS NOT NULL AS yes FROM open_loops WHERE id = $1", [old])).rows[0]!.yes;
+    const noMail = { configured: () => false, send: async (): Promise<EmailSendResult> => { throw new Error("no email here"); } };
+    try {
+      posts.length = 0;
+      let kept: number[] = [];
+      const fit: DigestJobDeps["fit"] = (_type, view) => {
+        kept = view.lists[0]!.items.slice(0, 1).map((i) => i.n);
+        return { ...view, lists: [{ ...view.lists[0]!, items: view.lists[0]!.items.slice(0, 1) }] };
+      };
+      const send = (day: string, room: Partial<DigestJobDeps>) =>
+        runDigestJob(e, { daemon: "digest", sourceId: "operator", window: window(day) }, { ...deps(), email: noMail, ...room });
+      await send("2026-12-20", { fit });
+      expect(kept).toEqual([1]);
+      const sent = (await e.query<{ type: string; loop_ids: number[]; item_refs: string[] }>(
+        `SELECT t.type, d.loop_ids, d.item_refs FROM digest_deliveries d JOIN digest_destinations t ON t.id = d.destination_id WHERE d.day = '2026-12-20' ORDER BY t.type`)).rows;
+      const size = Object.fromEntries(sent.map((r) => [r.type, [r.loop_ids.length, r.item_refs.length]]));
+      expect(size).toEqual({ google_chat: [1, 1], slack: [1, 1] });
+      expect(await asked()).toBe(false);
+      const slackRow = sent.find((r) => r.type === "slack")!;
+      const body = posts.find((p) => p.host === "hooks.slack.com")!.body;
+      expect(refIn(body)).toBe(slackRow.item_refs[0]!);
+      expect(body).not.toContain("Gus");
+      // With its real room the next message holds all three, so the question counts as asked.
+      await send("2026-12-21", {});
+      expect(posts.at(-1)!.body).toContain("Gus");
+      expect(await asked()).toBe(true);
+    } finally {
+      await e.query("DELETE FROM open_loops WHERE id = ANY($1::bigint[])", [[waiting, old]]);
+    }
+  });
+
   it("never sends again in the run after an uncertain send, and marks a destination failing after permanent errors", async () => {
     posts.length = 0;
     throwTimeout = true;
@@ -243,9 +283,25 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const done = await (await admin(`/admin/api/digest/item/${ref}`, { action: "done" })).json() as { result: string; item: { status: string; can_undo: boolean } };
     expect(done).toMatchObject({ result: "changed", item: { status: "done", can_undo: true } });
     expect((await e.query(`SELECT status, closed_by FROM open_loops WHERE id = $1`, [ownerLoop])).rows).toEqual([{ status: "done", closed_by: "owner_done" }]);
-    expect((await (await admin(`/admin/api/digest/item/${ref}`, { action: "reopen" })).json() as { item: { status: string } }).item.status).toBe("open");
+    // Closed by an app before the reason was stored: the same item, so the same Undo.
+    await e.query(`UPDATE open_loops SET closed_by = 'owner' WHERE id = $1`, [ownerLoop]);
+    expect((await (await admin(`/admin/api/digest/item/${ref}`)).json() as { item: { can_undo: boolean } }).item.can_undo).toBe(true);
+    // An Undo takes back the answer it was offered for, and no other.
+    const answerOf = async () => ((await (await admin(`/admin/api/digest/item/${ref}`)).json()) as { item: { answer: string } }).item.answer;
+    const undo = async (answer?: string) => await (await admin(`/admin/api/digest/item/${ref}`, { action: "reopen", answer })).json() as { result: string; item: { status: string } };
+    const first = await answerOf();
+    expect(await undo(first)).toMatchObject({ result: "changed", item: { status: "open" } });
+    await admin(`/admin/api/digest/item/${ref}`, { action: "not_needed" });
+    for (const old of [first, undefined]) expect(await undo(old)).toMatchObject({ result: "already", item: { status: "dropped", can_undo: true } });
+    expect(await undo(await answerOf())).toMatchObject({ result: "changed", item: { status: "open" } });
     expect((await admin(`/admin/api/digest/item/${ref}`, { action: "delete" })).status).toBe(400);
-    // A reference in a delivery to any other recipient reads like an unknown one, and acts on nothing.
+    // Later in a second window keeps the first day and says which it is; after Undo a new day counts.
+    const later = async (days: number) => await (await admin(`/admin/api/digest/item/${ref}`, { action: "later", days })).json() as { result: string; item: { postponed_until: string } };
+    const month = await later(30);
+    expect(await later(7)).toMatchObject({ result: "already", item: { postponed_until: month.item.postponed_until } });
+    await undo(await answerOf());
+    expect((await later(7)).item.postponed_until < month.item.postponed_until).toBe(true);
+    await undo(await answerOf());
     expect((await admin(`/admin/api/digest/item/AAAAAAAAAAAAAAAA`)).status).toBe(404);
     await e.query(
       `INSERT INTO digest_deliveries (recipient, day, chat_id, state, sent_at, loop_ids, item_refs) VALUES ('member:other', '2026-12-18', 99, 'sent', now(), $1::bigint[], $2::text[])`,

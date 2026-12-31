@@ -27,7 +27,7 @@ export function decodePageListCursor(cursor: string, context: string, timestamp:
       typeof r.slug !== "string" || r.slug.length === 0 || r.slug.length > 256 || [...r.slug].some(char => char.charCodeAt(0) < 32)) throw invalid();
   if (timestamp) {
     if (typeof r.key !== "string" || r.key.length > 40 ||
-        !/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}(?::?\d{2})?)$/.test(r.key) ||
+        !/^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}(?::?\d{2})?))?$/.test(r.key) ||
         !Number.isFinite(Date.parse(r.key))) throw invalid();
   } else if (r.key !== null) throw invalid();
   return { slug: r.slug, key: r.key as string | null };

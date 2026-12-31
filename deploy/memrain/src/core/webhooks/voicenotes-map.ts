@@ -9,7 +9,7 @@
  * keeps its page:
  *
  *   slug   voicenotes/<YYYY-MM-DD of the payload timestamp, UTC>-<id key>
- *   title  the recording title, newlines folded, ≤200 chars, or "Untitled note"
+ *   title  the recording title, newlines folded, ≤200 chars, or "Untitled meeting"
  *   body   ---\ndate: <date>\nvoicenotes_id: "<id>"\n---\n# <title>\n\n<transcript>
  *
  * The slug is keyed on the recording id alone: VoiceNotes fires `created`
@@ -28,6 +28,41 @@ import { wellFormForText } from "../well-form.ts";
 export const VOICENOTES_EVENTS: ReadonlySet<string> = new Set(["recording.created", "recording.updated"]);
 export const VOICENOTES_SLUG_PREFIX = "voicenotes/";
 export const VOICENOTES_TAGS: readonly string[] = ["voicenotes"];
+
+/**
+ * SQL: page `p` is a VoiceNotes recording: by its address, or, once it was
+ * renamed, by the pin that moved with it or the recording id in its header
+ * (a page renamed before pins moved).
+ */
+export const voicenotesPageSql = (p: string): string =>
+  `(${p}.slug LIKE '${VOICENOTES_SLUG_PREFIX}%' OR COALESCE(${p}.compiled_truth ? 'voicenotes_id', false)
+    OR (${p}.source_id, ${p}.slug) IN (SELECT wr.source_id, wr.slug FROM webhook_recordings wr WHERE wr.integration = 'voicenotes'))`;
+
+/** SQL: `text` when it is a date or a time, else null. A page's header is what its writer put there, so a bad date must not fail a list. */
+export const dateTextSql = (text: string): string =>
+  `CASE WHEN ${text} ~ '^(19|20)[0-9]{2}-[0-9]{2}-[0-9]{2}([T ][0-9:.]+(Z|[+-][0-9:]+)?)?$' AND pg_input_is_valid(${text}, 'timestamptz') THEN ${text} END`;
+
+/**
+ * SQL text: when recording `p` was made, as a time, or as a day when only the
+ * day is known. VoiceNotes sends no start time and an edit moves its event
+ * time, so it is the first event seen: written on the page since
+ * `voicenotes_first_at` exists, else the earliest of its event, its page and
+ * the day in its address.
+ */
+export const voicenotesFirstSql = (p: string): string => {
+  const day = dateTextSql(`CASE WHEN ${p}.slug LIKE '${VOICENOTES_SLUG_PREFIX}%' THEN substring(${p}.slug FROM '/([0-9]{4}-[0-9]{2}-[0-9]{2})-') END`);
+  const seen = `LEAST((${dateTextSql(`${p}.compiled_truth->>'voicenotes_event_at'`)})::timestamptz, ${p}.created_at)`;
+  return `COALESCE(${dateTextSql(`${p}.compiled_truth->>'voicenotes_first_at'`)},
+     CASE WHEN ${day} < to_char(${seen} AT TIME ZONE 'UTC', 'YYYY-MM-DD') THEN ${day} ELSE (${seen})::text END)`;
+};
+
+/** SQL: the header page `p` takes along when it is renamed: a recording's address said which one it is and its first day, so both are written down. */
+export const renamedRecordingTruthSql = (p: string): string =>
+  `CASE WHEN ${voicenotesPageSql(p)} THEN jsonb_strip_nulls(jsonb_build_object(
+     'voicenotes_id', COALESCE((SELECT wr.external_id FROM webhook_recordings wr WHERE wr.integration = 'voicenotes' AND wr.source_id = ${p}.source_id AND wr.slug = ${p}.slug),
+                               substring(${p}.markdown_body FROM '^---\ndate: [^\n]*\nvoicenotes_id: "([^"\n]+)"')),
+     'voicenotes_first_at', ${voicenotesFirstSql(p)})) || ${p}.compiled_truth ELSE ${p}.compiled_truth END`;
+
 /** Transcript characters kept (UTF-16 units, as the workflow counted them). */
 export const VOICENOTES_TRANSCRIPT_MAX = 200_000;
 const TRUNCATED = "\n…(truncated)";
@@ -101,7 +136,7 @@ export function mapVoicenotesEvent(body: unknown, now: Date): VoicenotesMapResul
 
   // Capped and folded to one line before anything else reads it: a newline
   // must not escape the `#` heading, and a huge title bounds no regex work.
-  const title = neutralizeOutsideText(str(data.title).slice(0, 4096)).replace(/[\r\n]+/g, " ").trim().slice(0, 200) || "Untitled note";
+  const title = neutralizeOutsideText(str(data.title).slice(0, 4096)).replace(/[\r\n]+/g, " ").trim().slice(0, 200) || "Untitled meeting";
 
   // A timestamp more than five minutes ahead would hold the recording's order
   // claim against every real update after it, so it counts as now.

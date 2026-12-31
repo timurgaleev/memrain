@@ -81,8 +81,12 @@ export interface BatchTransport {
   /** The object's text, or null when it does not exist. */
   getObject(bucket: string, key: string): Promise<string | null>;
   deleteObject(bucket: string, key: string): Promise<void>;
-  /** CreateModelInvocationJob; the same clientRequestToken never makes a second job. */
-  createJob(req: CreateJobRequest): Promise<{ jobArn: string }>;
+  /**
+   * CreateModelInvocationJob; the same clientRequestToken never makes a second
+   * job. `beforeSend` is called right before the request leaves, with nothing
+   * awaited in between: when it throws, nothing was sent.
+   */
+  createJob(req: CreateJobRequest, beforeSend: () => void): Promise<{ jobArn: string }>;
   /**
    * ListModelInvocationJobs: the ARN of the job this account already has for
    * that request, or null when the whole list shows none. Matched by the
@@ -104,16 +108,23 @@ export interface CreateJobRequest {
   outputS3Uri: string;
 }
 
-/** An AWS call without a usable answer: `retryable` for throttling, 5xx, and a success we could not read (it is no refusal). */
+/**
+ * An AWS call without a usable answer. `refused`: AWS said no, throttling
+ * included, so nothing started. Not so for a 5xx, a request timeout or a success
+ * we could not read: the job may exist.
+ */
 export class AwsCallError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) {
     super(message);
     this.name = "AwsCallError";
   }
-  get retryable(): boolean {
-    return this.status < 400 || this.status === 429 || this.status >= 500 || /Throttling/i.test(this.code);
+  get refused(): boolean {
+    return this.status >= 400 && this.status < 500 && this.status !== 408;
   }
 }
+
+/** The request never left this machine, so nothing started. */
+export class NotSentError extends Error {}
 
 const TIMEOUT_MS = 60_000;
 
@@ -128,9 +139,11 @@ export function awsBatchTransport(region: string, credentials?: () => Promise<Aw
     }
     return creds();
   };
-  const send = async (service: string, method: string, url: URL, body = "", extra: Record<string, string> = {}): Promise<Response> => {
-    const headers = signV4({ method, url, region, service, headers: extra, body, credentials: await resolveCreds(), now: new Date() });
+  const send = async (service: string, method: string, url: URL, body = "", extra: Record<string, string> = {}, beforeSend?: () => void): Promise<Response> => {
+    const credentials = await resolveCreds().catch((err) => { throw new NotSentError(err instanceof Error ? err.message : String(err)); });
+    const headers = signV4({ method, url, region, service, headers: extra, body, credentials, now: new Date() });
     delete headers.host;
+    beforeSend?.();
     return fetch(url, { method, headers, ...(body ? { body } : {}), signal: AbortSignal.timeout(TIMEOUT_MS) });
   };
   const fail = async (r: Response, what: string): Promise<never> => {
@@ -158,7 +171,7 @@ export function awsBatchTransport(region: string, credentials?: () => Promise<Aw
       const r = await send("s3", "DELETE", s3Url(bucket, key));
       if (!r.ok && r.status !== 404) await fail(r, "S3 delete");
     },
-    async createJob(req) {
+    async createJob(req, beforeSend) {
       const body = JSON.stringify({
         clientRequestToken: req.clientRequestToken,
         jobName: req.jobName,
@@ -169,7 +182,7 @@ export function awsBatchTransport(region: string, credentials?: () => Promise<Aw
         outputDataConfig: { s3OutputDataConfig: { s3Uri: req.outputS3Uri } },
         timeoutDurationInHours: 24,
       });
-      const r = await send("bedrock", "POST", new URL(`${bedrock}/model-invocation-job`), body, { "content-type": "application/json" });
+      const r = await send("bedrock", "POST", new URL(`${bedrock}/model-invocation-job`), body, { "content-type": "application/json" }, beforeSend);
       if (!r.ok) await fail(r, "Bedrock CreateModelInvocationJob");
       const out = await r.json() as { jobArn?: unknown };
       if (typeof out.jobArn !== "string") throw new AwsCallError(r.status, "NoJobArn", "Bedrock CreateModelInvocationJob: no jobArn in the answer");

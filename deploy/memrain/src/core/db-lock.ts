@@ -31,9 +31,11 @@ export interface DbLockHandle {
   /**
    * Extends the TTL. Resolves false when the row no longer belongs to this
    * holder (stolen after a starved refresh, or deleted by hand), so the caller
-   * can stop work that is no longer protected by the lock.
+   * can stop work that is no longer protected by the lock. Given a transaction,
+   * it also keeps every other holder out until that transaction ends, so what
+   * it writes is written under the lock.
    */
-  refresh: () => Promise<boolean>;
+  refresh: (on?: Pick<Engine, "query">) => Promise<boolean>;
   /**
    * Read-only check that the row still carries this tenure (pid + host +
    * acquired_at). Work under the lock calls it before a write to shared state,
@@ -183,12 +185,12 @@ export async function tryAcquireDbLock(
   engine: Engine,
   lockId: string,
   ttlMinutes: number = DEFAULT_TTL_MINUTES,
+  // A holder that refreshed within this window is protected from the ON CONFLICT
+  // steal even if its TTL lapsed (starved-but-alive).
+  stealGraceSeconds: number = resolveStealGraceSeconds(ttlMinutes),
 ): Promise<DbLockHandle | null> {
   const pid = process.pid;
   const host = hostname();
-  // A holder that refreshed within this window is protected from the ON CONFLICT
-  // steal even if its TTL lapsed (starved-but-alive).
-  const stealGraceSeconds = resolveStealGraceSeconds(ttlMinutes);
   const ttl = `${ttlMinutes} minutes`;
 
   // Auto-register cleanup so abnormal termination (SIGTERM/SIGHUP/SIGPIPE/
@@ -234,10 +236,10 @@ export async function tryAcquireDbLock(
 
     return {
       id: lockId,
-      refresh: async () => {
+      refresh: async (on = engine) => {
         // Bump BOTH ttl_expires_at AND last_refreshed_at. memrain has a single
         // pool, so engine.query is the path here.
-        const r = await engine.query<{ id: string }>(
+        const r = await on.query<{ id: string }>(
           `UPDATE cycle_locks
               SET ttl_expires_at = NOW() + ($5)::interval,
                   last_refreshed_at = NOW()

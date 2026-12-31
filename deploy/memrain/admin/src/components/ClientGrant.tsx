@@ -116,6 +116,7 @@ function show(key: keyof ClientGrant, value: unknown): string {
   if (key === "tool_surface") return toolSetWords(value as string | null) ?? "";
   if (key === "min_trust") return writerWords(value as string | null) ?? "";
   if (key === "scopes") return (value as string[]).map(scopeWords).join(", ") || "Nothing";
+  if (key === "budget_usd_per_day" && value !== null && Number(value) === 0) return "0 (paid calls off)";
   if (value === null) {
     if (key === "budget_usd_per_day") return "unlimited";
     if (key === "bound_slug_prefixes") return "whole source";
@@ -152,7 +153,7 @@ function implications(p: GrantPreview): string[] {
   return out;
 }
 
-export function ClientGrantEditor({ clientId, onClose, onSaved }: { clientId: string; onClose: () => void; onSaved: () => void }) {
+export function ClientGrantEditor({ clientId, title, onClose, onSaved }: { clientId: string; title: string; onClose: () => void; onSaved: () => void }) {
   const [grant, setGrant] = useState<ClientGrant>();
   const [sources, setSources] = useState<GrantSource[]>([]);
   const [draft, setDraft] = useState<GrantDraft>();
@@ -248,7 +249,7 @@ export function ClientGrantEditor({ clientId, onClose, onSaved }: { clientId: st
   const available = new Set(sources.map((s) => s.id));
   const locked = busy || needsReload || !draft;
   return (
-    <Dialog title={`Permissions: ${grant?.client_name ?? clientId}`} onClose={onClose} wide>
+    <Dialog title={`Permissions: ${title}`} onClose={onClose} wide>
       {grant && (
         <p className="text-xs mt-0">
           What this app may see and do.{" "}
@@ -318,7 +319,7 @@ export function ClientGrantEditor({ clientId, onClose, onSaved }: { clientId: st
             <div className="mb-3">
               <span className="label-row">
                 <label htmlFor="grant-budget">Daily limit (USD)</label>
-                <InfoTip label="the daily limit">Most it may spend on AI calls per day, or unlimited.</InfoTip>
+                <InfoTip label="the daily limit">Most it may spend on AI calls per day, or unlimited. 0 turns its paid calls off.</InfoTip>
               </span>
               <input id="grant-budget" disabled={locked} value={draft.budget} onChange={(e) => edit({ ...draft, budget: e.target.value })} placeholder="unlimited" />
             </div>

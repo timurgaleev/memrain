@@ -59,8 +59,8 @@ function SendersForm({ s, settings }: { s: SettingView; settings: InlineSettings
         boxRef={box}
         label="Private senders"
         about="private senders"
-        help="It counts for mail that arrives or changes after you save and restart. To mark the mail already here, whoever runs the server uses the command memrain connectors tiers."
-        hint="One address or @domain per line."
+        help="To mark the mail that is already here too, run memrain connectors tiers on the server."
+        hint="One address or @domain per line. After a restart, this applies to new and updated mail."
         wrong={tooLong ?? wrong}
         rows={4}
         value={text}

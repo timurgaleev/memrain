@@ -8,10 +8,12 @@
  */
 import { randomUUID } from "node:crypto";
 import type { Engine } from "../engine/interface.ts";
+import { OperationError } from "../operation-error.ts";
 import { wellFormJsonbValue } from "../well-form.ts";
 import { backoffMs } from "./backoff.ts";
 import { inQuietHours, type QuietWindow } from "./quiet-hours.ts";
 import { TTL_REASON_PREFIX, coalesceEnabled, quotaFor, quotaRefusal } from "./admission.ts";
+import { INGEST_CAPTURE_JOB_KIND } from "./kinds.ts";
 import type { EnqueueInput, JobRow, JobStatus, JobUsageDelta } from "./types.ts";
 
 interface RawJobRow {
@@ -199,6 +201,18 @@ export interface FailOptions {
    * again. retry_count is still bumped for the record.
    */
   terminal?: boolean;
+}
+
+/**
+ * For a job's handler, inside a transaction that writes: throws unless this attempt still has the job, and keeps it from
+ * being cancelled or claimed anew until the transaction ends. Called after the locks the write waits for, because a
+ * cancel can come during that wait.
+ */
+export async function holdClaim(tx: Engine, job: Pick<JobRow, "id" | "claimGeneration">): Promise<void> {
+  // A handler called without a queue has no claim.
+  if (job.claimGeneration === undefined) return;
+  const held = await tx.query(`SELECT 1 FROM jobs WHERE id = $1 AND claim_generation = $2 AND status = 'running' FOR UPDATE`, [job.id, job.claimGeneration]);
+  if (held.rows.length === 0) throw new OperationError("conflict", "this run lost its claim on the job; nothing was written");
 }
 
 export class Queue {
@@ -641,7 +655,8 @@ export class Queue {
    * very next ordinary failure or lock expiry terminal-fails the job again
    * immediately, and retry does nothing for the case it exists for.
    * `last_error` is cleared with them: it belongs to the attempt the operator
-   * just decided to discard.
+   * just decided to discard. A capture counts as accepted now and is for the
+   * page as it is now; one that wrote is answered from its receipt (http/ingest.ts).
    */
   async retry(id: string): Promise<JobRow | null> {
     return this.reset(id);
@@ -665,6 +680,9 @@ export class Queue {
               stall_count = 0,
               deferred_count = 0,
               last_error = NULL,
+              progress = CASE WHEN kind = '${INGEST_CAPTURE_JOB_KIND}' 
+                THEN jsonb_build_object('accepted_at', NOW())
+                ELSE progress END,
               updated_at = NOW()
         WHERE id = $1 AND status IN ('failed', 'cancelled') ${kindClause}
         RETURNING ${SELECT_COLS}`,

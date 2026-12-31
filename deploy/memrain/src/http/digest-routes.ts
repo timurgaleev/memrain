@@ -9,7 +9,7 @@
  *   GET/POST /admin/api/digest/advice                   {on?, language?}: "Today's priorities" in the digest
  *   POST /admin/api/digest/destinations/email           {address | null} the digest by email (null: none)
  *   GET  /admin/api/digest/item/<ref>                   one digest item
- *   POST /admin/api/digest/item/<ref>                   {action: done | not_needed | later | reopen, days?: how long later puts it off}
+ *   POST /admin/api/digest/item/<ref>                   {action: done | not_needed | later | reopen, days?: how long later puts it off, answer?: the one reopen takes back}
  *
  * The item page is how a digest outside Telegram acts: its links carry a
  * random reference (core/digest/destinations.ts) and nothing else. The page
@@ -21,9 +21,9 @@
  * login-free link.
  */
 import type { Engine } from "../core/engine/interface.ts";
-import { actorFor, applyLoopAction, backOn, digestItems, isPostponed, localDay, type BackOn, type LoopAction } from "../core/telegram/actions.ts";
+import { actorFor, applyLoopAction, backOn, digestItems, isPostponed, localDay, type Actor, type BackOn, type LoopAction } from "../core/telegram/actions.ts";
 import { addDays } from "../core/daemons/cron.ts";
-import { loopsById, SNOOZE_MAX_DAYS, type OpenLoopRow } from "../core/loops/store.ts";
+import { isInstant, loopsById, SNOOZE_MAX_DAYS, type OpenLoopRow } from "../core/loops/store.ts";
 import { runWithIsolation } from "../core/member-isolation.ts";
 import { itemParts } from "../core/digest/content.ts";
 import { linkReaderOf, sourceLinks } from "../core/connectors/source-link.ts";
@@ -46,7 +46,7 @@ const UNDOABLE = new Set(["owner_done", "owner_not_needed"]);
 const json = (body: unknown, status = 200) => Response.json(body, { status, headers: { "cache-control": "no-store" } });
 const notFound = () => json({ error: "not_found" }, 404);
 
-async function readBody(req: Request): Promise<Record<string, unknown> | null> {
+export async function readBody(req: Request): Promise<Record<string, unknown> | null> {
   const read = await readBodyWithCap(req, MAX_BODY);
   if (!read.ok) return null;
   try {
@@ -55,6 +55,27 @@ async function readBody(req: Request): Promise<Record<string, unknown> | null> {
   } catch {
     return null;
   }
+}
+
+export interface Asked { action: LoopAction; back: BackOn | null; /** An Undo's (applyLoopAction). */ answer?: string | null }
+
+/** What a button asks for: `{action, days?, answer?}` as the item page and the page of promises send it, or the error to answer. */
+export function askedAction(body: Record<string, unknown> | null): Asked | { error: string } {
+  if (body === null || typeof body.action !== "string" || !ACTIONS.has(body.action)) return { error: "send {\"action\": \"done\" | \"not_needed\" | \"later\" | \"reopen\"}" };
+  const action = body.action as LoopAction;
+  // Without the answer it was offered for, an Undo takes nothing back and hears how the item stands.
+  if (action === "reopen") return { action, back: null, answer: typeof body.answer === "string" && isInstant(body.answer) ? body.answer : null };
+  if (action !== "later") return { action, back: null };
+  const now = new Date();
+  const back = Number.isSafeInteger(body.days) && Math.abs(body.days as number) <= SNOOZE_MAX_DAYS
+    ? backOn(addDays(localDay(now), body.days as number), now) : null;
+  return back === null ? { error: `later needs "days", 1 to ${SNOOZE_MAX_DAYS}` } : { action, back };
+}
+
+/** Do it, in the person's write scope as it is now. */
+export async function takeAction(engine: Engine, actor: Actor, asked: Asked, id: number): Promise<"changed" | "already" | "refused"> {
+  const r = await applyLoopAction(engine, actor, asked.action, [id], asked.back?.at ?? null, { answer: asked.answer });
+  return r.changed.length > 0 ? "changed" : r.already.length > 0 ? "already" : "refused";
 }
 
 /** One item as the page shows it: what it is and whether this person may change it now. */
@@ -70,6 +91,7 @@ function itemJson(n: number, loop: OpenLoopRow, canChange: boolean, backOnDay: s
     status: loop.status,
     can_change: canChange,
     postponed_until: backOnDay,
+    answer: loop.answered_at,
     can_undo: canChange && (isPostponed(loop) || (loop.status !== "open" && UNDOABLE.has(loop.closed_by ?? ""))),
     ...(sourceUrl !== undefined ? { source_url: sourceUrl } : {}),
   };
@@ -85,27 +107,12 @@ async function handleDigestItem(req: Request, sub: string, engine: Engine): Prom
   if (found === null || found.recipient !== OPERATOR_RECIPIENT) return notFound();
   const actor = await actorFor(engine, null);
   if (actor === null) return json({ error: "not_allowed" }, 403);
-  let action: LoopAction | null = null;
-  let back: BackOn | null = null;
-  if (req.method === "POST") {
-    const body = await readBody(req);
-    if (body === null || typeof body.action !== "string" || !ACTIONS.has(body.action)) return json({ error: "send {\"action\": \"done\" | \"not_needed\" | \"later\" | \"reopen\"}" }, 400);
-    action = body.action as LoopAction;
-    if (action === "later") {
-      const now = new Date();
-      back = Number.isSafeInteger(body.days) && Math.abs(body.days as number) <= SNOOZE_MAX_DAYS
-        ? backOn(addDays(localDay(now), body.days as number), now) : null;
-      if (back === null) return json({ error: `later needs "days", 1 to ${SNOOZE_MAX_DAYS}` }, 400);
-    }
-  }
+  const asked = req.method === "POST" ? askedAction(await readBody(req)) : null;
+  if (asked !== null && "error" in asked) return json({ error: asked.error }, 400);
   const readable = async () => (await digestItems(engine, actor, [found.loopId]))[0]?.loop ?? null;
   const writable = async () => (await runWithIsolation(actor.access.isolation, actor.access.folder, () => loopsById(engine, actor.writeScope, [found.loopId]))).length > 0;
   if ((await readable()) === null) return notFound();
-  let result: "changed" | "already" | "refused" | null = null;
-  if (action !== null) {
-    const r = await applyLoopAction(engine, actor, action, [found.loopId], back?.at ?? null);
-    result = r.changed.length > 0 ? "changed" : r.already.length > 0 ? "already" : "refused";
-  }
+  const result = asked === null ? null : await takeAction(engine, actor, asked, found.loopId);
   const loop = await readable();
   if (loop === null) return notFound();
   // The mail, chat or meeting it came from, when it lies in the owner's own account.

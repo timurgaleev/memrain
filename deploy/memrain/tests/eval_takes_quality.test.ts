@@ -13,11 +13,13 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { trackedInvoke } from "../src/core/budget.ts";
+import { brainDaySpendUsd, setSpendLedgerEngine, trackedInvoke, worstCaseUsd } from "../src/core/budget.ts";
 import { loadConfig } from "../src/core/config.ts";
 import { Storage } from "../src/core/storage.ts";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import {
+  JUDGE_MAX_TOKENS,
+  JUDGE_SYSTEM,
   judgePrompt,
   parseScores,
   runTakesQuality,
@@ -26,6 +28,10 @@ import {
 } from "../src/eval/takes-quality.ts";
 import { runEvalTakesQuality } from "../src/commands/eval-takes-quality.ts";
 import { RunLocked, type LmeBedrock } from "../src/eval/longmemeval/harness.ts";
+import { bedrockBoundary } from "../src/eval/longmemeval/bedrock.ts";
+import { callSonnet } from "../src/core/llm/sonnet.ts";
+import { DEFAULT_HAIKU_MODEL } from "../src/core/llm/haiku.ts";
+import { stubLedger } from "./helpers/stub-ledger.ts";
 
 const GOOD = JSON.stringify({ accuracy: 8, attribution: 9, weight_calibration: 7, kind_classification: 8, signal_density: 7 });
 
@@ -95,6 +101,64 @@ describe("runTakesQuality", () => {
     expect(again.summary.interrupted).toEqual(["k1"]);
     expect(again.summary.scored).toBe(1);
   });
+
+  it("charges nothing for a call refused before it was sent, and judges the take on the next run", async () => {
+    // Value: protects=a refusal by the owner's limit does not use up the run's cap or lose the take;
+    // fails_when=every failure is charged as sent
+    setSpendLedgerEngine(null);
+    const refused: Pick<LmeBedrock, "converse"> = {
+      converse: ({ modelId }) => trackedInvoke({ operation: "takes-quality", model: modelId, worstCase: { input: "x", maxOutputTokens: 40 } }, async () => { throw new Error("sent"); }),
+    };
+    const r = await runTakesQuality({ takes: [take(1)], outDir: out, maxUsd: 1, judge: refused });
+    expect(r.outcome).toBe("refused");
+    expect(r.summary.spent_usd).toBe(0);
+    const again = await runTakesQuality({ takes: [take(1)], outDir: out, maxUsd: 1, judge: fakeJudge() });
+    expect(again.summary.scored).toBe(1);
+  });
+
+  // Value: protects=an eval's own cap counts a call as the owner's ledger does; fails_when=an answer that leaves out its
+  // output count is settled at the count it named, or the run holds less for a call than the wallet does.
+  it("keeps the whole reservation for an answer with half its usage, priced as the wallet prices it", async () => {
+    setSpendLedgerEngine(stubLedger());
+    try {
+      const client = { send: async () => ({ output: { message: { content: [{ text: GOOD }] } }, usage: { inputTokens: 10 } }) };
+      const judge = bedrockBoundary({ converse: (input, opts) => callSonnet(input, { ...opts, client: client as never }) }, "takes-quality");
+      const r = await runTakesQuality({ takes: [take(1)], outDir: out, maxUsd: 1, judge });
+      const wallet = worstCaseUsd({ operation: "takes-quality", model: DEFAULT_HAIKU_MODEL,
+        worstCase: { input: judgePrompt(take(1)), cachedInput: JUDGE_SYSTEM, maxOutputTokens: JUDGE_MAX_TOKENS } })!;
+      expect(r.summary.spent_usd).toBeCloseTo(wallet, 10);
+    } finally {
+      setSpendLedgerEngine(null);
+    }
+  });
+
+  // Value: protects=an eval's report names the amount the owner's ledger was charged; fails_when=the eval prices the
+  // answer again without its cached input, or charges a call the provider turned away.
+  it("counts exactly what the owner's ledger counted, and nothing for a call the provider turned away", async () => {
+    process.env.MEMRAIN_PRICING_OVERRIDES = JSON.stringify({ haiku: { input: 1, output: 5, long: { threshold: 100, input: 5, output: 25 } } });
+    const storage = new Storage({ dbPath: join(out, "db") });
+    try {
+      await storage.init();
+      const with_ = (send: () => Promise<unknown>) => bedrockBoundary({
+        converse: (input, opts) => callSonnet(input, { ...opts, client: { send } as never }),
+      }, "takes-quality");
+      const turnedAway = with_(async () => { throw Object.assign(new Error("not allowed"), { name: "AccessDeniedException", $metadata: { httpStatusCode: 403 } }); });
+      const first = await runTakesQuality({ takes: [take(1)], outDir: out, maxUsd: 1, judge: turnedAway });
+      expect(first.outcome).toBe("refused");
+      expect(first.summary.spent_usd).toBe(0);
+
+      const answers = with_(async () => ({ output: { message: { content: [{ text: GOOD }] } }, usage: { inputTokens: 50, cacheReadInputTokens: 120, outputTokens: 20 } }));
+      const r = await runTakesQuality({ takes: [take(1)], outDir: out, maxUsd: 1, judge: answers });
+      expect(r.summary.scored).toBe(1);
+      const booked = await brainDaySpendUsd(storage.engine());
+      expect(booked).toBeGreaterThan(0);
+      expect(r.summary.spent_usd).toBeCloseTo(booked, 6);
+    } finally {
+      delete process.env.MEMRAIN_PRICING_OVERRIDES;
+      await storage.close();
+      setSpendLedgerEngine(null);
+    }
+  }, 60_000);
 
   it("refuses a run directory another live process holds, sending nothing", async () => {
     // Value: protects=two runs on one --out cannot each spend up to the cap; fails_when=the run opens the ledger

@@ -32,8 +32,8 @@ The values below live as CSS custom properties at the top of
 
 ## Navigation
 
-Eleven sidebar items (`src/lib/nav.ts`) under two headings. **Mine**: Home, Ask,
-Library, To review, My settings. **This server**: Connected accounts, Apps, Who can
+Twelve sidebar items (`src/lib/nav.ts`) under two headings. **Mine**: Home, Promises,
+Ask, Library, To review, My settings. **This server**: Connected accounts, Apps, Who can
 read what, Features, Spend, System. Glossary and Sign out sit at the foot. An item with
 several pages shows them as tab links above the page title; each tab is its own
 hash route, so old links keep working. System has many, so its tabs stand in three
@@ -42,7 +42,8 @@ Section list.
 
 - Page-level tabs are **links** (`nav.subnav`, `aria-current="page"`).
 - In-page tabs that switch a panel without changing the page use the `Tabs`
-  component (ARIA tablist), below the title and its intro.
+  component (ARIA tablist), below the title and its intro. Tabs that split a whole page (`page`) stand above
+  the title like the links, and on a phone are the same "Section" picker.
 - The frame is `AppShell`: a sidebar on a desktop, a menu button on a phone.
 
 ## Type
@@ -98,14 +99,15 @@ cover the common cases.
 - **List filter** (`useListFilter`): search and "show more" for any list that can
   pass a screen; the server pages lists that can pass a few hundred.
 - **Lines** (`.line-list`): name, one muted line under it, one action on the right.
-- **Phone tables** (`.stack-table`): each row becomes a card at 768px. The first
+- **Tables that become cards** (`.stack-table`): below 1100px, where a table beside
+  the menu would push its last columns off the screen, each row becomes a card. The first
   cell is `th scope="row"`; every other cell carries `data-label`.
 - **Waiting items** (`DecisionQueue`): a yes or no per item, or for several ticked
   ones after one confirm. The careful answer is the first button. A failure is
   named with its reason.
 - **Settings as sentences** (`InlineSetting`): a setting that belongs to a page sits
   there as "Delete mail pages after 90 days". Settings keeps the full list.
-- **Where a value comes from** has one label, "Set on the server", with the
+- **Where a value comes from** has one label, "Fixed by the server; cannot be changed here", with the
   variable name behind its (i).
 - **Work names** (`workName`): a job, a cost row or a request is shown by its plain
   name; the raw name sits behind the title or an (i).
@@ -126,8 +128,9 @@ named colour pair is the logo mask's `white` and `black`, which a mask needs.
 - No hex colour in any `.tsx` file.
 - Fewer than 20 inline `style={...}` in `src/`, all computed.
   `tests/admin_design_tokens.test.ts` holds these three.
-- The UI checks (`bun run test:ui`) load every page; the main ones also assert
-  that a 375px phone needs no sideways scroll. `UI_SHOTS=<dir>` keeps a desktop
+- The UI checks (`bun run test:ui`) load every page; the tour of the menu asserts
+  at 1280, 820 and 375px that nothing scrolls sideways, is hidden past an edge or
+  stands off the line of its row. `UI_SHOTS=<dir>` keeps a desktop
   and a phone screenshot of each tour page.
 
 ## Not here

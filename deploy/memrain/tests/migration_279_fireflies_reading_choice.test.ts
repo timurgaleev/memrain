@@ -7,6 +7,7 @@
  */
 import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import { storageEngines } from "./helpers/storage-engines.ts";
+import { runApplyMigrations } from "../src/commands/apply-migrations.ts";
 import { revertMigration, runMigrations } from "../src/core/migrate.ts";
 import { migrationIdsFrom, revertLaterThan } from "./helpers/migrations.ts";
 
@@ -37,8 +38,16 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await revertLaterThan(e, 279);
       // The brain has its own Fireflies switch: the release before would read both on the other one, so going back waits.
       await e.query(`INSERT INTO runtime_config (key, value) VALUES ('MEMRAIN_LOOPS_EXTRACT_FIREFLIES', '0')`);
-      await expect(revertMigration(e, 279)).rejects.toThrow("to its default first");
+      await expect(revertMigration(e, 279)).rejects.toThrow("only then clear MEMRAIN_LOOPS_EXTRACT_FIREFLIES");
       await e.query(`DELETE FROM runtime_config WHERE key = 'MEMRAIN_LOOPS_EXTRACT_FIREFLIES'`);
+      // The database cannot see a switch set in the environment, so the command looks there.
+      for (const key of ["MEMRAIN_LOOPS_EXTRACT_FIREFLIES", "MEMEX_LOOPS_EXTRACT_FIREFLIES"]) {
+        process.env[key] = "0";
+        try {
+          await expect(runApplyMigrations({ down: 279, yes: true, storage: db.storage })).rejects.toThrow(/either is off, set MEMRAIN_LOOPS_EXTRACT_MEETINGS to 0.*only then clear/s);
+        } finally { delete process.env[key]; }
+      }
+      expect((await e.query(`SELECT 1 FROM migrations WHERE id = 279`)).rows).toHaveLength(1);
       await revertMigration(e, 279);
       expect([await kinds(), await stored()]).toEqual([{ ...after, "member:on": ["mail", "meeting"], "member:teams": ["mail"], "member:fireflies": ["mail"] }, MEETINGS]);
       await runMigrations(e);

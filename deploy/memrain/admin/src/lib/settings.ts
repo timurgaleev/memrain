@@ -43,7 +43,7 @@ export interface SettingView {
 }
 
 /** Said on every page that edits settings while the server ignores the saved ones. */
-export const SETTINGS_OFF = "The server is set to ignore everything saved in this panel, so a change made here has no effect. Whoever runs the server can turn that off.";
+export const SETTINGS_OFF = "The server is set to ignore everything saved in this panel, so a change made here has no effect. You can turn that off on the server.";
 
 /** One change sent to POST /admin/api/settings. */
 export interface SettingChangeBody {
@@ -146,6 +146,16 @@ export function stateText(s: SettingView): { text: string; tone: StateTone } {
 
 const FIXED = "Fixed by the server; cannot be changed here";
 
+/** What a refused entry leaves: the saved value, which goes on counting, or both when it `waits` for a restart (`afterRestart`). */
+export const unchanged = (now: string, waits: string | null = null): string =>
+  waits !== null ? `Nothing was changed. ${waits}` : `Nothing was changed${now === "" ? "" : `: it is still ${now}`}.`;
+
+/** The number in use and the one a restart brings, when a saved one waits for it. */
+export function afterRestart(s: SettingView, next: string, shown: (v: string) => string = (v) => v): string | null {
+  const now = s.value ?? defaultText(s.default);
+  return s.pendingRestart && next !== "" && now !== next ? `${now === "" ? "Not set" : shown(now)} now. ${shown(next)} after restart.` : null;
+}
+
 /** Where a value comes from, in the owner's words; the same words on every page that shows a setting. */
 export function originLabel(s: SettingView): string {
   switch (s.lockReason) {
@@ -239,13 +249,24 @@ const PLAIN: Record<string, string> = {
   "Notifications retention days": "Keep closed notifications for (days)",
 };
 
-export function filterSettings(list: readonly SettingView[], filter: SettingsFilter, query: string): SettingView[] {
+/** The key a search is for when it is a whole one, as an "Advanced" link writes it; the start of a key ends in "_". */
+export function wholeKey(query: string): string | null {
+  const q = query.trim().toUpperCase();
+  return /^MEMRAIN_[A-Z0-9_]*[A-Z0-9]$/.test(q) ? q : null;
+}
+
+/** `linked`: the search a link opened the page with. It names one setting, so a key this version lacks finds nothing, not its neighbours. */
+export function filterSettings(list: readonly SettingView[], filter: SettingsFilter, query: string, linked = ""): SettingView[] {
   const q = query.trim().toLowerCase();
+  const key = wholeKey(query);
+  const exact = key !== null && (query === linked || list.some((s) => s.key === key));
   return list.filter((s) => {
     if (s.class === "dead") return false;
     if (filter === "changed" && s.origin !== "db" && s.origin !== "env") return false;
     if (filter === "locked" && !s.locked) return false;
     if (filter === "pending" && !s.pendingRestart) return false;
+    // A key is looked up as a key: the help of another setting may name it too.
+    if (key !== null) return exact ? s.key === key : s.key.startsWith(key);
     return q === "" || `${s.label}\n${plainLabel(s.label)}\n${s.key}\n${s.doc}`.toLowerCase().includes(q);
   });
 }

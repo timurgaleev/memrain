@@ -61,6 +61,36 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     await expect(planVersionPrune(e, { keep: 0 })).rejects.toThrow("--keep");
   });
 
+  it("keeps the version the capture sent last left on a page", async () => {
+    try {
+      await e.query(`UPDATE page_versions SET capture_accepted_at = '2026-01-02T03:04:05Z', capture_id = 'ingest:' || version_n WHERE slug = 'notes/a' AND version_n <= 2`);
+      expect((await planVersionPrune(e, { keep: 2 })).rows.map((r) => `${r.slug}#${r.version_n}`)).toEqual(["notes/a#1", "notes/a#3", "notes/b#2"]);
+    } finally {
+      await e.query(`UPDATE page_versions SET capture_accepted_at = NULL, capture_id = NULL`);
+    }
+  });
+
+  // Value: protects=what the last import of an earlier release stored, by which an edit is told; fails_when=an import that does not say
+  // whether its text is whole counts as whole; why_new=only an import that said "cut" was kept.
+  it("keeps the last import unless it said that its text is whole", async () => {
+    for (const [name, truth] of [["silent", {}], ["empty", { truncated: null }], ["cut", { truncated: true }], ["whole", { truncated: false }]] as const) {
+      const slug = `files/${name}`;
+      await putPage(db.storage, { slug, markdown_body: "first import", written_by: "folder:docs", compiled_truth: truth });
+      await putPage(db.storage, { slug, markdown_body: "last import", written_by: "folder:docs", compiled_truth: truth });
+      await renamePage(db.storage, slug, `${slug}-moved`, { source_id: "default", written_by: "folder:docs" });
+      await putPage(db.storage, { slug: `${slug}-moved`, markdown_body: "edited" });
+    }
+    try {
+      const plan = await planVersionPrune(e, { keep: 1 });
+      const pruned = (name: string) => plan.rows.filter((r) => r.slug === `files/${name}-moved`).map((r) => r.version_n);
+      for (const name of ["silent", "empty", "cut"]) expect([name, pruned(name)]).toEqual([name, [1]]);
+      expect(pruned("whole")).toEqual([1, 2]);
+    } finally {
+      await e.query(`DELETE FROM pages WHERE slug LIKE 'files/%'`);
+      await e.query(`DELETE FROM page_versions WHERE slug LIKE 'files/%'`);
+    }
+  });
+
   it("refuses a plan over the per-apply ceiling, in the preview and the apply", async () => {
     const saved = { ...PRUNE_LIMITS };
     try {

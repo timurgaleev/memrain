@@ -30,11 +30,12 @@ import { hitProvenance, type SearchProvenance } from "./hit-provenance.ts";
 import { withSearchSlot } from "../pool-budget.ts";
 import type { Storage } from "../storage.ts";
 import { isOperationError } from "../operation-error.ts";
+import { isBudgetRefusal, isDailyCapRefusal } from "../budget.ts";
 import type { PageKind } from "../meetings.ts";
 import type { SourceKind } from "../sources.ts";
 import { embedText } from "../embedding.ts";
 import { isStatementTimeoutError } from "../retry.ts";
-import { DEGRADED_REASONS } from "./search-meta.ts";
+import { DEGRADED_REASONS, spendReason } from "./search-meta.ts";
 import { vectorSearch } from "./vector.ts";
 import { keywordSearch, keywordSearchAliasRequired, keywordSearchRelaxed, keywordSearchScored, keywordIdentifierSearch, keywordAddressSearch } from "./keyword.ts";
 import { resolveDateBoundary, pageFilterClauses, validatePageFilters } from "./filters.ts";
@@ -44,7 +45,7 @@ import { andSourceScope, isNoGrant } from "../source-scope.ts";
 import { meetsMinTrust, type TrustTier } from "../trust-tier.ts";
 import { readTrustTiers } from "../trust-frame.ts";
 import type { ChunkScore } from "./dedup.ts";
-import { classifyIntent, type Intent } from "./intent.ts";
+import { classifyIntent, classifyIntentZeroLlm, type Intent } from "./intent.ts";
 import { keywordOnlyMode } from "../llm/gateway.ts";
 import { exactMatchIndices, rrfWeightsForLists } from "./intent-weights.ts";
 import { classifyQuerySuggestions } from "./query-intent.ts";
@@ -251,6 +252,10 @@ export interface SearchOptions {
   noCache?: boolean;
   /** Leave this call out of the per-day search telemetry rollup. */
   noTelemetry?: boolean;
+  /** A measurement: throw when the daily limit refuses any paid step, instead of scoring a search without it. */
+  refuseOverLimit?: boolean;
+  /** An earlier search of the same request was refused a paid step: this one goes by words and sends none. */
+  paidOff?: boolean;
   /**
    * Inline exclusions parsed from the caller's query (query-operators.ts). The
    * query passed alongside must already be the positive part (`cleanQuery`).
@@ -1058,7 +1063,27 @@ async function hybridSearchUnbounded(
   const cacheState: SearchCacheState = !cacheEnabled ? "off" : cacheErrored ? "error" : "miss";
 
   // 1. Intent (cheap heuristic + Claude Haiku). Allow override for tests.
-  const intent = opts.intent ?? (await classifyIntent(trimmed));
+  const degraded: DegradedReason[] = [];
+  // The brain's own limit or ledger refused a paid step: the search goes on by words, which cost nothing, and tries
+  // no other paid step. A client's own cap is that client's contract and still refuses the call.
+  let paidOff = opts.paidOff === true;
+  const byWordsOnly = (error: unknown): boolean => {
+    if (opts.refuseOverLimit || !isDailyCapRefusal(error)) return false;
+    paidOff = true;
+    degraded.push(spendReason(error));
+    return true;
+  };
+  /** The same for a step after the meaning part ran: the matches stand, and only what this step adds is missing. */
+  const withoutStep = (error: unknown): void => {
+    if (!isBudgetRefusal(error)) return;
+    if (byWordsOnly(error)) degraded.push("paid_step_skipped");
+    else if (isOperationError(error)) throw error;
+    else paidOff = true;
+  };
+  const intent = opts.intent ?? (paidOff ? classifyIntentZeroLlm(trimmed) : await classifyIntent(trimmed).catch((error) => {
+    if (!byWordsOnly(error)) throw error;
+    return classifyIntentZeroLlm(trimmed);
+  }));
 
   // 2. Embed + parallel retrieval. Keyword needs the original query;
   //    expansion produces additional keyword passes. `embedQuery` is an
@@ -1070,10 +1095,10 @@ async function hybridSearchUnbounded(
   //    error) the vector arm is dropped and we fall back to keyword-only —
   //    embedding failure is non-fatal.
   let queryVector: number[] | null = null;
-  const degraded: DegradedReason[] = [];
   const failArm = (error: unknown, arm: "keyword" | "vector" | "title" | "expansion" | "identifier" | "fill"): void => {
     opts.signal?.throwIfAborted();
-    if (isOperationError(error) && error.code === "budget_exhausted") throw error;
+    if (arm === "expansion") withoutStep(error);
+    else if (isOperationError(error) && error.code === "budget_exhausted") throw error;
     const reason = arm === "identifier" || arm === "fill" ? "keyword_candidates_incomplete" : arm === "keyword"
       ? isStatementTimeoutError(error) ? "keyword_timeout" : "keyword_arm_failed"
       : arm === "expansion" ? "expansion_failed" : `${arm}_arm_failed` as DegradedReason;
@@ -1150,19 +1175,17 @@ async function hybridSearchUnbounded(
   try {
     opts.signal?.throwIfAborted();
     // Keyword-only mode has no vector arm to degrade: `vectorEnabled: false` says so.
-    queryVector = keywordOnlyMode() ? null : opts.embedQuery
+    queryVector = keywordOnlyMode() || paidOff ? null : opts.embedQuery
       ? await raceEmbedderAgainstDeadline(opts.embedQuery, trimmed, dl)
       : await cachedQueryVector(opts.embeddingModel ?? EMBED_MODEL, trimmed, () => embedQueryBounded(trimmed, { embeddingModel: opts.embeddingModel }, dl));
   } catch (e) {
-    // A budget refusal is the operator's policy, not a flaky embedder: degrade
-    // quietly on any embed failure EXCEPT that one, which must reach the caller
-    // instead of looking like an empty brain.
-    if ((isOperationError(e) && e.code === "budget_exhausted") || opts.signal?.aborted) {
+    queryVector = null; // keyword-only fallback
+    // A client's own cap must reach the caller instead of looking like an empty brain.
+    if (opts.signal?.aborted || (isOperationError(e) && e.code === "budget_exhausted" && !byWordsOnly(e))) {
       await lexical;
       throw e;
     }
-    queryVector = null; // keyword-only fallback
-    degraded.push(isEmbedTimeout(e, deadline) ? "embed_timeout" : "vector_arm_failed");
+    if (!paidOff) degraded.push(isEmbedTimeout(e, deadline) ? "embed_timeout" : "vector_arm_failed");
   }
 
   // 1b. Semantic query cache (opt-in, default OFF). On an exact-match miss, try
@@ -1230,7 +1253,7 @@ async function hybridSearchUnbounded(
   const lists: string[][] = [vectorIds, primaryKeywordIds];
   // Arm name per list, for the page-fusion vote attribution in explain.
   const listArms: string[] = ["vector", "keyword"];
-  if (intent !== "exact" && expansionEnabled) {
+  if (intent !== "exact" && expansionEnabled && !paidOff) {
     const variants = await (opts.expandQueryFn ?? expandQuery)(trimmed, { max: 3 })
       .catch(error => { failArm(error, "expansion"); return []; });
     if (variants.length > 0) {
@@ -1379,6 +1402,7 @@ async function hybridSearchUnbounded(
       !hasFilters &&
       !structural &&
       expansionEnabled &&
+      !paidOff &&
       intent === "exact";
     if (canBroaden) {
       return await hybridSearch(storage, query, {
@@ -1552,9 +1576,10 @@ async function hybridSearchUnbounded(
     graphFloorRatio,
     graphSignalsOn,
     backlinkBoostOn,
-    rerankWanted,
+    rerankWanted: rerankWanted && !paidOff,
     explainAcc,
     ...(rerankWanted ? { rerankGate: gateArms } : {}),
+    onPaidRefusal: withoutStep,
     onRerank: (outcome) => {
       rerankOutcome = outcome;
       if (outcome.outcome === "failed") degraded.push("rerank_skipped");
@@ -1609,10 +1634,11 @@ async function hybridSearchUnbounded(
   //     trimmed out. Self-gates (returns input unchanged unless the flag/seam is
   //     set); fail-open on any error or budget skip. Distinct from the Haiku
   //     two-pass rerank above.
-  if (graphRerankOn) {
+  if (graphRerankOn && !paidOff) {
     organic = await graphRerank(trimmed, organic, {
       storage,
       ...(opts.sourceIds ? { sourceIds: [...opts.sourceIds] } : {}),
+      onRefusal: (error) => { degraded.push("rerank_skipped"); withoutStep(error); },
     });
     trace?.observe("graph-rerank", organic.map((h) => h.chunkId));
   }

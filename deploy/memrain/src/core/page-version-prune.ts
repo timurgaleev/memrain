@@ -33,6 +33,12 @@
  *     written anew on a deleted name, the deletion and the version after it; and
  *     the newest version with a facts table and with a takes table, whose rows
  *     stay live when a later body has none. At most four versions a page;
+ *   - the text the last file import stored, unless it said that this was the whole file (core/cut-text.ts): what somebody
+ *     wrote on the page since is told by it;
+ *   - the version marked by the capture sent last (core/capture-order.ts): one sent before it must not write any more;
+ *   - every version of a page a capture waits or runs for: it steps over newer versions only when it sees who made each.
+ *     The job queue ends such a wait (MEMRAIN_JOB_WAITING_TTL_HOURS), the other pages are pruned meanwhile, and
+ *     `left_out` says how many pages this concerns;
  *   - every version of an atom page (its lineage is read from them) and of a
  *     soft-deleted page (restoring the page needs them);
  *   - a member's version in a meeting source, which no insert may write back.
@@ -41,8 +47,11 @@ import { createHash } from "node:crypto";
 import { closeSync, createReadStream, fsyncSync, openSync, readFileSync, statSync, writeSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { dirname, resolve } from "node:path";
+import { captureAddress } from "./capture-order.ts";
 import type { Engine } from "./engine/interface.ts";
+import { importedTextSql } from "./cut-text.ts";
 import { hasTableSql, PAGE_STARTS } from "./fence-guard.ts";
+import { INGEST_CAPTURE_JOB_KIND } from "./jobs/kinds.ts";
 import { keyMarkers } from "./secret-marker-key.ts";
 import { guardSecrets, guardSecretsDeep, type SecretFinding } from "./secret-scan.ts";
 
@@ -64,12 +73,25 @@ export interface VersionPrunePage {
   bytes: number;
 }
 
+/** Pages the rule would touch, left out because captures wait or run for them. */
+export interface VersionPruneLeftOut {
+  pages: number;
+  jobs: number;
+  oldest_job: string;
+  oldest_at: string;
+  /** The commands that show these jobs (the newest 500), the oldest one, and end one. */
+  list: string;
+  show: string;
+  cancel: string;
+}
+
 export interface VersionPrunePlan {
   plan_hash: string;
   rule: { keep: number | null; before: string | null };
   totals: { pages: number; versions: number; bytes: number };
   /** The pages with the most bytes to remove, largest first. */
   pages: VersionPrunePage[];
+  left_out: VersionPruneLeftOut | null;
   rows: Array<{ slug: string; version_n: number; hash_new: string; written_at: string; row_md5: string; bytes: number }>;
 }
 
@@ -92,7 +114,7 @@ function checkRule(rule: VersionPruneRule): { keep: number | null; before: strin
 /** What a prune under `rule` would delete; changes nothing. */
 export async function planVersionPrune(engine: Engine, rule: VersionPruneRule): Promise<VersionPrunePlan> {
   const checked = checkRule(rule);
-  const { rows } = await engine.query<{ slug: string; version_n: number; hash_new: string; written_at: string; row_md5: string; bytes: string | number; export_bytes: string | number }>(
+  const found = await engine.query<{ slug: string; version_n: number; hash_new: string; written_at: string; row_md5: string; bytes: string | number; export_bytes: string | number }>(
     // scope: operator-only the owner's prune preview counts versions over the whole brain
     `WITH starts AS (${PAGE_STARTS} GROUP BY d.slug), v AS (
        SELECT v.slug, v.version_n, v.hash_new, v.source_id, v.written_at, v.written_by_principal, md5(j.text) AS row_md5,
@@ -103,7 +125,11 @@ export async function planVersionPrune(engine: Engine, rule: VersionPruneRule): 
                 OR (${hasTableSql("facts", "v.body_snapshot")}
                     AND row_number() OVER (PARTITION BY v.slug, ${hasTableSql("facts", "v.body_snapshot")} ORDER BY v.version_n DESC) = 1)
                 OR (${hasTableSql("takes", "v.body_snapshot")}
-                    AND row_number() OVER (PARTITION BY v.slug, ${hasTableSql("takes", "v.body_snapshot")} ORDER BY v.version_n DESC) = 1) AS row_proof
+                    AND row_number() OVER (PARTITION BY v.slug, ${hasTableSql("takes", "v.body_snapshot")} ORDER BY v.version_n DESC) = 1)
+                OR (${importedTextSql("v")} AND v.compiled_truth_snapshot->>'truncated' IS DISTINCT FROM 'false'
+                    AND row_number() OVER (PARTITION BY v.slug, ${importedTextSql("v")} ORDER BY v.version_n DESC) = 1)
+                OR (v.capture_accepted_at IS NOT NULL
+                    AND row_number() OVER (PARTITION BY v.slug ORDER BY v.capture_accepted_at DESC NULLS LAST, v.capture_id COLLATE "C" DESC, v.version_n DESC) = 1) AS row_proof
          FROM page_versions v JOIN pages p ON p.slug = v.slug LEFT JOIN starts st ON st.slug = v.slug CROSS JOIN LATERAL (SELECT to_jsonb(v)::text AS text) j
         WHERE p.deleted_at IS NULL AND p.type <> 'atom')
      SELECT slug, version_n, hash_new, written_at::text AS written_at, row_md5, bytes, export_bytes FROM v
@@ -114,6 +140,22 @@ export async function planVersionPrune(engine: Engine, rule: VersionPruneRule): 
       ORDER BY slug COLLATE "C", version_n`,
     [checked.keep, checked.before],
   );
+  // Read after the versions: a capture accepted since then steps over none of those found.
+  const waiting = (await engine.query<{ id: string; payload: Record<string, unknown>; at: string }>(
+    `SELECT id, payload #- '{event,content}' AS payload, COALESCE((progress->>'accepted_at')::timestamptz, created_at)::text AS at
+       FROM jobs WHERE kind = '${INGEST_CAPTURE_JOB_KIND}' AND status IN ('pending', 'running')
+      ORDER BY COALESCE((progress->>'accepted_at')::timestamptz, created_at), id`,
+  )).rows.flatMap((j) => {
+    try {
+      return [{ id: j.id, at: j.at, slug: captureAddress(j.payload) }];
+    } catch {
+      return []; // A payload the worker refuses too: it will write no page.
+    }
+  });
+  const waitedFor = new Set(waiting.map((w) => w.slug));
+  const rows = found.rows.filter((r) => !waitedFor.has(r.slug));
+  const leftOut = new Set(found.rows.filter((r) => waitedFor.has(r.slug)).map((r) => r.slug));
+  const keeping = waiting.filter((w) => leftOut.has(w.slug));
   const planned = rows.map((r) => ({ slug: r.slug, version_n: Number(r.version_n), hash_new: r.hash_new, written_at: r.written_at, row_md5: r.row_md5, bytes: Number(r.bytes) }));
   const bytes = planned.reduce((n, r) => n + r.bytes, 0);
   // The ceiling counts each version as the export writes it: every column, JSON-escaped.
@@ -136,6 +178,11 @@ export async function planVersionPrune(engine: Engine, rule: VersionPruneRule): 
     rule: checked,
     totals: { pages: byPage.size, versions: planned.length, bytes },
     pages: [...byPage.values()].sort((a, b) => b.bytes - a.bytes || (a.slug < b.slug ? -1 : 1)).slice(0, SAMPLE_PAGES),
+    left_out: keeping.length === 0 ? null : {
+      pages: leftOut.size, jobs: keeping.length, oldest_job: keeping[0]!.id, oldest_at: keeping[0]!.at,
+      list: `memrain jobs list --kind ${INGEST_CAPTURE_JOB_KIND} --status pending,running --limit 500`,
+      show: `memrain jobs show ${keeping[0]!.id}`, cancel: "memrain jobs cancel <id>",
+    },
     rows: planned,
   };
 }

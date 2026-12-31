@@ -101,9 +101,7 @@ export function ClientMembers({ clientId, clientName, tenantMode, sources, onClo
         </div>
       )}
       <Section state={list} isEmpty={(d) => d.enrollments.length === 0}
-        emptyText={tenantMode === "enrollment"
-          ? "No one yet. Make a code below and give it to the person."
-          : "This app has one shared sign-in for everyone who uses it, so there is no list of people."}>
+        emptyText="No one yet. Make a code below and give it to the person.">
         {() => (<>
           {search}
           <div className="table-wrap">

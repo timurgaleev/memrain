@@ -4,10 +4,14 @@
  * only proves which invocations may reach it at all.
  */
 import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runEvalLongMemEval } from "../src/commands/eval-longmemeval.ts";
+import { runSkillify } from "../src/commands/skillify.ts";
+import { setSpendLedgerEngine, trackedInvoke } from "../src/core/budget.ts";
+import { setRuntimeConfig } from "../src/core/runtime-config.ts";
+import { Storage } from "../src/core/storage.ts";
 import type { LmeQuestion } from "../src/eval/longmemeval/dataset.ts";
 import type { LmeBedrock } from "../src/eval/longmemeval/harness.ts";
 
@@ -90,6 +94,62 @@ describe("memrain eval longmemeval", () => {
     const failing = (async () => { throw new TypeError("network down"); }) as unknown as typeof fetch;
     expect(await runEvalLongMemEval({ dryRun: true, cacheDir: cache, fetchFn: failing })).toBe(75);
     expect(existsSync(cache) ? readdirSync(cache) : []).toEqual([]);
+  });
+});
+
+// Value: protects=what an evaluation spends counts in the owner's brain and stops at its daily limit;
+// fails_when=the throwaway database of a question becomes the ledger, or a paid command runs without one.
+describe("where a paid evaluation is counted", () => {
+  const TITAN = "amazon.titan-embed-text-v2:0";
+  const CAP = ["MEMRAIN_DAILY_BUDGET_USD", "MEMEX_DAILY_BUDGET_USD", "MEMRAIN_CONFIG_PATH"];
+  let dir: string;
+  const silent = { log: console.log, error: console.error };
+  const forget = () => { for (const k of CAP) delete process.env[k]; setSpendLedgerEngine(null); };
+  beforeEach(() => {
+    forget();
+    dir = mkdtempSync(join(tmpdir(), "memrain-lme-ledger-"));
+    console.log = console.error = () => {};
+  });
+  afterEach(() => { Object.assign(console, silent); forget(); rmSync(dir, { recursive: true, force: true }); });
+
+  const rows = async (s: Storage) => (await s.engine().query<{ outcome: string; n: number }>(
+    "SELECT outcome, count(*)::int AS n FROM mcp_spend_log GROUP BY outcome")).rows;
+
+  it("books every call in the brain that was open, not in the question's own database", async () => {
+    const brain = new Storage({ dbPath: join(dir, "brain") });
+    await brain.init();
+    let sent = 0;
+    const tracked = <T>(answer: T) => trackedInvoke({ operation: "lme-test", model: TITAN, worstCase: { input: "x", maxOutputTokens: 0 } },
+      async (meter) => { sent++; meter.report({ inputTokens: 1000, outputTokens: 0 }); return answer; });
+    const bedrock: LmeBedrock = {
+      embed: () => tracked({ vector: Array.from({ length: 1024 }).fill(0.01) as number[], inputTokens: 3 }),
+      converse: () => tracked({ text: "yes", inputTokens: 10, outputTokens: 1 }),
+    };
+    expect(await runEvalLongMemEval({ maxUsd: 1, out: join(dir, "run"), bedrock, loadQuestions: async () => ({ questions: [QUESTION], dataset: DATASET }) })).toBe(0);
+    expect(sent).toBeGreaterThan(2);
+    expect(await rows(brain)).toEqual([{ outcome: "ok", n: sent }]);
+    await brain.close();
+  });
+
+  it("holds a paid run and a skill draft to the owner's stored daily limit", async () => {
+    const config = join(dir, "config.json");
+    const database = { type: "pglite", path: join(dir, "owner") };
+    writeFileSync(config, JSON.stringify({ database, embedding: { provider: "bedrock-titan", model: TITAN, region: "eu-west-1" }, storage: {} }));
+    const owner = () => new Storage({ dbPath: database.path });
+    const first = owner();
+    await first.init();
+    await setRuntimeConfig(first.engine(), "MEMRAIN_DAILY_BUDGET_USD", "0");
+    await first.close();
+    forget();
+    process.env.MEMRAIN_CONFIG_PATH = config;
+    // A limit of zero refuses every call before it is sent, so nothing here reaches a model.
+    expect(await runEvalLongMemEval({ maxUsd: 1, out: join(dir, "run"), loadQuestions: async () => ({ questions: [QUESTION], dataset: DATASET }) })).not.toBe(0);
+    await expect(runSkillify({ prompt: "Summarise my week", dryRun: true })).rejects.toThrow(/brain daily budget exhausted/);
+    const after = owner();
+    await after.engine().ready();
+    expect((await rows(after)).map((r) => r.outcome)).toEqual(["refused"]);
+    expect((await rows(after))[0]!.n).toBeGreaterThan(1);
+    await after.close();
   });
 });
 

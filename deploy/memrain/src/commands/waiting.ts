@@ -155,7 +155,7 @@ export async function runWaiting(opts: WaitingCmdOptions): Promise<number> {
     }
     if (sub === "reopen") {
       const reopened = await reopenJudgedLoop(engine, scope, id!, { dryRun: opts.dryRun === true });
-      if (!reopened) return fail(`no loop ${id} closed by the reply judge or from Telegram${opts.sourceId ? ` in ${opts.sourceId}` : ""}`, opts.json);
+      if (!reopened) return fail(`no loop ${id} closed by the reply judge or by you${opts.sourceId ? ` in ${opts.sourceId}` : ""}`, opts.json);
       if (opts.json) console.log(JSON.stringify({ ok: true, ...(opts.dryRun ? { dry_run: true } : {}), loop: reopened }, null, 2));
       else console.log(`${opts.dryRun ? "would reopen" : "reopened"}: #${id}`);
       return 0;

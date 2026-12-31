@@ -60,6 +60,8 @@ export function isSetAsideKind(v: unknown): v is SetAsideKind {
 }
 
 const ADDRESS = /(?<!\s)\s*<[^<>\s@]+@[^<>\s]+>|\b[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+/g;
+/** A stored summary as a person reads it. */
+export const withoutAddresses = (text: string): string => text.replace(ADDRESS, "").replace(/\s+/g, " ").trim();
 
 function toItem(l: OpenLoopRow, operator: boolean): SetAsideItem {
   const kind: SetAsideKind = l.status === "open" ? "later" : (Object.keys(CLOSED_BY) as ClosedKind[]).find((k) => CLOSED_BY[k].includes(l.closed_by ?? "")) ?? "judge";
@@ -68,7 +70,7 @@ function toItem(l: OpenLoopRow, operator: boolean): SetAsideItem {
     id: l.id,
     kind,
     name: parts?.name ?? null,
-    subject: parts?.subject ?? l.summary.replace(ADDRESS, "").trim(),
+    subject: parts?.subject ?? withoutAddresses(l.summary),
     closed_at: l.closed_at,
     back_on: kind === "later" ? l.snoozed_until : null,
     reason: l.closed_by === "llm_resolved" ? SETTLED_REASON : kind === "judge" && (operator || l.closed_by !== "not_reply_needed") ? shownReason(l.reply_check_reason) : null,
@@ -91,37 +93,53 @@ async function visible<T extends OpenLoopRow>(engine: Engine, actor: Actor, rows
   return rows.filter((l) => l.page_slug === null || !closed.has(l.page_slug));
 }
 
+/** Batches one page reads at most: a long run of hidden rows ends in a cursor, not in a long wait. */
+const MAX_BATCHES = 10;
+
 /**
- * One page of the actor's loops closed as `kind`, most recently closed first; the postponed ones, the next back first.
- * shortcut: one page of at most 200 postponed loops; add a cursor when someone postpones more.
+ * At most `limit` rows the actor may see, from `read` batch by batch. The
+ * cursor follows the last row read or shown, so hidden rows neither stop the
+ * paging nor leave a page empty while there is more to show.
  */
+export async function visiblePage<T extends OpenLoopRow & { cursor: string }>(
+  engine: Engine, actor: Actor, limit: number, from: string | null, read: (cursor: string | null, limit: number) => Promise<T[]>,
+): Promise<{ rows: T[]; next: string | null }> {
+  const out: T[] = [];
+  let cursor = from;
+  for (let i = 0; i < MAX_BATCHES && out.length < limit; i++) {
+    const rows = await read(cursor, limit + 1);
+    const batch = rows.slice(0, limit);
+    for (const row of await visible(engine, actor, batch)) {
+      if (out.length === limit) return { rows: out, next: out[limit - 1]!.cursor };
+      out.push(row);
+    }
+    if (rows.length <= limit) return { rows: out, next: null };
+    cursor = batch[limit - 1]!.cursor;
+  }
+  return { rows: out, next: cursor };
+}
+
+/** One page of the actor's loops closed as `kind`, most recently closed first; the postponed ones, the next back first. */
 export async function listSetAside(
   engine: Engine, actor: Actor, kind: SetAsideKind, opts: { cursor?: string | null; limit?: number } = {},
 ): Promise<SetAsidePage> {
   const limit = Math.min(Math.max(Math.trunc(opts.limit ?? SET_ASIDE_PAGE), 1), 100);
+  const excludeDiary = actor.access.remote;
   return runWithIsolation(actor.access.isolation, actor.access.folder, async () => {
-    if (kind === "later") {
-      const rows = await postponedLoops(engine, actor.writeScope, { limit: 200, excludeDiary: actor.access.remote });
-      const items = (await visible(engine, actor, rows)).map((l) => toItem(l, actor.recipient === "operator"));
-      // Days in the reader's own zone: the browser may be in another.
-      const tz = digestTimeZone();
-      return { items: items.map((i) => ({ ...i, back_on: i.back_on === null ? null : localDateTime(new Date(i.back_on), tz).date })), next_cursor: null };
-    }
-    const rows = await closedLoops(engine, actor.writeScope, {
-      closedBy: CLOSED_BY[kind], limit: limit + 1, cursor: opts.cursor ?? null, excludeDiary: actor.access.remote,
-    });
-    const page = rows.slice(0, limit);
-    // The cursor follows the last row read, so a hidden row never stops the paging.
-    return { items: (await visible(engine, actor, page)).map((l) => toItem(l, actor.recipient === "operator")), next_cursor: rows.length > limit ? page[page.length - 1]!.cursor : null };
+    const page = await visiblePage(engine, actor, limit, opts.cursor ?? null, (cursor, n) => (kind === "later"
+      ? postponedLoops(engine, actor.writeScope, { limit: n, cursor, excludeDiary })
+      : closedLoops(engine, actor.writeScope, { closedBy: CLOSED_BY[kind], limit: n, cursor, excludeDiary })));
+    const items = page.rows.map((l) => toItem(l, actor.recipient === "operator"));
+    if (kind !== "later") return { items, next_cursor: page.next };
+    // Days in the reader's own zone: the browser may be in another.
+    const tz = digestTimeZone();
+    return { items: items.map((i) => ({ ...i, back_on: i.back_on === null ? null : localDateTime(new Date(i.back_on), tz).date })), next_cursor: page.next };
   });
 }
 
-/**
- * Put one loop back on the actor's list. `not_found` for a loop they may not
- * see or that was closed some other way, `already_open` when it is open.
- */
-export async function bringBack(engine: Engine, actor: Actor, id: number): Promise<"reopened" | "already_open" | "not_found"> {
-  const seen = await runWithIsolation(actor.access.isolation, actor.access.folder, async () => {
+/** Where a loop stands for the actor: on their list, postponed, or closed some way a reopen undoes; null for any other, and for one they may not see. */
+export async function loopState(engine: Engine, actor: Actor, id: number): Promise<"open" | "postponed" | "closed" | null> {
+  return runWithIsolation(actor.access.isolation, actor.access.folder, async () => {
     const rows = await closedLoops(engine, actor.writeScope, {
       closedBy: Object.values(CLOSED_BY).flat(), limit: 1, ids: [id], excludeDiary: actor.access.remote,
     });
@@ -132,6 +150,14 @@ export async function bringBack(engine: Engine, actor: Actor, id: number): Promi
     const [now] = await loopsById(engine, actor.writeScope, [id]);
     return now?.status === "open" && !isPostponed(now) && (await visible(engine, actor, [now])).length > 0 ? "open" as const : null;
   });
+}
+
+/**
+ * Put one loop back on the actor's list. `not_found` for a loop they may not
+ * see or that was closed some other way, `already_open` when it is open.
+ */
+export async function bringBack(engine: Engine, actor: Actor, id: number): Promise<"reopened" | "already_open" | "not_found"> {
+  const seen = await loopState(engine, actor, id);
   if (seen === null) return "not_found";
   if (seen === "open") return "already_open";
   const r = await applyLoopAction(engine, actor, "reopen", [id]);

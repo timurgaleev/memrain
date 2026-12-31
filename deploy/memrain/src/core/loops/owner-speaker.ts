@@ -62,7 +62,7 @@ export async function storedOwnerSpeaker(engine: Pick<Engine, "query">, sourceId
 export async function storeOwnerSpeaker(engine: Pick<Engine, "query">, sourceId: string, slug: string, hash: string, labels: readonly string[]): Promise<void> {
   await engine.query(
     `INSERT INTO loop_extract_scans (source_id, page_slug, content_hash, outcome, scanned_at, owner_labels, owner_hash)
-     SELECT $1, $2, 'unread', 'empty', 'epoch', $4::text[], $3 FROM pages WHERE slug = $2 AND source_id = $1 AND deleted_at IS NULL
+     SELECT $1, $2, 'unread', 'empty', 'epoch', $4::text[], $3 FROM pages WHERE slug = $2 AND source_id = $1 AND deleted_at IS NULL FOR KEY SHARE
      ON CONFLICT (source_id, page_slug) DO UPDATE SET owner_labels = EXCLUDED.owner_labels, owner_hash = EXCLUDED.owner_hash`,
     [sourceId, slug, hash, [...labels]],
   );

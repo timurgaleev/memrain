@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import type { Page } from "playwright";
 import { automation, scenario } from "./automation-server.ts";
+import { cards } from "./cards-server.ts";
 
 type Check = (name: string, view: string, body: (page: Page) => Promise<void>, opts?: { viewport?: { width: number; height: number }; before?: () => void }) => Promise<void>;
 /** Sets the settings fake: whether a daily limit is set, whether the Features keys are there, and any row by its key. Answers the saves. */
@@ -13,7 +14,7 @@ const REPORT = {
   since: "2026-11-02T12:00:00Z", days: 7, total_usd: 1.5, calls: 12,
   by_model: [{ key: "eu.anthropic.claude-haiku-5-5", calls: 12, usd: 1.5 }], by_operation: [], by_client: [], outcomes: [{ key: "ok", calls: 12, usd: 1.5 }],
   coverage: { unpriced_calls: 0, unpriced_models: [], no_usage_calls: 0, tokens_unrecorded_calls: 0 },
-  today: { brain_usd: 0.2, brain_cap_usd: 3, cycle_usd: 0, cycle_cap_usd: null },
+  today: { brain_usd: 0.2, spent_usd: 0.2, set_aside_usd: 0, brain_cap_usd: 3, cycle_usd: 0, cycle_cap_usd: null },
 };
 const app = (id: string, name: string, over: object = {}) => ({
   auth_type: "oauth", id, name, grant_types: ["authorization_code"], scope: "read write", token_ttl: null, source_id: "default", federated_read: null, redirect_uris: [],
@@ -74,14 +75,43 @@ export async function adminCChecks(check: Check, shots: string, settings: Settin
     await dialog.getByLabel("Name").fill("Claude Code, office Mac");
     await dialog.getByRole("button", { name: "Save" }).click();
     await page.getByRole("rowheader", { name: "Claude Code, office Mac" }).waitFor();
-    assert.deepEqual(posts, [{ name: "laptop", label: "Claude Code, office Mac" }]);
+    assert.deepEqual(posts, [{ name: "laptop", id: "7", label: "Claude Code, office Mac" }]);
     await both(page, "apps-renamed");
+  }, { before: () => automation.reset(scenario()) });
+
+  await check("Apps: of two old keys with one name only the one chosen is revoked, and a refusal reads the list again", "app#agents", async (page) => {
+    let reads = 0;
+    const key = (id: string) => app(id, "twin", { auth_type: "api_key", grant_types: null });
+    await page.route((u) => u.pathname === "/admin/api/agents", (r) => { reads += 1; return r.fulfill({ json: { sources: [], agents: [key("41"), key("42"), { ...key("43"), name: "alone" }, { ...key("44"), name: "alone", status: "revoked" }] } }); });
+    const renames: unknown[] = [];
+    await page.route((u) => u.pathname === "/admin/api/api-keys/rename", (r) => { renames.push(r.request().postDataJSON()); return r.fulfill({ json: { ok: true } }); });
+    const sent: unknown[] = [];
+    await page.route((u) => u.pathname === "/admin/api/api-keys/revoke", (r) => { sent.push(r.request().postDataJSON()); return r.fulfill({ status: 404, json: { error: "not_found", message: "It is no longer there." } }); });
+    await page.reload();
+    // Equal names carry the end of their id, on the row, on its buttons and in the question; a name of its own does not.
+    await page.getByRole("rowheader", { name: "twin (id 41)", exact: true }).waitFor();
+    await page.getByRole("rowheader", { name: "alone", exact: true }).waitFor();
+    await page.getByRole("button", { name: "Manage twin (id 42)", exact: true }).click();
+    await page.getByRole("button", { name: "Rename", exact: true }).click();
+    await page.getByRole("dialog", { name: "Rename twin (id 42)" }).getByLabel("Name").fill("desk");
+    await page.getByRole("dialog").getByRole("button", { name: "Save" }).click();
+    await page.getByRole("dialog").waitFor({ state: "detached" });
+    assert.deepEqual(renames, [{ name: "twin", id: "42", label: "desk" }]);
+    await page.getByRole("button", { name: "Revoke", exact: true }).click();
+    await page.getByRole("dialog", { name: "Revoke twin (id 42)?" }).waitFor();
+    await both(page, "apps-twins");
+    const before = reads;
+    await page.getByRole("dialog").getByRole("button", { name: "Revoke", exact: true }).click();
+    await page.getByRole("alert").getByText("twin (id 42) was not revoked. It is no longer there.").waitFor();
+    assert.deepEqual(sent, [{ name: "twin", id: "42" }]);
+    for (let i = 0; i < 40 && reads === before; i++) await page.waitForTimeout(25);
+    assert.ok(reads > before);
   }, { before: () => automation.reset(scenario()) });
 
   await check("Meetings lists every recording by the day it was held, and one recorder's on request", "app#meetings", async (page) => {
     await page.getByRole("heading", { level: 1, name: "Meetings" }).waitFor();
     await page.getByRole("link", { name: "Weekly planning" }).waitFor();
-    assert.deepEqual(await page.locator(".timeline .badge").allInnerTexts(), ["VoiceNotes", "Teams", "Written by hand"]);
+    assert.deepEqual(await page.locator(".timeline .badge").allInnerTexts(), ["VoiceNotes", "Teams", "Added as a page"]);
     await both(page, "meetings");
     await page.getByLabel("Recorded by").selectOption("VoiceNotes");
     await page.getByRole("link", { name: "Weekly planning" }).waitFor({ state: "detached" });
@@ -93,7 +123,7 @@ export async function adminCChecks(check: Check, shots: string, settings: Settin
     await holds.getByText("36,141 pages in all.").waitFor();
     assert.deepEqual(await holds.getByRole("link").evaluateAll((all) => all.map((a) => [a.getAttribute("href"), a.textContent])), [
       ["#pages/connector-file", "24,352Files"], ["#pages/connector-mail", "7,395Emails"], ["#meetings", "88Meetings"],
-      ["#pages", "0Calendar"], ["#pages", "0Chats"], ["#pages", "4,306Notes and the rest"], ["#entity", "12,757Facts"],
+      ["#pages/group%3Acalendar", "0Calendar"], ["#pages/group%3Achats", "0Chats"], ["#pages/group%3Anotes", "4,306Notes and the rest"], ["#entity", "12,757Facts"],
     ]);
     await both(page, "home");
     await holds.getByRole("link", { name: "Emails" }).click();
@@ -121,10 +151,55 @@ export async function adminCChecks(check: Check, shots: string, settings: Settin
     await page.getByLabel("Ask may spend up to").waitFor();
     await both(page, "spend");
   }, { before: () => { settings(true, true); automation.reset(scenario()); } });
+  await check("Spend keeps what was spent apart from what is set aside, and names calls without a price or a confirmed cost and batch requests still waiting", "app#spend", async (page) => {
+    await page.route((u) => u.pathname === "/admin/api/batch-lane", async (r) => {
+      const response = await r.fetch();
+      await r.fulfill({ response, json: { ...(await response.json()), waiting: { requests: 3, usd: 0.14 },
+        missing: cards.posts.some((p) => p.path.endsWith("/batch-lane/resend")) ? [] : [{ id: "7", requests: 100, max_usd: 0.38, since: "2026-11-08T12:00:00Z" }] } });
+    });
+    await answers(page, {
+      "/admin/api/spend/report": { body: {
+        ...REPORT, today: { ...REPORT.today, brain_usd: 0.7, spent_usd: 0.2, set_aside_usd: 0.5 },
+        coverage: { ...REPORT.coverage, no_usage_calls: 3, unpriced_calls: 2, unpriced_models: ["eu.example.new-model-v1:0"] },
+      } },
+      "/admin/api/agents/spend": { body: { agents: [] } },
+    });
+    const figure = (label: string) => page.locator(".metric").filter({ hasText: label }).locator(".metric-value").textContent();
+    await page.getByText("Set aside today, cost not known yet", { exact: false }).waitFor();
+    assert.equal(await figure("Spent today, of $3.00"), "$0.20");
+    assert.equal(await figure("Set aside today"), "$0.50");
+    await page.getByText("2 calls went to a model with no price", { exact: false }).getByRole("link", { name: "Enter its price" }).waitFor();
+    await page.getByText("3 calls have no confirmed cost, or only part of it. The most they can cost counts against the daily limit only on the UTC day they were sent.", { exact: true }).waitFor();
+    assert.equal(await figure("AI calls"), "12");
+    await page.getByText("For example, 100 full-length requests in English set aside about $4.80 of your limits while they run.", { exact: false }).waitFor();
+    await page.getByText("3 requests came back from a batch without an answer. What they cost is not known, so $0.14 stays set aside until midnight UTC. After that they can be sent again.", { exact: true }).waitFor();
+    const lost = page.getByText("Amazon finished a batch of 100 requests, but its answers did not arrive within a day.", { exact: false });
+    await lost.waitFor();
+    await both(page, "spend-set-aside");
+    await page.getByRole("button", { name: "Send them again" }).click();
+    await page.getByText("These requests can be tried again on a future run, subject to your limits.", { exact: true }).waitFor();
+    await lost.waitFor({ state: "detached" });
+    assert.deepEqual(cards.posts.filter((p) => p.path.endsWith("/batch-lane/resend")).map((p) => p.body), [{ id: "7" }]);
+  }, { before: () => { settings(true, true); automation.reset(scenario()); } });
   await check("Spend says what stays off without a limit", "app#spend", async (page) => {
     await answers(page, { "/admin/api/spend/report": { body: REPORT }, "/admin/api/agents/spend": { body: { agents: [] } } });
-    await page.getByText("No daily limit is set, so Ask and paid background tasks stay off.", { exact: true }).waitFor();
+    await page.getByText("No daily limit is set. Ask and most paid background tasks stay off, but reading new pages can still cost money, without a limit.", { exact: true }).waitFor();
   }, { before: () => { settings(false, true); automation.reset(scenario()); } });
+
+  await check("Spend: a limit of zero is no missing limit", "app#spend", async (page) => {
+    const cap = (client_id: string, cap_usd_per_day: string | null) => ({ client_id, client_name: client_id, cap_usd_per_day, spent_cents_today: "0", pending_cents: "0" });
+    await answers(page, {
+      "/admin/api/spend/report": { body: { ...REPORT, today: { ...REPORT.today, brain_cap_usd: 0, cycle_cap_usd: 0 } } },
+      "/admin/api/agents/spend": { body: { agents: [cap("closed-app", "0.00"), cap("open-app", null), cap("app-with-limit", "2.00")] } },
+    });
+    const cells = async (name: string) => (await page.locator("tr").filter({ has: page.getByRole("rowheader", { name, exact: true }) }).locator("td").allTextContents()).slice(-3);
+    await page.getByRole("rowheader", { name: "closed-app", exact: true }).waitFor();
+    assert.deepEqual([await cells("closed-app"), await cells("open-app"), await cells("app-with-limit")],
+      [["$0.00", "$0.00", "Paid calls off"], ["$0.00", "none", "no limit"], ["$0.00", "$2.00", "0%"]]);
+    await page.getByText("Spent today, of $0.00: paid calls are off", { exact: true }).waitFor();
+    await page.getByText("Regular upkeep today, of $0.00: paid calls are off", { exact: true }).waitFor();
+    await both(page, "spend-zero");
+  }, { before: () => { settings(true, true); automation.reset(scenario()); } });
 
   let saves: ReturnType<Settings> = [];
   await check("Features: a feature that is on but lacks something reads Waiting, with the button that fixes it", "app#features", async (page) => {

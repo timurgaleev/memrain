@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { accessApi } from "../api-access.ts";
 import { useAsync, type AsyncState } from "../hooks.ts";
 import { Section } from "../components/Tile.tsx";
@@ -25,11 +25,18 @@ const FLAGS: Record<SourceFlag, { title: string; explain: string; widens: (on: b
     widens: (on) => on,
   },
 };
+const ALWAYS_EXPLAIN = "It holds an address book. Only you ever read one, so this stays on.";
 const PRIVATE_EXPLAIN = "No app reads this source and that is on purpose, so Memrain does not warn about it. This does not hide the source from anyone.";
 const PRIVATE_TITLE = "Hide this warning";
 const COLLECTION_EXPLAIN = "The set of sources it is shared with. Apps that may read the collection read the source. Click it to change who can read.";
 
 type Pending = { source: SharingSource; flag: SourceFlag; on: boolean };
+
+/** The (i) stays on the line of the last word: a line break before it would leave it alone below the heading. */
+function Head({ title, children }: { title: string; children: ReactNode }) {
+  const last = title.lastIndexOf(" ") + 1;
+  return <th>{title.slice(0, last)}<span className="nowrap">{title.slice(last)} <InfoTip label={title}>{children}</InfoTip></span></th>;
+}
 
 /**
  * Each source's read flags, where they live: owner-only and federated
@@ -66,10 +73,10 @@ export function SourceFlagsPanel({ sharing, overview, nameOf, busy, run }: {
               <thead>
                 <tr>
                   <th>Source</th>
-                  {coll && <th>Collection <InfoTip label="Collection">{COLLECTION_EXPLAIN}</InfoTip></th>}
-                  <th>{FLAGS.owner_only.title} <InfoTip label={FLAGS.owner_only.title}>{FLAGS.owner_only.explain}</InfoTip></th>
-                  <th>{FLAGS.federated.title} <InfoTip label={FLAGS.federated.title}>{FLAGS.federated.explain}</InfoTip></th>
-                  <th>{PRIVATE_TITLE} <InfoTip label={PRIVATE_TITLE}>{PRIVATE_EXPLAIN}</InfoTip></th>
+                  {coll && <Head title="Collection">{COLLECTION_EXPLAIN}</Head>}
+                  <Head title={FLAGS.owner_only.title}>{FLAGS.owner_only.explain}</Head>
+                  <Head title={FLAGS.federated.title}>{FLAGS.federated.explain}</Head>
+                  <Head title={PRIVATE_TITLE}>{PRIVATE_EXPLAIN}</Head>
                 </tr>
               </thead>
               <tbody>
@@ -81,6 +88,11 @@ export function SourceFlagsPanel({ sharing, overview, nameOf, busy, run }: {
                       <td key={flag} data-label={FLAGS[flag].title}>
                         {flag === "federated" && s.id === "default" ? (
                           <span className="muted small">always</span>
+                        ) : flag === "owner_only" && s.always_owner_only ? (
+                          <>
+                            <button type="button" className="switch-btn on" disabled aria-label={`${FLAGS.owner_only.title} for ${nameOf(s.id)}: always on`}>On</button>
+                            {" "}<InfoTip label={`${FLAGS.owner_only.title} for ${nameOf(s.id)}`}>{ALWAYS_EXPLAIN}</InfoTip>
+                          </>
                         ) : (
                           // One switch per flag: its word says the state, a click opens the preview of who gains or loses it.
                           <button type="button" className={`switch-btn${s[flag] ? " on" : ""}`} disabled={busy} aria-haspopup="dialog"
@@ -158,11 +170,11 @@ function FlagDialog({ pending: { source, flag, on }, name, busy, run, onClose }:
         Commands on the server and this panel read every source either way.{meta.widens(on) ? " Saving asks for your passkey." : ""}
       </p>
       {blind && <p className="error-text" role="status">This gives more access and who would gain it is unknown, so it can't be saved here.</p>}
-      <div className="page-actions mt-3">
-        <button className="btn btn-primary btn-sm" disabled={busy || change === null || change.unchanged || blind} onClick={() => void save()}>
+      <div className="dialog-actions">
+        <button className="btn btn-secondary" onClick={onClose}>Cancel</button>
+        <button className="btn btn-primary" disabled={busy || change === null || change.unchanged || blind} onClick={() => void save()}>
           Turn {on ? "on" : "off"}
         </button>
-        <button className="btn btn-secondary btn-sm" onClick={onClose}>Cancel</button>
       </div>
     </Dialog>
   );

@@ -106,13 +106,18 @@ export async function voicenotesEvents(engine: Engine, limit: number): Promise<V
     last_error: string | null; created_at: string; finished_at: string | null;
   }>(
     `SELECT id, status, payload->>'event' AS event, COALESCE(result->>'slug', payload->>'slug') AS slug,
-            result->>'skipped' AS skipped, result->>'outcome' AS outcome, result->>'search_quarantined' AS quarantined, result->>'held_reason' AS held_reason,
+            result->>'skipped' AS skipped, result->>'outcome' AS outcome, result->>'search_quarantined' AS quarantined,
+            CASE WHEN result->>'held_reason' = 'page_deleted' AND NOT EXISTS (
+                   SELECT 1 FROM pages p WHERE p.source_id = payload->>'source_id' AND p.deleted_at IS NOT NULL
+                      AND p.slug IN (result->>'slug', (SELECT wr.slug FROM webhook_recordings wr
+                                                        WHERE wr.integration = 'voicenotes' AND wr.source_id = payload->>'source_id' AND wr.external_id = payload->>'recording_id')))
+                 THEN 'page_restored' ELSE result->>'held_reason' END AS held_reason,
             EXISTS (SELECT 1 FROM pages p
                       JOIN documents d ON d.source_id = p.source_id AND d.source_path = ${PAGE_MIRROR_PATH_SQL}
                       JOIN write_gate_holds h ON h.document_id = d.id AND h.source_id = p.source_id AND h.decision IS NULL
                      WHERE p.slug = COALESCE(result->>'slug', payload->>'slug') AND p.source_id = payload->>'source_id') AS has_approval, left(last_error, 300) AS last_error,
             created_at::text AS created_at, finished_at::text AS finished_at
-       FROM jobs WHERE kind = $1 AND payload->>'member_id' IS NULL ORDER BY created_at DESC LIMIT $2`,
+       FROM jobs WHERE kind = $1 AND payload->>'member_id' IS NULL ORDER BY created_at DESC, id LIMIT $2`,
     [VOICENOTES_WEBHOOK_JOB_KIND, limit],
   );
   return r.rows.map((j) => ({
@@ -127,6 +132,34 @@ export async function voicenotesEvents(engine: Engine, limit: number): Promise<V
     created_at: j.created_at,
     finished_at: j.finished_at,
   }));
+}
+
+/**
+ * What happened to the last recording sent to the owner's URL, how many earlier ones are still
+ * not saved, and how many have a change that was held back. Each counts until
+ * that recording is written in that source, a held one by the same event or a
+ * newer one, told apart as the importer does: by time, then rank. No address or title, so the card names no meeting.
+ */
+export async function voicenotesOutcome(engine: Engine) {
+  const last = (await voicenotesEvents(engine, 1))[0];
+  if (last === undefined) return { last: null, earlier_failed: 0, earlier_held: 0 };
+  // scope: operator-only the admin route's own jobs; counts leave it, never a title or an address
+  const r = await engine.query<{ failed: number; held: number }>(
+    `WITH j AS (
+       SELECT id, status, created_at, payload->>'source_id' AS source, payload->>'recording_id' AS recording, result->>'outcome' = 'held' AS held,
+              status = 'succeeded' AND result->>'skipped' IS NULL AND result->>'outcome' IS DISTINCT FROM 'held' AS written,
+              COALESCE((payload->>'event_at')::timestamptz, created_at) AS event_at, COALESCE((payload->>'event_rank')::int, 0) AS event_rank, finished_at
+         FROM jobs WHERE kind = $1 AND payload->>'member_id' IS NULL),
+     r AS (
+       SELECT (array_agg(id ORDER BY created_at DESC, id))[1] AS id, (array_agg(status ORDER BY created_at DESC, id))[1] IN ('failed', 'cancelled') AS failed,
+              COALESCE((array_agg(held ORDER BY event_at DESC, event_rank DESC, finished_at DESC NULLS LAST, created_at DESC) FILTER (WHERE held OR written))[1], false) AS held
+         FROM j GROUP BY source, recording)
+     SELECT count(*) FILTER (WHERE failed AND id <> $2)::int AS failed,
+            count(*) FILTER (WHERE held AND NOT failed AND (id <> $2 OR NOT $3::boolean))::int AS held FROM r`,
+    [VOICENOTES_WEBHOOK_JOB_KIND, last.job_id, last.state === "held"],
+  );
+  const { state, error_code, held_reason, search_quarantined } = last;
+  return { last: { state, error_code, held_reason, search_quarantined }, earlier_failed: r.rows[0]?.failed ?? 0, earlier_held: r.rows[0]?.held ?? 0 };
 }
 
 export async function handleAdminWebhooks(
@@ -149,7 +182,7 @@ export async function handleAdminWebhooks(
       });
     }
     if (p === "/admin/api/webhooks/voicenotes/events" && req.method === "GET") {
-      return json({ events: await voicenotesEvents(engine, 10) });
+      return json({ events: await voicenotesEvents(engine, 10), ...(await voicenotesOutcome(engine)) });
     }
     const members = MEMBERS_ROUTE.exec(p);
     if (members) {

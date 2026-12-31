@@ -308,7 +308,7 @@ export async function driftPhase(
 
   let verdicts: Verdict[];
   try {
-    const call = await budget.track(() => callWithTruncationRetry(
+    const call = await budget.track(hold, () => callWithTruncationRetry(
       "drift",
       maxTokens,
       (cap) =>

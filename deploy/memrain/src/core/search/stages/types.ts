@@ -62,6 +62,8 @@ export interface StageInput {
   rerankGate?: RerankGateArms;
   /** Called after each enabled stage with its output (the target trace). */
   onStage?: (stage: string, hits: readonly Hit[]) => void;
+  /** Told of a rerank the spending rules refused; it may throw to end the search. */
+  onPaidRefusal?: (refusal: unknown) => void;
   /** Called once when the two-pass rerank stage decides. */
   onRerank?: (outcome: RerankOutcome) => void;
 }

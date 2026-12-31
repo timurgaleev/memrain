@@ -7,7 +7,7 @@
  */
 import { describe, expect, it } from "bun:test";
 import { buildHash, parseHash } from "../admin/src/lib/route.ts";
-import { capsChange, ownerText, parseCaps, voicenotesEventLine, webhookSourceChoices } from "../admin/src/lib/automation.ts";
+import { capsChange, otherPlaceText, ownerText, parseCaps, voicenotesEventLine, voicenotesOutcome, webhookSourceChoices, type VoicenotesOutcome } from "../admin/src/lib/automation.ts";
 import {
   accountView,
   adminConsentErrorCopy,
@@ -272,6 +272,17 @@ describe("accountView", () => {
     expect(accountView({ ...base, enabled: true })).toMatchObject({ tone: "ok", label: "Syncing" });
   });
 
+  // Value: protects=an account never reads Syncing while connected accounts are off, and what waits for the owner still shows; fails_when=the label ignores the switch or the switch hides a reconnect; why_new=the label was tested with accounts on only; seam=none
+  it("does not say Syncing while connected accounts are off, and keeps what waits for the owner", () => {
+    const now = Date.parse("2026-11-09T12:00:00Z");
+    const off = (over: Partial<ConnectorAccountView>) => accountView({ ...base, enabled: true, last_success_at: "2026-11-09T10:00:00Z", ...over }, now, false);
+    expect(off({})).toMatchObject({ tone: "idle", label: "Not syncing now", canToggleSync: true });
+    expect(off({ enabled: false }).label).toBe("Connected, sync off");
+    expect(off({ status: "needs_reconnect" })).toMatchObject({ tone: "warn", label: "Needs reconnect", canReconnect: true });
+    expect(off({ status: "error", status_reason: "revoke_failed" }).label).toBe("Disconnect not finished");
+    expect(off({ held_items: 2 }).attention).toEqual(["2 items held"]);
+  });
+
   it("does not call a sync that keeps failing for a day Syncing", () => {
     const failed = { status: "partial" as const, stop_reason: "run_failed", at: "2026-11-09T11:00:00Z", http_status: null, error: null, items: 0, pages_written: 0, items_failed: 0 };
     const now = Date.parse("2026-11-09T12:00:00Z");
@@ -515,6 +526,13 @@ describe("daemonView", () => {
     expect(daemonView({ ...d, paused: { by: "operator", reason: "noisy", at: null } }, null)).toEqual({ tone: "warn", label: "Paused by you" });
     expect(daemonView({ ...d, consecutive_failures: 5 }, null)).toEqual({ tone: "error", label: "Failing (5 in a row)" });
     expect(daemonView(d, { by: "admin", reason: null, at: null })).toEqual({ tone: "warn", label: "Paused (all tasks)" });
+    // Nothing runs on a schedule: a switched-on task waits, and a pause stays a pause.
+    expect(daemonView(d, null, "off")).toEqual({ tone: "idle", label: "Waits: background tasks are off" });
+    expect(daemonView(d, null, "waiting")).toEqual({ tone: "warn", label: "Waiting for the scheduler" });
+    for (const none of ["off", "waiting"] as const) {
+      expect(daemonView({ ...d, enabled: false }, null, none).label).toBe("Off");
+      expect(daemonView({ ...d, paused: { by: "operator", reason: null, at: null } }, null, none).label).toBe("Paused by you");
+    }
   });
 });
 
@@ -632,5 +650,27 @@ describe("GitHub on the Connections page", () => {
     expect(serviceLabel("github", "github")).toBe("Issues and pull requests");
     expect(connectorErrorCopy("key_kind")).toContain("fine-grained");
     expect(disconnectConsentNote("github", false)).toContain(["https://github.com", "settings", "personal-access-tokens"].join("/"));
+  });
+});
+
+describe("voicenotesOutcome", () => {
+  // Value: protects=a recording that failed or was kept back is named with what to do; fails_when=a held or failed state
+  // loses its sentence, or a saved one gets a warning; why_new=the event list is tested, this summary was not; seam=none
+  it("says what is missing and nothing when all is saved", () => {
+    const said = (last: Partial<NonNullable<VoicenotesOutcome["last"]>> | null, earlier_failed = 0, earlier_held = 0) =>
+      voicenotesOutcome({ last: last && { state: "filed", error_code: null, held_reason: null, search_quarantined: false, ...last }, earlier_failed, earlier_held });
+    for (const last of [null, {}, { state: "skipped" }, { state: "queued" }] as const) expect(said(last)).toEqual([]);
+    expect(said({ state: "held", held_reason: "authored_edit" })[0]).toContain("Your version was kept");
+    expect(said({ state: "held", held_reason: "page_deleted" })[0]).toContain("Restore the page and its updates arrive again");
+    expect(said({ state: "held", held_reason: "page_restored" })[0]).toContain("because its page was deleted at the time");
+    expect(said({ state: "held", held_reason: "unproven_fences" })[0]).toContain("could not replace the page safely");
+    expect(said({ state: "failed", error_code: "permission_denied" })[0]).toContain("an earlier link used");
+    expect(said({ state: "failed", error_code: "timeout" })).toEqual(["The last recording was not saved: something went wrong in Memrain. Change it in VoiceNotes to send it again."]);
+    expect(said({ search_quarantined: true })[0]).toContain("set aside");
+    expect(said({}, 1, 2)).toEqual([
+      "1 earlier recording was not saved. Change it in VoiceNotes to send it again.",
+      "2 earlier recordings have a newer text in VoiceNotes that was not saved, because its page here was changed or deleted.",
+    ]);
+    expect(otherPlaceText("old-notes")).toContain("already saved in “old-notes” stay there");
   });
 });

@@ -19,7 +19,8 @@ import { decideWriteGateHold, listWriteGateHolds, type WriteGateDecisionStatus }
 import { countRowHolds, dropRowHold, listRowHolds, releaseRowHold, type RowHoldDecisionStatus } from "../core/write-gate-row-holds.ts";
 import { dismissEdgeContradiction, edgeContradictionsEnabled, listEdgeContradictions } from "../core/synthesis/edge-contradictions.ts";
 import { decidePeopleCandidate, peopleCandidatesPage, peopleSynthBlocked, peopleSynthEnabled, type PersonDecisionStatus } from "../core/synthesis/people.ts";
-import { decideTrustProposal, listTrustProposals, type TrustDecisionStatus } from "../core/trust-proposals.ts";
+import { ownersPrivateSources, peopleSourceProblem } from "../core/owner-only.ts";
+import { decideTrustProposal, trustProposalsPage, type TrustDecisionStatus } from "../core/trust-proposals.ts";
 
 /** The hold family of a member's request to share one of its private facts (made in Pro; a Pro database may still hold some). */
 const MEMBER_SHARE_FAMILY = "member_share";
@@ -105,9 +106,20 @@ export async function handleAdminApprovals(req: Request, url: URL, storage: Stor
   if (p === "/admin/api/trust/proposals" && req.method === "GET") {
     const status = url.searchParams.get("status") ?? "pending";
     if (status !== "pending" && status !== "all") return json({ error: "status must be pending or all" }, 400);
+    const limit = Number(url.searchParams.get("limit") ?? REVIEW_LIMIT);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 500) return json({ error: "limit must be a whole number from 1 to 500" }, 400);
+    const cursor = url.searchParams.get("cursor");
+    if (cursor !== null && !/^\d{1,15}$/.test(cursor)) return json({ error: "invalid cursor" }, 400);
     const closed = await panelClosedSources(engine);
-    return json({ proposals: (await listTrustProposals(engine, { status })).map((t) =>
-      closed.has(t.source_id) ? { ...t, old_fact: null, new_fact: null, withheld: "member_personal_source" } : t) });
+    const { proposals, next } = await trustProposalsPage(engine, {
+      status, limit, after: Number(cursor ?? 0), query: url.searchParams.get("q")?.slice(0, 200) ?? "", withheldSources: [...closed],
+    });
+    return json({
+      // `removes` stays: like `action`, it says what is asked, not what the text says.
+      proposals: proposals.map((t) =>
+        closed.has(t.source_id) ? { ...t, old_fact: null, new_fact: null, changes: [], copies: null, withheld: "member_personal_source" } : t),
+      next_cursor: next === null ? null : String(next),
+    });
   }
   const proposal = /^\/admin\/api\/trust\/proposals\/([^/]+)\/decide$/.exec(p);
   if (proposal && req.method === "POST") {
@@ -148,6 +160,11 @@ export async function handleAdminApprovals(req: Request, url: URL, storage: Stor
       limit, cursor: url.searchParams.get("cursor"), query: url.searchParams.get("q")?.slice(0, 200),
     });
     return json({ enabled: true, blocked: await peopleSynthBlocked(engine), ...page });
+  }
+  // What "Save them in" offers, also while the feature is off: the place is chosen before it goes on.
+  // `now` is the one stored: what is wrong with it, if anything.
+  if (p === "/admin/api/review/people/sources" && req.method === "GET") {
+    return json({ sources: await ownersPrivateSources(engine), problem: await peopleSourceProblem(engine, url.searchParams.get("now") ?? "") });
   }
   if (p === "/admin/api/review/people/decide" && req.method === "POST") {
     const body = await req.json().catch(() => null) as { slug?: unknown; decision?: unknown } | null;

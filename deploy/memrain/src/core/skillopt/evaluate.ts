@@ -169,7 +169,7 @@ export async function runRoutingEval(opts: RunRoutingEvalOptions): Promise<EvalR
         if (!hold) return done("budget_exhausted");
         let reply;
         try {
-          reply = await budget.track(() => converse({
+          reply = await budget.track(hold, () => converse({
             system,
             messages: [userMessage(c.intent)],
             tools: [],

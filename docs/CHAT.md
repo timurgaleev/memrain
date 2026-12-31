@@ -22,9 +22,9 @@ Only the operator can use it.
 
 ## Turning it on
 
-Chat is off by default and costs nothing while off; a brand-new install
-starts with it on and a $1.00 daily cap (an existing brain keeps its
-settings). To turn it on, set both:
+A new self-hosted AWS install starts with Ask on and a $1.00 daily cap. An
+upgrade keeps its settings, and Ask costs nothing while it is off. The local
+Docker trial (`make local-up`) makes no AI calls, so Ask cannot answer there. To turn it on, set both:
 
 ```bash
 MEMRAIN_CHAT=1
@@ -48,7 +48,11 @@ Every other setting has a safe default; see the chat rows in
   2,000 reserved output tokens alone cost more than `MEMRAIN_CHAT_ANSWER_MAX_USD`
   (Sonnet at the default $0.02, for example). The model list
   shows, for each model, the most an answer can cost on it.
-- **Stopping.** Closing the tab or pressing stop releases the held money.
+- **Stopping.** Closing the tab or pressing stop ends the turn. What it did not
+  use of the held money is released once its running work has wound down; a
+  model call already sent may still be charged.
+- **Midnight.** A turn that runs past midnight UTC is checked again against the
+  new day's limit before its next model call.
 - **Where it shows.** `memrain spend` and the Spend page have a `chat` slice:
   chat calls by model, by owner and by day. The cost shown under an answer is
   its model calls; the slice also counts the search embeddings (a fraction of
@@ -92,8 +96,14 @@ origin.
 `answer.status` is `ok`, `refused` (nothing in the brain answers it),
 `budget`, `error` or `disabled`. Error codes are a closed list: `timeout`,
 `rate_limited`, `network`, `provider_error`, `budget_exhausted`,
+`spend_unchecked` (today's spending could not be checked for the next step; try
+again in a minute),
+`spend_stopped` (a spending rule other than a used-up day stopped the answer: a
+limit of zero, a limit or an answer cap smaller than one step, a model without a
+price, a paused path; waiting does not help),
 `budget_unset` (chat is on but no brain-wide daily limit is set; the answer's
-status is `budget`), `chat_disabled`, `invalid_params`, `db_busy`. A send refused before any work
+status is `budget`), `search_failed` (the search did not finish, so nothing
+says whether memory has an answer), `chat_disabled`, `invalid_params`, `db_busy`. A send refused before any work
 (an empty question, an unknown model or conversation) is a 400 whose body is
 the `error` and `done` events. An answer is stored as `ok` only once `done` has been
 handed to the client; if the stream closes first, the stored copy stays

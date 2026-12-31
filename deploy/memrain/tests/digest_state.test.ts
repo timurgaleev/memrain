@@ -16,11 +16,12 @@ import { setOwner } from "../src/core/brain-owner.ts";
 import { markConnected, saveBotToken, setBotSwitches } from "../src/core/telegram/store.ts";
 import { pauseDaemon, setDaemonEnabled } from "../src/core/daemons/controls.ts";
 import { controlDaemon, daemonsStatus } from "../src/core/daemons/status.ts";
-import { enqueueDueDaemons } from "../src/core/daemons/scheduler.ts";
+import { DAEMON_LOCK_ID, enqueueDueDaemons } from "../src/core/daemons/scheduler.ts";
 import { setDigestWanted } from "../src/core/digest/daemon.ts";
 import { setDestinationActive, setOwnerEmail, syncTelegramDestinations } from "../src/core/digest/destinations.ts";
 import { registerDigestDaemon } from "../src/core/digest/job.ts";
 import { digestState } from "../src/core/digest/state.ts";
+import { tryAcquireDbLock, type DbLockHandle } from "../src/core/db-lock.ts";
 import { writeSettings, type SettingsVia } from "../src/core/settings-write.ts";
 import { handleAdminNotifications } from "../src/http/admin-notifications.ts";
 
@@ -36,6 +37,7 @@ const KEYS = [...Object.keys(ON), "MEMRAIN_DAEMONS_DISABLED", "MEMRAIN_DIGEST_TI
 for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) describe(`digest state (${name})`, () => {
   let db: { storage: Storage; close: () => Promise<void> };
   let e: Engine;
+  let leader: DbLockHandle;
   const saved = new Map(KEYS.map((k) => [k, process.env[k]]));
   const state = (over: Record<string, string | undefined> = {}) => digestState(e, null, { ...ON, ...over }, NOW);
   const task = (enabled: boolean, sourceId?: string) => setDaemonEnabled(e, { daemon: "digest", by: "test", enabled, ...(sourceId ? { sourceId } : {}) });
@@ -46,6 +48,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
   beforeAll(async () => {
     db = await open();
     e = db.storage.engine();
+    leader = (await tryAcquireDbLock(e, DAEMON_LOCK_ID, 5))!;
     await registerSource(e, { id: "person-ora", kind: "vault", pathPrefix: "/person-ora" });
     await addMember(e, "ora", { personalSource: "person-ora" }, OPS);
     await setOwner(e, "ora");
@@ -62,6 +65,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     await setDigestWanted(e, null, true);
   });
   afterAll(async () => {
+    await leader.release();
     for (const [k, v] of saved) if (v === undefined) delete process.env[k]; else process.env[k] = v;
     await db.close();
   });
@@ -78,6 +82,17 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     await task(false, "operator");
     await task(true);
     expect(await state()).toMatchObject({ on: false, blocker: "task_off", next_at: null });
+  });
+
+  // Value: protects=a time is promised only while something sends; fails_when=a page says "Next: 07:00" with the scheduler down.
+  it("names no next time while no scheduler is alive", async () => {
+    await task(true, "operator");
+    await e.query(`UPDATE cycle_locks SET ttl_expires_at = now() - interval '1 day', last_refreshed_at = now() - interval '1 day' WHERE id = $1`, [DAEMON_LOCK_ID]);
+    expect(await state()).toMatchObject({ on: true, blocker: null, next_at: null });
+    await leader.release();
+    expect(await state()).toMatchObject({ on: true, next_at: null });
+    leader = (await tryAcquireDbLock(e, DAEMON_LOCK_ID, 5))!;
+    expect((await state()).next_at).not.toBeNull();
   });
 
   it("names each thing that keeps a digest from going out", async () => {

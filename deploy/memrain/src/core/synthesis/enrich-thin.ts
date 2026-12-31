@@ -462,7 +462,7 @@ async function enrichThinRun(
     ran = true;
     let draft: EnrichDraft | null;
     try {
-      const call = await budget.track(() => callWithTruncationRetry(
+      const call = await budget.track(hold, () => callWithTruncationRetry(
         "enrich-thin",
         maxTokens,
         (cap) =>

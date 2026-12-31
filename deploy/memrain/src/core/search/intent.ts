@@ -125,12 +125,7 @@ export async function classifyIntent(
           { abortSignal },
         ),
       );
-      if (resp.usage) {
-        meter.report({
-          inputTokens: resp.usage.inputTokens ?? 0,
-          outputTokens: resp.usage.outputTokens ?? 0,
-        });
-      }
+      meter.report(resp.usage);
       const text =
         responseText(resp.output?.message?.content)?.trim().toLowerCase() ?? "";
       const word = text.split(/\s+/)[0] ?? "";

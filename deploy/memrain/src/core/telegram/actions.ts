@@ -27,7 +27,7 @@ import type { SourceScope } from "../source-scope.ts";
 import { readBrainAccess } from "../caller-access.ts";
 import { chatOwnerAccess, type ChatOwnerAccess } from "../chat/chat-access.ts";
 import { runWithIsolation } from "../member-isolation.ts";
-import { heldByMember } from "../member-sources.ts";
+import { heldByMembers } from "../member-sources.ts";
 import { loopsById, ownerCloseLoop, reopenJudgedLoop, SNOOZE_MAX_DAYS, snoozeLoop, type OpenLoopRow } from "../loops/store.ts";
 import type { DigestLoop } from "../digest/content.ts";
 import { digestTimeZone } from "../digest/daemon.ts";
@@ -43,18 +43,24 @@ const MAX_ITEMS = 50;
 const RECENT_DIGEST = "24 hours";
 
 export type LoopAction = DigestAction | "reopen";
-export type CallbackAction = { kind: Exclude<LoopAction, "keep">; loopId: number } | { kind: "undo"; updateId: number };
+export type CallbackAction =
+  | { kind: "done" | "not_needed" | "later"; loopId: number }
+  /** `answer`: when the answer it takes back was given; null on a button from before buttons said so, which takes nothing back. */
+  | { kind: "reopen"; loopId: number; answer: string | null }
+  | { kind: "undo"; updateId: number; answer: string | null };
 
-const CALLBACK_RE = /^([ndlru]):(\d{1,15})$/;
+const CALLBACK_RE = /^([ndlru]):(\d{1,15})(?::(\d{13}))?$/;
 
-/** A button's callback_data: one letter and one id; anything else is no action. */
+/** A button's callback_data: one letter, one id and, for an Undo, the time of its answer (milliseconds); anything else is no action. */
 export function parseCallbackData(data: string): CallbackAction | null {
   const m = CALLBACK_RE.exec(data);
   if (!m) return null;
   const id = Number(m[2]);
   if (!Number.isSafeInteger(id)) return null;
-  if (m[1] === "u") return { kind: "undo", updateId: id };
-  return { kind: m[1] === "n" ? "not_needed" : m[1] === "d" ? "done" : m[1] === "l" ? "later" : "reopen", loopId: id };
+  const answer = m[3] === undefined ? null : new Date(Number(m[3])).toISOString();
+  if (m[1] === "r") return { kind: "reopen", loopId: id, answer };
+  if (m[1] === "u") return { kind: "undo", updateId: id, answer };
+  return answer !== null ? null : { kind: m[1] === "n" ? "not_needed" : m[1] === "d" ? "done" : "later", loopId: id };
 }
 
 export interface Actor {
@@ -77,9 +83,8 @@ export async function actorFor(engine: Engine, memberId: string | null): Promise
   if (!access.live) return null;
   // The owner's read set may include sources others hold (the owner's opt-in to read members): never their write scope.
   const reads = access.readSources ?? (await readBrainAccess(engine)).allSources;
-  const own: string[] = [];
-  for (const s of reads) if (!(await heldByMember(engine, s))) own.push(s);
-  return { access, recipient, writeScope: own };
+  const held = await heldByMembers(engine, reads);
+  return { access, recipient, writeScope: reads.filter((s) => !held.has(s)) };
 }
 
 const inScope = (scope: SourceScope, source: string | undefined): boolean =>
@@ -88,7 +93,7 @@ const inScope = (scope: SourceScope, source: string | undefined): boolean =>
 type Button = { text: string; callback_data: string };
 export type InlineKeyboard = { inline_keyboard: Button[][] };
 
-type RowState = Pick<OpenLoopRow, "status" | "closed_by" | "snoozed_until">;
+type RowState = Pick<OpenLoopRow, "status" | "closed_by" | "snoozed_until" | "answered_at">;
 /** Out of the digest until a day still ahead. */
 export const isPostponed = (l: RowState): boolean => l.status === "open" && l.snoozed_until !== null && Date.parse(l.snoozed_until) > Date.now();
 
@@ -97,7 +102,7 @@ function itemRow(n: number, id: number, loop: RowState | null): Button[] | null 
   if (loop === null || (loop.status === "open" && !isPostponed(loop))) {
     return [{ text: `${n} ✓ Done`, callback_data: `d:${id}` }, { text: `${n} ✕ No need`, callback_data: `n:${id}` }, { text: `${n} ⏰ Later`, callback_data: `l:${id}` }];
   }
-  if (loop.status === "open" || loop.closed_by === "owner_not_needed" || loop.closed_by === "owner_done") return [{ text: `${n} ↩ Undo`, callback_data: `r:${id}` }];
+  if (loop.status === "open" || loop.closed_by === "owner_not_needed" || loop.closed_by === "owner_done") return [{ text: `${n} ↩ Undo`, callback_data: `r:${id}:${Date.parse(loop.answered_at ?? "")}` }];
   return null;
 }
 
@@ -153,7 +158,7 @@ export async function digestItems(engine: Engine, actor: Actor, loopIds: readonl
 
 export interface ApplyResult {
   changed: OpenLoopRow[];
-  /** Already in the asked state (closed, or open for a reopen). */
+  /** Already in the asked state (closed, postponed for a Later, or open for a reopen). */
   already: number[];
   /** Not in this person's write scope or folder rules: not touched. */
   refused: number[];
@@ -172,22 +177,28 @@ export function backOn(day?: string, now: Date = new Date()): BackOn | null {
   return back > today && back <= addDays(today, SNOOZE_MAX_DAYS) ? { day: back, at: localDayStart(back, digestTimeZone()) } : null;
 }
 
-/** Close, keep, postpone (to `until`) or reopen loops as the person holding the chat, each checked in their write scope. */
-export async function applyLoopAction(engine: Engine, actor: Actor, action: LoopAction, ids: readonly number[], until: Date | null = null): Promise<ApplyResult> {
+/**
+ * Close, keep, postpone (to `until`) or reopen loops as the person holding the chat, each checked in their write scope.
+ * A Later button of an old view leaves a loop postponed already at its day (`already`); `anew`, for a sentence a person
+ * just wrote, takes the new one. `answer`: an Undo's (reopenJudgedLoop); one answered again since is `already`.
+ */
+export async function applyLoopAction(
+  engine: Engine, actor: Actor, action: LoopAction, ids: readonly number[], until: Date | null = null, { anew = false, answer }: { anew?: boolean; answer?: string | null } = {},
+): Promise<ApplyResult> {
   if (action === "later" && until === null) throw new Error("applyLoopAction: later needs a day");
   return runWithIsolation(actor.access.isolation, actor.access.folder, async () => {
     const out: ApplyResult = { changed: [], already: [], refused: [] };
     for (const id of ids) {
       const row = action === "reopen"
-        ? await reopenJudgedLoop(engine, actor.writeScope, id)
-        : action === "later" || action === "keep" ? await snoozeLoop(engine, actor.writeScope, id, action === "later" ? until : null)
+        ? await reopenJudgedLoop(engine, actor.writeScope, id, { answer })
+        : action === "later" || action === "keep" ? await snoozeLoop(engine, actor.writeScope, id, action === "later" ? until : null, { unlessPostponed: action === "later" && !anew })
         : await ownerCloseLoop(engine, actor.writeScope, id, action);
       if (row !== null) {
         out.changed.push(row);
         continue;
       }
       const [now] = await loopsById(engine, actor.writeScope, [id]);
-      const already = now !== undefined && (action === "reopen" ? now.status === "open" : now.status !== "open");
+      const already = now !== undefined && (action === "reopen" ? now.status === "open" || answer !== undefined : now.status !== "open" || (action === "later" && isPostponed(now)));
       (already ? out.already : out.refused).push(id);
     }
     return out;
@@ -202,9 +213,17 @@ async function statesFor(engine: Engine, actor: Actor, ids: readonly number[]): 
 
 const NUMBERED_LINE = /^(\d+)\. (?:[✕✓⏰] )?/u;
 
-/** A formatting entity of a bot message as Telegram returns it; only the plain styles the bot itself sends are kept. */
-export interface MessageEntity { type: "bold" | "italic" | "underline" | "strikethrough"; offset: number; length: number }
-const ENTITY_TYPES: ReadonlySet<string> = new Set(["bold", "italic", "underline", "strikethrough"]);
+/** A formatting entity of a bot message as Telegram returns it; only what the bot itself sends is kept: plain styles and links into this Memrain. */
+export interface MessageEntity { type: "bold" | "italic" | "underline" | "strikethrough" | "text_link"; offset: number; length: number; url?: string }
+const ENTITY_TYPES: ReadonlySet<string> = new Set(["bold", "italic", "underline", "strikethrough", "text_link"]);
+const MAX_LINK_CHARS = 2048;
+
+/** A link of the digest's own, into the person's panel at `base` (digest/destinations.ts listUrl). */
+function ownLink(url: unknown, base: string | null): url is string {
+  if (base === null || typeof url !== "string" || url.length > MAX_LINK_CHARS || !URL.canParse(url)) return false;
+  const u = new URL(url);
+  return u.origin === new URL(base).origin && u.username === "" && (u.pathname === "/app/" || u.pathname === "/admin/");
+}
 /** Entities kept from one message at most. */
 const MAX_ENTITIES = 200;
 const isCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
@@ -215,19 +234,20 @@ const splitsPair = (text: string, i: number): boolean =>
 
 /**
  * A message's entities from Telegram, checked as untrusted input: only plain
- * styles, whole numbers, inside `text` counted in UTF-16 code units (as
+ * styles and links into the panel at `base`, whole numbers, inside `text` counted in UTF-16 code units (as
  * Telegram counts) and never splitting a character, at most MAX_ENTITIES;
  * anything else is dropped.
  */
-export function cleanEntities(raw: unknown, text: string): MessageEntity[] {
+export function cleanEntities(raw: unknown, text: string, base: string | null): MessageEntity[] {
   if (!Array.isArray(raw)) return [];
   const out: MessageEntity[] = [];
   for (const e of raw.slice(0, MAX_ENTITIES)) {
     if (typeof e !== "object" || e === null) continue;
-    const { type, offset, length } = e as Record<string, unknown>;
+    const { type, offset, length, url } = e as Record<string, unknown>;
     if (typeof type !== "string" || !ENTITY_TYPES.has(type) || !isCount(offset) || !isCount(length) || length === 0 || offset + length > text.length) continue;
     if (splitsPair(text, offset) || splitsPair(text, offset + length)) continue;
-    out.push({ type: type as MessageEntity["type"], offset, length });
+    if (type === "text_link" && !ownLink(url, base)) continue;
+    out.push({ type: type as MessageEntity["type"], offset, length, ...(type === "text_link" ? { url: url as string } : {}) });
   }
   return out;
 }
@@ -318,7 +338,7 @@ const langOf = (l: IntentLang): Lang => (l === "ru" || l === "de" ? l : "en");
 
 const T: Record<Lang, {
   saved: string; notNeeded: (ns: string) => string; done: (ns: string) => string; kept: (ns: string) => string; later: (ns: string, day: string) => string;
-  nothing: string; noDigest: string; badDay: string; undo: string;
+  nothing: string; answerKept: string; noDigest: string; badDay: string; undo: string;
   which: string; example: Record<DigestAction, (day: string) => string>;
   skipped: (n: number) => string;
 }> = {
@@ -326,6 +346,7 @@ const T: Record<Lang, {
     saved: "Saved to your notes.",
     notNeeded: (ns) => `Got it — marked not needed: ${ns}.`,
     done: (ns) => `Got it — marked done: ${ns}.`,
+    answerKept: "Your answer about these items is saved.",
     nothing: "Nothing changed: those items are closed already, or not yours to change here.",
     noDigest: "I can change digest items only from today's digest. Reply to the digest message, or use its buttons.",
     kept: (ns) => `OK, still on your list: ${ns}.`,
@@ -345,6 +366,8 @@ const T: Record<Lang, {
     // "Got it, marked as not needed: 2, 3." / "... as done: 2, 3."
     notNeeded: (ns) => `\u041F\u043E\u043D\u044F\u043B \u2014 \u043E\u0442\u043C\u0435\u0442\u0438\u043B \u043A\u0430\u043A \u043D\u0435\u043D\u0443\u0436\u043D\u043E\u0435: ${ns}.`,
     done: (ns) => `\u041F\u043E\u043D\u044F\u043B \u2014 \u043E\u0442\u043C\u0435\u0442\u0438\u043B \u043A\u0430\u043A \u0441\u0434\u0435\u043B\u0430\u043D\u043D\u043E\u0435: ${ns}.`,
+    // "Your answer about these items is saved."
+    answerKept: "\u0422\u0432\u043E\u0439 \u043E\u0442\u0432\u0435\u0442 \u043F\u043E \u044D\u0442\u0438\u043C \u043F\u0443\u043D\u043A\u0442\u0430\u043C \u0441\u043E\u0445\u0440\u0430\u043D\u0451\u043D.",
     nothing: "\u041D\u0438\u0447\u0435\u0433\u043E \u043D\u0435 \u0438\u0437\u043C\u0435\u043D\u0438\u043B\u043E\u0441\u044C: \u044D\u0442\u0438 \u043F\u0443\u043D\u043A\u0442\u044B \u0443\u0436\u0435 \u0437\u0430\u043A\u0440\u044B\u0442\u044B \u0438\u043B\u0438 \u0438\u0445 \u043D\u0435\u043B\u044C\u0437\u044F \u043C\u0435\u043D\u044F\u0442\u044C \u043E\u0442\u0441\u044E\u0434\u0430.",
     noDigest: "\u041F\u0443\u043D\u043A\u0442\u044B \u0434\u0430\u0439\u0434\u0436\u0435\u0441\u0442\u0430 \u044F \u043C\u0435\u043D\u044F\u044E \u0442\u043E\u043B\u044C\u043A\u043E \u043F\u043E \u0441\u0435\u0433\u043E\u0434\u043D\u044F\u0448\u043D\u0435\u043C\u0443 \u0434\u0430\u0439\u0434\u0436\u0435\u0441\u0442\u0443. \u041E\u0442\u0432\u0435\u0442\u044C\u0442\u0435 \u043D\u0430 \u0441\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u0435 \u0434\u0430\u0439\u0434\u0436\u0435\u0441\u0442\u0430 \u0438\u043B\u0438 \u043D\u0430\u0436\u043C\u0438\u0442\u0435 \u0435\u0433\u043E \u043A\u043D\u043E\u043F\u043A\u0438.",
     // "OK, these stay on the list: 2." / "OK, I will remind you on 12 January: 2." / "I can put an item off for one day up to one year. ..."
@@ -367,6 +390,7 @@ const T: Record<Lang, {
     saved: "In deinen Notizen gespeichert.",
     notNeeded: (ns) => `Alles klar — als nicht nötig markiert: ${ns}.`,
     done: (ns) => `Alles klar — als erledigt markiert: ${ns}.`,
+    answerKept: "Deine Antwort zu diesen Punkten ist gespeichert.",
     nothing: "Nichts geändert: diese Punkte sind schon geschlossen oder hier nicht änderbar.",
     noDigest: "Digest-Punkte ändere ich nur über den heutigen Digest. Antworte auf die Digest-Nachricht oder nutze ihre Knöpfe.",
     kept: (ns) => `Gut, bleibt auf deiner Liste: ${ns}.`,
@@ -382,10 +406,12 @@ const T: Record<Lang, {
   },
 };
 
-export const undoMarkup = (updateId: number, lang: IntentLang): InlineKeyboard =>
-  ({ inline_keyboard: [[{ text: T[langOf(lang)].undo, callback_data: `u:${updateId}` }]] });
+/** The Undo of a reply that answered `loops`, all at one time (one transaction): none answered later is its to take back. */
+export const undoMarkup = (updateId: number, lang: IntentLang, loops: readonly OpenLoopRow[]): InlineKeyboard =>
+  ({ inline_keyboard: [[{ text: T[langOf(lang)].undo, callback_data: `u:${updateId}:${Math.max(...loops.map((l) => Date.parse(l.answered_at ?? "")))}` }]] });
 
 export const savedText = (lang: IntentLang): string => T[langOf(lang)].saved;
+export const answerKeptText = (lang: IntentLang): string => T[langOf(lang)].answerKept;
 export const noDigestText = (lang: IntentLang): string => T[langOf(lang)].noDigest;
 export const badDayText = (lang: IntentLang): string => T[langOf(lang)].badDay;
 /** "12 January", in the reader's language; with the year when it is not this one. */
@@ -431,7 +457,9 @@ export const TOASTS = {
   later: (n: number, day: string) => `Back on ${dayText(day, "en")}. For another day, write: later ${n}, in two weeks.`,
   reopened: "Back on the list.",
   already: "That item changed already.",
+  postponed: (day: string) => `This one comes back on ${dayText(day, "en")} already. For another day, tap Undo first.`,
   refused: "This item cannot be changed from here.",
   gone: "This button no longer works.",
+  oldUndo: "This button is from before an update. To put the item back, open Memrain: Problems, What Memrain set aside, Bring back.",
   undone: (n: number) => (n === 0 ? "Nothing to undo." : "Back on the list."),
 } as const;

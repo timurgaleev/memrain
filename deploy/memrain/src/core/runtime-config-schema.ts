@@ -28,6 +28,7 @@ export const CONFIG_KEY_TYPES: Readonly<Record<string, ConfigValueType>> = {
   MEMRAIN_ALERT_DISK_LOW_GB: "int",
   MEMRAIN_ALERT_DISK_LOW_PERCENT: "int",
   MEMRAIN_ALERT_DISK_PATH: "string",
+  MEMRAIN_ALERT_FOLDER_STOPPED: "flag",
   MEMRAIN_ALERT_JOBS_FAILING: "flag",
   MEMRAIN_ALERT_JOBS_FAILING_CLEAR: "int",
   MEMRAIN_ALERT_JOBS_FAILING_COUNT: "int",
@@ -425,6 +426,21 @@ export const CONFIG_KEY_TYPES: Readonly<Record<string, ConfigValueType>> = {
   MEMRAIN_WRITE_GATE_ROWS: "string",
 };
 
+/**
+ * Whole numbers whose reader puts its own default (or limit) in place of anything outside these bounds
+ * (core/notifications: health.ts, store.ts): stored, they would be shown and not used.
+ */
+const INT_BOUNDS: Readonly<Record<string, readonly [min: number, max: number]>> = {
+  MEMRAIN_ALERT_CONNECTOR_STALL_HOURS: [1, 999_999],
+  MEMRAIN_ALERT_CONNECTOR_STALL_HOURS_MAIL: [1, 999_999],
+  MEMRAIN_ALERT_DISK_CLEAR_PERCENT: [1, 99],
+  MEMRAIN_ALERT_DISK_LOW_GB: [1, 999_999],
+  MEMRAIN_ALERT_DISK_LOW_PERCENT: [1, 99],
+  MEMRAIN_ALERT_JOBS_FAILING_COUNT: [1, 999_999],
+  MEMRAIN_ALERT_WEBHOOK_FAILING_COUNT: [1, 999_999],
+  MEMRAIN_NOTIFICATIONS_RETENTION_DAYS: [1, Number.MAX_SAFE_INTEGER],
+};
+
 export type ConfigValidation = { ok: true; value: string } | { ok: false; error: string };
 
 export function validateConfigValue(key: string, value: string, force = false): ConfigValidation {
@@ -450,6 +466,10 @@ export function validateConfigValue(key: string, value: string, force = false): 
     const maxDays = canon === LOOPS_FRESH_DAYS_KEY ? MAX_FRESH_DAYS : canon === LOOPS_EXTRACT_DAYS_KEY ? MAX_EXTRACT_DAYS : canon === "MEMRAIN_STAY_SIGNED_IN_DAYS" ? 30 : null;
     if (maxDays !== null && (n < 1 || n > maxDays)) {
       return { ok: false, error: `${canon} takes a number of days from 1 to ${maxDays}` };
+    }
+    const bounds = Object.hasOwn(INT_BOUNDS, canon) ? INT_BOUNDS[canon]! : null;
+    if (bounds !== null && (n < bounds[0] || n > bounds[1])) {
+      return { ok: false, error: `${canon} takes a whole number ${bounds[1] === Number.MAX_SAFE_INTEGER ? `of ${bounds[0]} or more` : `from ${bounds[0]} to ${bounds[1]}`}` };
     }
     return { ok: true, value: String(n) };
   }

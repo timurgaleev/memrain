@@ -40,6 +40,8 @@ export function sendError(code: string): string {
 export function errorSentence(e: unknown): string {
   // fetch() rejects with a TypeError when no answer came at all.
   if (e instanceof TypeError) return "Memrain could not be reached. Check your connection and try again.";
+  // An answer that is no JSON: something between the browser and Memrain sent a web page of its own.
+  if (e instanceof SyntaxError) return "Memrain gave an answer this page cannot read. Reload the page.";
   const said = e instanceof ApiError ? e.body["message"] : undefined;
   if (typeof said === "string" && said !== "") return said;
   // A cancelled passkey prompt carries its code beside a message for developers.

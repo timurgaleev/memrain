@@ -3,7 +3,7 @@
  * and prunes telemetry tables (volunteer events, write requests, request log),
  * decided write-gate holds with old receipts,
  * Telegram's expired link rows (core/telegram/store.ts purgeTelegram) and
- * expired OAuth tokens and codes.
+ * expired OAuth tokens and codes. It also closes spending holds that ran out.
  *
  * Soft-delete (documents + pages) and archive (documents) are reversible column
  * flips; this phase is the reaper that finally frees the row once it's older
@@ -27,6 +27,7 @@ import { purgeAdvice } from "../digest/advice-store.ts";
 import { purgeSettingsAudit } from "../settings-write.ts";
 import { purgeWriteGateRecords } from "../write-gate-row-holds.ts";
 import { OAuthProvider } from "../oauth-provider.ts";
+import { expireStaleReservations } from "../budget.ts";
 import { phaseFenceCheck, PhaseStoppedError } from "./phase-context.ts";
 
 export interface PurgeResult {
@@ -58,6 +59,8 @@ export interface PurgeResult {
   purged_write_gate: number;
   /** Expired sign-in tokens, authorization codes and spent refresh tokens. */
   purged_oauth_tokens: number;
+  /** Spending holds past their time that no answer settled. They no longer count, and a late charge still settles them. */
+  expired_spend_holds: number;
   /** Retention failures; a non-empty list marks the phase warn. */
   errors: string[];
 }
@@ -138,6 +141,13 @@ export async function purgePhase(
   } catch (e) {
     errors.push(`oauth_tokens: ${e instanceof Error ? e.message : String(e)}`);
   }
+  let expired_spend_holds = 0;
+  await phaseFenceCheck();
+  try {
+    expired_spend_holds = await expireStaleReservations(engine);
+  } catch (e) {
+    errors.push(`spend_holds: ${e instanceof Error ? e.message : String(e)}`);
+  }
   return {
     purged_documents_deleted: docs.purged_deleted,
     purged_documents_archived: docs.purged_archived,
@@ -157,6 +167,7 @@ export async function purgePhase(
     purged_settings_audit,
     purged_write_gate,
     purged_oauth_tokens,
+    expired_spend_holds,
     errors,
   };
 }

@@ -15,6 +15,7 @@
 import { SPEAKER_OWNER_KEY, speakerOwnerFromTurns } from "../speaker-owner.ts";
 import { guardSecrets, type SecretFinding } from "../secret-scan.ts";
 import { neutralizeOutsideText } from "../neutralize-outside-text.ts";
+import { CUT_NOTE } from "../cut-text.ts";
 import { OUTSIDE_NEUTRALIZED } from "../fence-carry.ts";
 import { calendarLoopSignals, chatLoopSignals, mailLoopSignals, type LoopSignals } from "../loops/signals.ts";
 import { FORWARD_MARKER } from "../loops/detect.ts";
@@ -584,7 +585,7 @@ export function renderDriveFile(ctx: ConnectorContext, file: DriveFile): Rendere
   if (link) lines.push(`Link: ${link}`);
   const text = g.text(file.text).trim();
   lines.push("", text === "" ? "_No text._" : text, "");
-  if (file.truncated) lines.push("_Only part of this file's text is stored: it is longer than the extraction cap._", "");
+  if (file.truncated) lines.push(CUT_NOTE, "");
 
   const truth = baseTruth(ctx, "file", file.id, created, modified);
   truth["name"] = title;

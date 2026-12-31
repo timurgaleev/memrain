@@ -28,7 +28,7 @@ import { callWithTruncationRetry } from "../llm/truncation.ts";
 import { parseModelJson } from "../llm/json-output.ts";
 import { isLlmAvailable } from "../llm/gateway.ts";
 import { isJunkEntityName } from "../entity-junk.ts";
-import { BudgetTracker, BudgetExhausted } from "../budget.ts";
+import { BudgetTracker, BudgetExhausted, isBudgetRefusal } from "../budget.ts";
 import { classifyFactsAbsorbError } from "../ingest-log.ts";
 import type { ChronicleDropCounts, ChronicleDropReason } from "./types.ts";
 import { hasJudgedAutoEvents, readAutoEvents, retireAutoEvents } from "./retire-events.ts";
@@ -529,11 +529,11 @@ async function runJudge(
     defaultJudge(opts.sonnetFn, modelId, (projected) => budget.widen(hold, modelId, projected));
   let result: ChronicleJudgeResult;
   try {
-    result = await budget.track(() => judge(judgeInput));
+    result = await budget.track(hold, () => judge(judgeInput));
   } catch (err) {
     budget.release(hold);
     if (isTransientJudgeError(err)) throw err;
-    return { skip: "judge_error" };
+    return { skip: isBudgetRefusal(err) ? "budget_exhausted" : "judge_error" };
   }
 
   // Price the (already-paid) call. A stub judge omits usage → nothing to record.

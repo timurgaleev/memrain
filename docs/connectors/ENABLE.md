@@ -7,8 +7,10 @@ channels, and Fireflies. It lists the switches
 in the order they must be thrown. Each one is safe alone, and nothing is
 fetched from a provider until every one of them is in place.
 
-Connectors are off by default. Four gates stand between a fresh install and a
-sync run, and all four must be open:
+A brand-new install starts with the last three of these four gates open and a
+$1.00 daily limit; an existing install keeps its settings. The connector key
+and the connected account are always yours to add. All four gates must be open
+for a sync run:
 
 | Gate | Where it lives | What happens while it is closed |
 |---|---|---|

@@ -19,6 +19,7 @@
  * and into the vault: errors carry a code, never the key or provider text.
  */
 import type { Engine } from "../engine/interface.ts";
+import { deadlockSafeTransaction } from "../retry.ts";
 import { heldByMember } from "../member-sources.ts";
 import { getSource } from "../sources.ts";
 import { cleanLabel, createAccount, findAccount, findAccountByUserId, freeCollidingRef, getAccount, readCredential, setAccountConfig, setAccountStatus, storeCredential, type ConnectorAccount } from "./accounts.ts";
@@ -66,8 +67,8 @@ const MESSAGES: Record<ApiKeyConnectErrorCode, string> = {
   member_not_ready: "the member is not enabled or has no personal space yet",
   not_team_brain: "members connect their own accounts only on a brain that serves several people",
   account_not_owned: "this account was connected by someone else; nothing was changed",
-  account_connected_elsewhere: "This account is already connected by someone else in this brain.",
-  account_in_other_source: "This login is already connected in another source of this brain; disconnect it there first.",
+  account_connected_elsewhere: "This account is already connected in Memrain under another owner.",
+  account_in_other_source: "This login is already connected in another source of Memrain; disconnect it there first.",
 };
 
 export class ApiKeyConnectError extends Error {
@@ -136,7 +137,7 @@ export async function connectApiKey(deps: ConnectDeps, input: ApiKeyConnectInput
   const tokens = { access_token: apiKey };
   // Asked before the transaction: the provider is never called while rows are locked.
   const storedKeyUser = await legacyKeyUser(deps, provider, await findAccount(deps.engine, source.id, provider.id, label));
-  return deps.engine.transaction(async (tx) => {
+  return deadlockSafeTransaction(deps.engine, async (tx) => {
     await placeIn(tx, source.id, placement);
     const found = await findAccount(tx, source.id, provider.id, label);
     // The account before its credential, the order a disconnect locks them in.
@@ -279,7 +280,7 @@ async function connectPastedToken(deps: ConnectDeps, provider: ConnectorProvider
   const userId = grant.identity.userId === undefined ? null : grant.identity.userId;
   const config = { [PASTED_TOKEN]: true, ...(userId === null ? {} : { [PROVIDER_USER_ID]: userId }) };
   const tokens = { access_token: token };
-  return deps.engine.transaction(async (tx) => {
+  return deadlockSafeTransaction(deps.engine, async (tx) => {
     await placeIn(tx, source.id, placement);
     // The provider's id pins the account: a renamed workspace keeps its row, its label and its cursors.
     const found = (userId === null ? null : await findAccountByUserId(tx, source.id, provider.id, userId))

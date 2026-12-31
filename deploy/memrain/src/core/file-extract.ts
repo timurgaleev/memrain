@@ -90,18 +90,51 @@ export function withFormatsRevision(reason: string): string {
   return `${reason}${REVISION_NOTE}`;
 }
 
-/** A `cut_short` refusal's text: the caps the file was read under, so a raised one reads it again (refusalIsStale). */
-function cutShortReason(limits: ExtractLimits): string {
-  return `no text in the part of the file that is read (at most ${limits.maxParts} pages, sheets or slides, ${limits.maxRows} rows, ${limits.maxChars} characters)`;
+/** The caps a file was read under, named in a refusal so a raised one reads it again (refusalIsStale). */
+function capsNote(limits: ExtractLimits): string {
+  return `(at most ${limits.maxParts} pages, sheets or slides, ${limits.maxRows} rows, ${limits.maxChars} characters)`;
 }
+
+/** Kept with a file whose first part was stored, so a raised cap reads it again (capsRaised). */
+export function cutNote(limits: ExtractLimits = extractLimitsFromEnv()): string {
+  return `only the first part of the file is stored ${capsNote(limits)}`;
+}
+
+/** Whether a cap is higher now than the ones named in `note` (cutNote). */
+export function capsRaised(note: string | null | undefined, limits: ExtractLimits = extractLimitsFromEnv()): boolean {
+  const m = /\(at most (\d+) pages, sheets or slides, (\d+) rows, (\d+) characters\)/.exec(note ?? "");
+  return m !== null && (limits.maxParts > Number(m[1]) || limits.maxRows > Number(m[2]) || limits.maxChars > Number(m[3]));
+}
+
+/** A `cut_short` refusal's text. */
+function cutShortReason(limits: ExtractLimits): string {
+  return `no text in the part of the file that is read ${capsNote(limits)}`;
+}
+
+/** Why the first part of a long file does not replace the page that is there (cut-text.ts). */
+export function cutTextRefusal(limits: ExtractLimits = extractLimitsFromEnv()): string {
+  return `the file is longer than the limit and only its first part was read ${capsNote(limits)}, so the page was left as it is; `
+    + `to store the whole file, raise ${LIMIT_ENV.maxChars}, ${LIMIT_ENV.maxParts} or ${LIMIT_ENV.maxRows}`;
+}
+
+/** Kept with a file of an earlier version that was read once more and is stored in full. */
+export const WHOLE_NOTE = "the whole file is stored";
+
+const PAGE_WAS_EDITED = "The page was changed after this file was stored on it";
+/** Why an import leaves a page alone that was edited since the last one (cut-text.ts). */
+export const EDITED_PAGE_REFUSAL = `${PAGE_WAS_EDITED}, so the page was left as it is and the file's text was not stored. `
+  + "To take the text of the file, copy what you want to keep from the page, delete the page and import again.";
+
+/** Whether a refusal is that one, also in the words of another version. */
+export const isEditedPageRefusal = (reason: string | null | undefined): boolean => (reason ?? "").startsWith(PAGE_WAS_EDITED);
 
 /**
  * True for a refusal the same bytes may no longer get: an `unsupported` one
- * made before the extractor learned its current formats, or a `cut_short` one
- * made under other caps than `limits`.
+ * made before the extractor learned its current formats, or one of a file cut
+ * under other caps than `limits`.
  */
 export function refusalIsStale(code: string | null | undefined, reason: string | null | undefined, limits: ExtractLimits = extractLimitsFromEnv()): boolean {
-  if (code === "cut_short") return reason !== cutShortReason(limits);
+  if (code === "cut_short" || code === "page_shrink_refused") return !(reason ?? "").includes(capsNote(limits));
   return code === "unsupported" && !(reason ?? "").endsWith(REVISION_NOTE);
 }
 
@@ -224,12 +257,14 @@ export async function extractInProcess(bytes: Uint8Array, filename: string, limi
     format = found.format;
     const parts = await run(found, bytes, budget);
     const text = tidy(budget.text());
+    // A reader stops at the cap, and only the text it no longer pushed would have marked the cut.
+    const truncated = budget.truncated || budget.full;
     if (text === "") {
-      if (budget.truncated) return { ok: false, code: "cut_short", reason: cutShortReason(limits), format };
+      if (truncated) return { ok: false, code: "cut_short", reason: cutShortReason(limits), format };
       const reason = format === "pdf" ? "the PDF has no text layer (scanned pages are not read)" : "the file holds no text";
       return { ok: false, code: "empty", reason, format };
     }
-    return { ok: true, text, format, parts, truncated: budget.truncated };
+    return { ok: true, text, format, parts, truncated };
   } catch (e) {
     if (e instanceof ExtractFailure) return { ok: false, code: e.code, reason: e.message, ...(format ? { format } : {}) };
     console.error("file-extract: unexpected error:", e instanceof Error ? e.message.slice(0, 500) : e);

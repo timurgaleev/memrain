@@ -119,6 +119,31 @@ export function isTransientBedrockError(err: unknown): boolean {
   return cls === "throttle" || cls === "timeout" || cls === "server" || cls === "quota";
 }
 
+/** The connection was never made. */
+const UNSENT_CODES = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN"]);
+
+/** The service turned the request away before the model ran, by name or by status. */
+const REJECTED_NAMES = new Set([
+  "ValidationException", "AccessDeniedException", "ThrottlingException", "TooManyRequestsException",
+  "ResourceNotFoundException", "ServiceQuotaExceededException", "ModelNotReadyException", "ExpiredTokenException",
+  "ExpiredToken", "UnrecognizedClientException", "InvalidSignatureException", "IncompleteSignature",
+  "MissingAuthenticationTokenException",
+]);
+const REJECTED_STATUS = new Set([400, 401, 403, 404, 413, 429]);
+
+/**
+ * Whether a failed call may still be on the bill. Only two things prove it is
+ * not: the request never left (no credentials, no connection), or the service
+ * turned it away before running it. Everything else leaves it open, a server
+ * error included: the model may have run.
+ */
+export function mayHaveBilled(err: unknown): boolean {
+  if (err instanceof BedrockHalted) return false;
+  const e = (typeof err === "object" && err !== null ? err : {}) as { name?: unknown; code?: unknown; $metadata?: { httpStatusCode?: unknown } };
+  if (e.name === "CredentialsProviderError" || UNSENT_CODES.has(String(e.code))) return false;
+  return !REJECTED_NAMES.has(String(e.name)) && !REJECTED_STATUS.has(Number(e.$metadata?.httpStatusCode ?? 0));
+}
+
 /** Raised instead of sending when the circuit is open for this call. */
 export class BedrockHalted extends Error {
   constructor(

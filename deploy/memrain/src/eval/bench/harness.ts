@@ -26,8 +26,9 @@
  * Zero model spend, measured. Chunks and queries are embedded with the
  * deterministic bag-of-words embedder, the intent comes from the zero-LLM
  * classifier, and every paid stage (rerank, graph rerank, expansion) is off.
- * The run reads its own database's spend ledger before and after, and a
- * nonzero delta fails it. A setting that would make the indexer call a model
+ * The run opens no spend ledger, so a stage that is not stubbed is refused
+ * unsent. Its own database's ledger is read before and after all the same, and
+ * a nonzero delta fails it. A setting that would make the indexer call a model
  * (contextual retrieval) refuses the run before anything is indexed.
  *
  * The brain lives in a mkdtemp directory and is removed afterwards; the
@@ -165,7 +166,7 @@ export async function openBenchBrain(opts: { includeMail?: boolean } = {}): Prom
     rmSync(dir, { recursive: true, force: true });
   };
   try {
-    await storage.init();
+    await storage.init({ scratch: true });
     opened = true;
     const engine = storage.engine();
     await registerSource(engine, { id: BENCH_VAULT_SOURCE, kind: "vault", pathPrefix: "/bench/vault/" });
@@ -197,6 +198,7 @@ export async function benchRankedPaths(storage: Storage, query: string, depth = 
     ...(live ? {} : { embedQuery: deterministicEmbedQuery }),
     noCache: true,
     noTelemetry: true,
+    refuseOverLimit: true,
     rerank: false,
     graphRerank: false,
     expansion: false,

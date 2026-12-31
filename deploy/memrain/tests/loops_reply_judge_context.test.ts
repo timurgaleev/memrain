@@ -201,6 +201,13 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(model.calls[0]!.user).toContain("[history]");
       expect(model.calls[0]!.user).toContain("the owner said no reply was needed");
       expect(await loopRow(e, "Referral contract")).toMatchObject({ status: "dropped", closed_by: "not_reply_needed" });
+      // Dropped from an app, for whatever reason: no word on the reply.
+      await e.query(`UPDATE open_loops SET reply_check = NULL WHERE summary LIKE '%"Referral deal"'`);
+      await e.query(`UPDATE open_loops SET status = 'open', closed_by = NULL, closed_at = NULL, reply_check = NULL, reply_check_key = NULL WHERE summary LIKE '%"Referral contract"'`);
+      const other = rulesStub();
+      await judgeReplyLoops(e, SRC, { llmFn: other.fn });
+      expect(other.calls[0]!.user).not.toContain("the owner said no reply was needed");
+      expect(other.calls[0]!.user).toContain("the owner closed it");
     } finally { await db.close(); }
   });
 

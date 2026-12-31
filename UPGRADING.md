@@ -1123,3 +1123,104 @@ before, and `label`, the shown name, may be sent instead of it or beside it.
 Rollback: stop the app, run `apply-migrations --down 277 --yes`, then `--down 276 --yes`, from
 a one-off container of the 0.57.0 image, then deploy `v0.56.1`. The names given to keys are forgotten; every key
 keeps working.
+
+## From 0.57 to 0.59
+
+0.58.0 and 0.59.0 are normal deploys: `git pull --ff-only`, then `bash deploy/deploy.sh`. There is
+nothing to do by hand.
+
+- **0.58.0**, migration 278: notes sent to the Telegram bot have their own switch for promises. Until you set it, it
+  follows the switch of VoiceNotes.
+- **0.59.0**, migration 279: Fireflies has its own switch, which follows the one of Teams until you set it. Migration 280
+  adds a place for a sealed copy of the VoiceNotes link, so that it can be shown again.
+
+The way back is under "Going back below 0.59" in the next section: undone without the preparation, a source you
+turned off can be read again.
+
+## From 0.59 to 0.60
+
+0.60.0 is a normal deploy: `git pull --ff-only`, then `bash deploy/deploy.sh`. The script
+stops the old server first; if you start Memrain another way, never let an old server run
+beside the new one. Let running agent jobs finish before you update: a paid call one of
+them was cut off in before migration 283 does not say which job it was for, so that job,
+picked up again after the update, does not count the call against its own limit. The daily
+limits count it.
+
+The first start applies migration 281, which lets a folder that is no longer read raise a
+notice, and **migration 283**, which keeps with every batch the price it was sent at and with
+every request the most it can cost. A batch already out during the update is collected as
+before. There is no migration 282 in this edition. **Migration 284** keeps with each page
+which text sent to `/ingest` came last, so that a text sent earlier never replaces it, also
+after its finished job was removed. It adds three empty columns and rewrites nothing. Normally no text waits
+during an update. One that does is written only when its page does not exist yet. Otherwise it is not written, and its job
+says that it may already be on the page: look at the page, then retry the job to write it anyway. A text sent after the
+update is written only over the page as it was when the text was accepted, or over texts accepted before it. Sending the
+same text again writes nothing new: the answer has `queued: false` and the state of the first job. The status code stays 202.
+
+**A call that costs more than was set aside** now counts in full against your limits; until
+now only the amount set aside counted. **At the daily limit** search goes on by words only and
+says so, and a paid call whose cost cannot be counted is refused.
+
+**Undo buttons sent to Telegram before the update** no longer change anything. The bot says
+where to bring the item back in Admin.
+
+**A Telegram message** that is being worked on during a normal restart goes on right after the start, at the latest about 70
+seconds later. After a crash it goes on after about six minutes.
+
+**A file longer than the reading limit** is stored in part. When you or an app then change its page, later imports leave the
+page alone, also when the whole file can be read by then, and list the file as failed with the reason. To take the text of the
+file, copy what you want to keep from the page, delete the page and import again. A note or fact Memrain added to the page is
+no such change. The same holds for a document of a connected drive: when a document stored in part changes, a page you edited
+is left alone and the document is listed as failed; for a document split over several pages, the message names the page. A
+document stored whole is replaced by its new version, and your edit is in the page's history. `memrain capture --file` follows
+the same rule for every file, also plain text, and keeps the tables Memrain added to the page. A title you changed on a captured
+page is replaced by the next capture and is not in the page's history.
+
+Earlier versions did not record whether a file was stored whole. The first folder import after the update therefore reads each
+file they stored once more, except images. A page that has the text already is not written again, so this costs no model calls;
+a page that holds only a part gets the rest if the limits allow it. A page you changed since is left alone; it is listed only
+when its file has text the page never got. A file whose time changed, or that got longer only behind the limit, does not
+change its page. After you raise `MEMRAIN_FILE_EXTRACT_MAX_CHARS`, `MEMRAIN_FILE_EXTRACT_MAX_PARTS` or
+`MEMRAIN_FILE_EXTRACT_MAX_ROWS`, files of a folder that are stored in part are read again once. A raised limit does not make a
+connector read unchanged documents again: they get the rest of their text when the document changes, as before.
+
+Update the server before the computers that send folders to it. Their first run after the update asks the server one short
+question for each file sent before, once, and every run asks once about the files the run before it sent.
+
+**A half-price batch sent by the earlier version** whose model has no price now is collected with its answers. Its cost is shown
+as unknown, and what was set aside for it counts until midnight UTC.
+
+Rollback, in this order:
+
+1. While 0.60 still runs, let it collect the half-price batches it has out, until the card Half-price fact
+   extraction on Spend no longer says that one is out. Migration 283
+   undone means that a batch still out is charged at the price in force when it is collected.
+2. Stop what sends to it (apps, imports, the Telegram bot). Let it send the Telegram replies it still keeps. 0.59 sends a kept reply that has a button as raw JSON, without the
+   button. None is left when `SELECT count(*) FROM telegram_updates WHERE pending_reply IS NOT NULL` gives 0.
+3. Stop the server.
+4. Run `apply-migrations --down 284 --yes`, then `--down 283 --yes` and `--down 281 --yes`, from a one-off container of the 0.60.0 image.
+5. Deploy `v0.59.0`.
+
+Undoing the migrations deletes for good; pages, facts and promises stay:
+
+- 284: the order of the texts sent to `/ingest`. A text sent earlier that still waits can then replace a later one.
+- 283: the price kept with each batch, the most each request in it can cost, which agent job a paid call was for, and the
+  marks that part of a cost is unknown. A call the provider turned away is counted as one Memrain refused.
+- 281: the notices about folders that are no longer read.
+
+**Going back below 0.59** also undoes 280 and 279, and below 0.58 also 278. The older release has one switch where the
+newer one has two. Never just clear the separate switch: its meetings or notes then follow the shared one and are read
+although you turned them off. Do the whole preparation before step 3, while 0.60 runs. Every other `memrain` command
+that opens the database puts the undone migrations back.
+
+- Set `MEMRAIN_LOOPS_EXTRACT` to 0.
+- Where Teams or Fireflies is off, set `MEMRAIN_LOOPS_EXTRACT_MEETINGS` to 0 and check it with
+  `memrain config get MEMRAIN_LOOPS_EXTRACT_MEETINGS`. Only then clear `MEMRAIN_LOOPS_EXTRACT_FIREFLIES`.
+- For 278 do the same with `MEMRAIN_LOOPS_EXTRACT_VOICE` and `MEMRAIN_LOOPS_EXTRACT_TELEGRAM`.
+- A switch may also be set in the environment, or stored under its old `MEMEX_` name: treat it the same way.
+
+Undoing 280 also deletes the stored copies of VoiceNotes links. The links keep working, but cannot be shown again.
+
+Then stop the server and run all the `--down` steps one after the other, from the highest number to the lowest.
+`apply-migrations` refuses while one of the separate switches is set; the down file run with `psql` does not see the
+environment. Set `MEMRAIN_LOOPS_EXTRACT` back once the older release runs.

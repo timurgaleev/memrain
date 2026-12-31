@@ -12,7 +12,7 @@ import { Storage } from "../core/storage.ts";
 import { withStorage } from "./with-storage.ts";
 import { hybridSearch } from "../core/search/index.ts";
 import { formatExplainList } from "../core/search/explain.ts";
-import { formatDegradedNotice, type SearchMeta } from "../core/search/search-meta.ts";
+import { formatDegradedNotice, spendNotice, type SearchMeta } from "../core/search/search-meta.ts";
 import { loadConfig } from "../core/config.ts";
 import { federatedReadScope } from "../core/sources.ts";
 import { parseSearchExclusions } from "../core/search/query-operators.ts";
@@ -55,6 +55,8 @@ export async function runSearch(
       // Human-readable attribution on stderr — stdout stays pipeable JSON.
       process.stderr.write(formatExplainList(hits));
     }
+    const notice = spendNotice(meta?.degraded);
+    if (notice !== null) process.stderr.write(`${notice}\n`);
     if (hits.length === 0 && meta) {
       process.stderr.write(`${formatDegradedNotice(meta)}\n`);
     }

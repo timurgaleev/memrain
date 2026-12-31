@@ -15,7 +15,9 @@ function writes(text: string): Record<string, number> {
 
 const audited = {
   "core/admin-passkey-store.ts": { dynamic: 1, reason: "Reserves an admin sign-in challenge or code in its own table, one of a fixed pair; never pages or facts" },
+  "core/capture-order.ts": { page_versions: 1, reason: "Marks the version a capture left on its page with the capture's place, inside that write's own transaction and lock; text, truth and version number unchanged" },
   "core/connectors/retention.ts": { pages: 2, page_versions: 1, entity_facts: 2, reason: "Hard delete of one account's connector page under slug locks, with its facts and a text-free receipt; retention detaches a hand-edited page instead, as a new version under the same locks; an upstream deletion soft-deletes through softDeleteLockedPage and marks the page's fence facts, as page_delete does" },
+  "core/cut-text.ts": { pages: 1, reason: "Puts the mark of a safe text back on a page whose own last import had it, under the page's slug lock and in the transaction of the import that then replaces the page" },
   "core/cycle/consolidate-facts.ts": { entity_facts: 2, reason: "Consolidation state and retirement" },
   "core/cycle/embed-facts.ts": { entity_facts: 1, reason: "Deferred embedding only" },
   "core/cycle/recompute-salience.ts": { pages: 1, reason: "Derived salience only" },
@@ -36,7 +38,7 @@ const audited = {
   "core/page-retype.ts": { pages: 1, reason: "Explicit type change" },
   "core/page-version-prune.ts": { page_versions: 2, reason: "Owner-run prune of the versions an approved preview named, after a verified export; restore re-inserts them exactly from that export" },
   "core/pages-purge.ts": { pages: 2, entity_facts: 1, dynamic: 1, reason: "Leftover rows of purged slugs, table by table from LEFTOVER_TABLES, never pages or facts. Expired soft-delete purge with transaction retry; retires the purged page's facts with a receipt" },
-  "core/pages.ts": { pages: 6, page_versions: 6, reason: "Canonical page mutations under slug locks" },
+  "core/pages.ts": { pages: 6, page_versions: 7, dynamic: 1, reason: "Canonical page mutations under slug locks; a rename moves the rows of a fixed list of side tables, never pages or facts; seedFirstVersion records the page as it is as version 1 when it has no version yet" },
   "core/purge-leftovers.ts": { pages: 1, page_versions: 1, entity_facts: 1, dynamic: 1, reason: "The restore inserts each exported leftover table back by name. Restore from an operator's purge-leftovers export: earlier page text as a new version under slug locks, and un-retires exactly the exported purge facts" },
   "core/mail-tier-restamp.ts": { pages: 1, page_versions: 1, reason: "Operator-run mail tier restamp: truth only (ingest_tier and facts_extraction), under slug locks, applied only with the preview's plan hash, one new version per page by the page's last writer; body, content_hash and updated_at unchanged, so nothing re-extracts" },
   "core/speaker-backfill.ts": { pages: 1, page_versions: 1, reason: "Operator-run speaker marker backfill: truth only, under slug locks, applied only with the preview's plan hash, one new version per page by the importer's writer; body, content_hash and updated_at unchanged, so nothing re-extracts" },

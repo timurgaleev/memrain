@@ -268,11 +268,11 @@ export async function recordDestinationOutcome(
 
 // ---- item links ----
 
-/** The base of every link: MEMRAIN_PUBLIC_URL when it is an https origin; null otherwise (no links then). */
+/** The base of every link: MEMRAIN_PUBLIC_URL when it is an https origin a browser can read; null otherwise (no links then). */
 export function publicBase(env: NodeJS.ProcessEnv = process.env): string | null {
   let base = (env.MEMRAIN_PUBLIC_URL ?? "").trim();
   while (base.endsWith("/")) base = base.slice(0, -1);
-  return /^https:\/\/[A-Za-z0-9.-]+(?::\d{1,5})?$/.test(base) ? base : null;
+  return /^https:\/\/[A-Za-z0-9.-]+(?::\d{1,5})?$/.test(base) && URL.canParse(base) ? base : null;
 }
 
 /** One random reference per item: a pointer to the item, never a credential. */

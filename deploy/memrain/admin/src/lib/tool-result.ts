@@ -4,6 +4,8 @@
 // type becomes null or a placeholder. Only a body that is not an object at all
 // throws ToolShapeError.
 
+import type { PageText } from "./page-parts.ts";
+
 export class ToolError extends Error {
   code: string;
   status: number;
@@ -89,7 +91,17 @@ export interface SearchHit {
   /** The link to the original, when the viewer may have it. */
   source_url: string | null;
 }
-export interface SearchResult { hits: SearchHit[]; hint: string | null }
+export interface SearchResult {
+  hits: SearchHit[];
+  hint: string | null;
+  /** `incomplete`: a part of the search failed, so a page may be missing. `no_sources`: the caller may read no source. */
+  state: "ok" | "incomplete" | "no_sources";
+  /** Which paid step the search left out and why, as a person reads it. */
+  notice: string | null;
+}
+
+/** Reasons that cost order or length only, never a match, and the ones `search_notice` tells about. */
+const HARMLESS_REASONS = new Set(["spend_limit_reached", "spend_off", "spend_request_too_large", "spend_stopped", "spend_unchecked", "paid_step_skipped", "expansion_failed", "rerank_skipped", "budget_truncated", "vector_candidates_incomplete", "keyword_zero"]);
 
 export function parseSearch(d: unknown): SearchResult {
   const o = root(d);
@@ -105,7 +117,10 @@ export function parseSearch(d: unknown): SearchResult {
       source_url: str(h.source_url),
     };
   });
-  return { hits, hint: str(o.hint) };
+  const why = isObj(o.hint) ? o.hint : {};
+  const reasons = [...strings(why.reasons), ...strings(isObj(o.meta) ? o.meta.degraded : null)];
+  const state = why.status === "grant_sources_empty" ? "no_sources" : reasons.some((r) => !HARMLESS_REASONS.has(r)) ? "incomplete" : "ok";
+  return { hits, hint: str(o.hint), state, notice: str(o.search_notice) };
 }
 
 // resolve_slugs
@@ -126,7 +141,7 @@ export interface Page {
   created_at: string | null;
   updated_at: string | null;
   source_id: string | null;
-  /** The service a connector page came from. */
+  /** The service a connector page or a recording came from. */
   connector: string | null;
   source_url: string | null;
   /** Why a page of this kind never has a link to its original. */
@@ -134,15 +149,17 @@ export interface Page {
 }
 
 function parsePageRow(p: Obj): Page {
+  const truth = isObj(p.compiled_truth) ? p.compiled_truth : {};
   return {
     slug: strOr(p.slug, ""),
     type: str(p.type),
     title: str(p.title),
-    markdown_body: strOr(p.markdown_body, ""),
+    markdown_body: strOr(p.markdown_body ?? p.body_window, ""),
     created_at: str(p.created_at),
     updated_at: str(p.updated_at),
     source_id: str(p.source_id),
-    connector: isObj(p.compiled_truth) ? str(p.compiled_truth.connector) : null,
+    // A recording keeps its number when a person gives its page another address.
+    connector: strOr(p.slug, "").startsWith("voicenotes/") || str(truth.voicenotes_id) !== null ? "voicenotes" : str(truth.connector),
     source_url: str(p.source_url),
     source_note: str(p.source_note),
   };
@@ -150,11 +167,12 @@ function parsePageRow(p: Obj): Page {
 
 export function parsePageGet(
   d: unknown,
-): { kind: "page"; page: Page; version: number; quarantined: boolean } | { kind: "ambiguous"; candidates: string[] } {
+): { kind: "page"; page: Page; /** The page's text: all of it, or the part that came. */ text: PageText; version: number; quarantined: boolean } | { kind: "ambiguous"; candidates: string[] } {
   const o = root(d);
   if (o.ok === false && o.error === "ambiguous_slug") return { kind: "ambiguous", candidates: strings(o.candidates) };
   const page = parsePageRow(isObj(o.page) ? o.page : {});
-  return { kind: "page", page, version: numOrNull(o.version) ?? 0, quarantined: isObj(o.quarantined) || o.quarantined === true };
+  const text = { text: page.markdown_body, next: numOrNull(o.next_offset), total: numOrNull(o.total_bytes) ?? 0, hash: isObj(o.page) ? strOr(o.page.content_hash, "") : "" };
+  return { kind: "page", page, text, version: numOrNull(o.version) ?? 0, quarantined: isObj(o.quarantined) || o.quarantined === true };
 }
 
 // page_list
@@ -165,7 +183,7 @@ export interface PageListRow {
   updated_at: string | null;
   created_at: string | null;
   source_id: string | null;
-  /** Meetings only: when it took place, and the service that recorded it (null: written by hand). */
+  /** Meetings only: when it took place, and the service that recorded it (null: added as a page). */
   held_at: string | null;
   recorded_by: string | null;
 }

@@ -3,11 +3,12 @@ import { api } from "../api.ts";
 import { useAsync, useNow } from "../hooks.ts";
 import type { AsyncState } from "../hooks.ts";
 import { Tile } from "../components/Tile.tsx";
-import { appIdEnd, fmtAgo, fmtInt, fmtUsd } from "../lib/format.ts";
+import { appIdEnd, fmtAgo, fmtInt, fmtKnownUsd, fmtUsd } from "../lib/format.ts";
+import { tellApart, tellSpendersApart } from "../lib/labels.ts";
 import { advancedHref } from "../lib/features.ts";
 import { modelName } from "../lib/model-name.ts";
 import { workName } from "../lib/work-names.ts";
-import { capUse } from "../admin-types.ts";
+import { capUse, paidOff, unknownCost } from "../admin-types.ts";
 import type {
   AdminTimeseries, AgentSpendRow, AgentUsageRow, FeedEvent, FullStats, HealthBody, HealthIndicators, JobsWatch, SpendReport, Stats,
 } from "../admin-types.ts";
@@ -64,9 +65,14 @@ function useFeed() {
 
 const CORPUS_WORDS = { pages: "pages", facts: "facts", entities: "people & things" } as const;
 
+/** A figure from a second read inside a tile: never a guess while it loads or after it failed. */
+const figure = <T,>(s: AsyncState<T>, of: (d: T) => React.ReactNode) => (s.status === "error" ? "not known" : s.data === null ? "…" : of(s.data));
+
+const cost = (r: SpendReport) => fmtKnownUsd(r.total_usd, r.calls, unknownCost(r));
+
 interface Chip { label: string; href: string; tone: "error" | "warning" }
 
-// System → Status: how the server is doing, for whoever runs it. Overview shows what needs a person.
+// System → Status: how the server is doing, for whoever runs it. Home shows what needs a person.
 export function StatusPage() {
   const now = useNow(5000);
   const health = useAsync<HealthBody>(() => api.health(), [], { intervalMs: HEALTH_MS });
@@ -87,6 +93,7 @@ export function StatusPage() {
   const last7 = (xs: number[]) => xs.slice(-7);
 
   const h = brain.data?.health ?? null;
+  const capName = tellSpendersApart(caps.data?.agents ?? []);
   const capRows = (caps.data?.agents ?? [])
     .map((r) => ({ row: r, use: capUse(r) }))
     .filter((r): r is { row: AgentSpendRow; use: number } => r.use !== null)
@@ -101,9 +108,10 @@ export function StatusPage() {
   }
   if (h && h.embed_coverage_pct === null) chips.push({ label: "We could not check how much of the text a search can find", href: "#features/embed-gaps", tone: "warning" });
   else if (h && h.embed_coverage_pct !== null && h.embed_coverage_pct < 0.99) chips.push({ label: `A search finds only ${pct(h.embed_coverage_pct)} of the text: catch up`, href: "#features/embed-gaps", tone: "warning" });
-  if (spend7.data && spend7.data.coverage.unpriced_calls > 0) chips.push({ label: `${fmtInt(spend7.data.coverage.unpriced_calls)} calls with no known price (7 days)`, href: "#spend", tone: "warning" });
+  const unknown7 = spend7.data ? unknownCost(spend7.data) : 0;
+  if (unknown7 > 0) chips.push({ label: `${fmtInt(unknown7)} call${unknown7 === 1 ? "" : "s"} with no known cost (7 days)`, href: "#spend", tone: "warning" });
   for (const c of capRows.filter((c) => c.use > 0.8)) {
-    chips.push({ label: `${c.row.client_name ?? c.row.client_id} at ${Math.round(c.use * 100)}% of its daily limit`, href: "#spend", tone: c.use >= 1 ? "error" : "warning" });
+    chips.push({ label: `${capName(c.row)} at ${Math.round(c.use * 100)}% of its daily limit`, href: "#spend", tone: c.use >= 1 ? "error" : "warning" });
   }
 
   const lastUpdate = Math.max(...[health, brain, stats, indicators, spend1, jobs].map((s) => s.updatedAt ?? 0));
@@ -113,16 +121,18 @@ export function StatusPage() {
     .filter((a) => a.usage.requests_today > 0)
     .sort((a, b) => b.usage.requests_today - a.usage.requests_today)
     .slice(0, 3);
+  const usageName = tellApart(agents.data?.agents ?? [], (a) => a.name);
   const topModel = [...(spend7.data?.by_model ?? [])].sort((a, b) => b.usd - a.usd)[0];
+  const unread = [spend7, caps].filter((s) => s.status === "error");
   // The live feed names an OAuth app by its client id and an API key by its name; only the client id needs a lookup.
-  const agentName = (id: string) => agents.data?.agents.find((a) => a.auth_type === "oauth" && a.id === id)?.name ?? id;
+  const agentName = (id: string) => { const a = agents.data?.agents.find((x) => x.auth_type === "oauth" && x.id === id); return a ? usageName(a) : id; };
 
   return (
     <>
       <div className="status-strip" role="status">
         <span className="strip-item">
-          <span className={`dot ${health.data ? (health.data.ok ? "dot-ok" : "dot-error") : health.status === "error" ? "dot-error" : "dot-idle"}`} />
-          {health.data ? <span className="mono">{health.data.version ?? "unknown version"}</span> : health.status === "error" ? "the server does not answer" : "checking…"}
+          <span className={`dot ${health.status === "error" ? "dot-error" : health.data ? (health.data.ok ? "dot-ok" : "dot-error") : "dot-idle"}`} />
+          {health.data && health.status !== "error" ? <span className="mono">{health.data.version ?? "unknown version"}</span> : health.status === "error" ? "the server does not answer" : "checking…"}
           {health.data?.maintenance === true && <span className="badge badge-write">maintenance</span>}
         </span>
         <span className="strip-item">
@@ -178,15 +188,17 @@ export function StatusPage() {
               <dl className="kv">
                 <dt>Failed calls</dt>
                 <dd className={(indicators.data?.error_rate_24h ?? 0) > 2 ? "error-text" : undefined}>
-                  {indicators.data ? `${indicators.data.error_rate_24h}%` : indicators.status === "error" ? "not known" : "…"}
+                  {figure(indicators, (i) => `${i.error_rate_24h}%`)}
                 </dd>
               </dl>
               <div className="tile-sub">Busiest apps today</div>
-              {topAgents.length === 0 ? (
-                <div className="tile-empty-inline">{agents.status === "error" ? "App usage did not load." : "No app has called today."}</div>
+              {agents.status === "error" ? (
+                <div className="tile-empty-inline">App usage did not load. <button className="btn-link" onClick={agents.reload}>Retry</button></div>
+              ) : topAgents.length === 0 ? (
+                <div className="tile-empty-inline">{agents.data === null ? "Loading…" : "No app has called today."}</div>
               ) : (
                 <ol className="rank">
-                  {topAgents.map((a) => <li key={a.id}><span className="mono">{a.name}</span><span className="num">{fmtInt(a.usage.requests_today)}</span></li>)}
+                  {topAgents.map((a) => <li key={a.id}><span className="mono">{usageName(a)}</span><span className="num">{fmtInt(a.usage.requests_today)}</span></li>)}
                 </ol>
               )}
             </>
@@ -196,14 +208,20 @@ export function StatusPage() {
         <Tile title="Spend" window="last 24h" help={<InfoTip id="tile.spend" />} state={spend1} intervalMs={SPEND_MS} now={now}>
           {(d) => (
             <>
-              <div className="tile-figure">{fmtUsd(d.total_usd)}<span className="tile-unit">{fmtInt(d.calls)} calls</span></div>
+              <div className="tile-figure">{cost(d)}<span className="tile-unit">{fmtInt(d.calls)} calls</span></div>
               {trends.data && <><Sparkline values={last7(trends.data.spend.map((r) => r.usd))} tone={2} /><span className="tile-sub spark-caption">7-day trend</span></>}
               <dl className="kv">
-                <dt>Last 7 days</dt><dd>{spend7.data ? fmtUsd(spend7.data.total_usd) : "…"}</dd>
-                <dt>Top model (7 days)</dt><dd className="ellipsis" title={topModel?.key ?? undefined}>{topModel ? (topModel.key ? modelName(topModel.key) : "unknown") : "none"}</dd>
+                <dt>Last 7 days</dt><dd>{figure(spend7, cost)}</dd>
+                <dt>Top model (7 days)</dt><dd className="ellipsis" title={topModel?.key ?? undefined}>{figure(spend7, () => (topModel ? (topModel.key ? modelName(topModel.key) : "unknown") : "none"))}</dd>
                 <dt>Closest to its limit today</dt>
-                <dd>{capRows[0] ? `${capRows[0].row.client_name ?? capRows[0].row.client_id} ${Math.round(capRows[0].use * 100)}%` : "no app has a limit"}</dd>
+                <dd>{figure(caps, (c) => (capRows[0] ? `${capName(capRows[0].row)} ${Math.round(capRows[0].use * 100)}%` : c.agents.some(paidOff) ? "none; paid calls are off for an app" : "no app has a limit"))}</dd>
               </dl>
+              {unread.length > 0 && (
+                <div className="tile-error tile-error-inline" role="alert">
+                  <span>Some of these numbers did not load.</span>
+                  <button className="btn-link" onClick={() => unread.forEach((s) => s.reload())}>Retry</button>
+                </div>
+              )}
             </>
           )}
         </Tile>
@@ -235,8 +253,8 @@ export function StatusPage() {
             <div className="corpus-label">{CORPUS_WORDS[k]} <InfoTip id={`corpus.${k}` as MetricId} /></div>
           </div>
         ))}
-        {corpus.status === "error" && corpus.data === null && (
-          <button className="btn-link corpus-retry" onClick={corpus.reload}>Counts failed to load. Retry</button>
+        {corpus.status === "error" && (
+          <button className="btn-link corpus-retry" onClick={corpus.reload}>{corpus.data === null ? "Counts failed to load. Retry" : `Counts are from ${fmtAgo(new Date(corpus.updatedAt ?? 0).toISOString(), now)}: the last read failed. Retry`}</button>
         )}
       </section>
 
@@ -278,7 +296,7 @@ export function StatusPage() {
 
       {/* The detail behind spend and caps lives on the Spend page; the tiles and the chips above flag what needs you. */}
       <p className="muted small mt-3">
-        Spend, last 7 days: {spend7.data ? fmtUsd(spend7.data.total_usd) : "…"} · <a href="#spend">Open Spend</a> for details and limits.
+        Spend, last 7 days: {figure(spend7, cost)} · <a href="#spend">Open Spend</a> for details and limits.
       </p>
     </>
   );
@@ -357,7 +375,7 @@ function TrendCharts({ trends, now }: { trends: AsyncState<AdminTimeseries>; now
                 values: d.spend.map((r) => r.by_model[m.key] ?? 0),
                 tone: i + 1,
               }))}
-              {...(d.brain_cap_usd !== null && d.brain_cap_usd > 0
+              {...(d.brain_cap_usd !== null
                 ? { refLine: { value: d.brain_cap_usd, label: `Current daily limit ${fmtUsdFine(d.brain_cap_usd)}` } }
                 : {})}
             />
@@ -467,7 +485,7 @@ export function SpendTable({ rows, label, name = (k) => k, none = "Not recorded"
             <tr key={r.key ?? "(none)"}>
               <td className="ellipsis" title={r.key ?? undefined}>{r.key === null ? none : name(r.key)}</td>
               <td className="num mono">{fmtInt(r.calls)}</td>
-              <td className="num mono">{fmtUsd(r.usd)}</td>
+              <td className="num mono">{fmtKnownUsd(r.usd, r.calls, r.unknown_calls ?? 0)}</td>
               <td className="bar-col" aria-hidden="true">
                 <span className="bar"><span className="bar-fill" style={{ width: `${max > 0 ? (r.usd / max) * 100 : 0}%` }} /></span>
               </td>
@@ -480,22 +498,23 @@ export function SpendTable({ rows, label, name = (k) => k, none = "Not recorded"
 }
 
 export function CapTable({ rows }: { rows: AgentSpendRow[] }) {
+  const name = tellSpendersApart(rows);
   return (
     <div className="table-wrap">
       <table className="stack-table">
-        <thead><tr><th>App</th><th className="num">Spent</th><th className="num">On hold</th><th className="num">Limit</th><th className="bar-col">Used</th></tr></thead>
+        <thead><tr><th>App</th><th className="num">Spent</th><th className="num">Set aside</th><th className="num">Limit</th><th className="bar-col">Used</th></tr></thead>
         <tbody>
           {rows.map((r) => {
             const use = capUse(r);
             const tone = use === null ? "" : use >= 1 ? " bar-error" : use > 0.8 ? " bar-warn" : "";
             return (
               <tr key={r.client_id}>
-                <th scope="row" title={r.client_id}>{r.client_name ?? r.client_id}</th>
+                <th scope="row" title={r.client_id}>{name(r)}</th>
                 <td data-label="Spent" className="num mono">{fmtUsd(Number(r.spent_cents_today) / 100)}</td>
-                <td data-label="On hold" className="num mono">{fmtUsd(Number(r.pending_cents) / 100)}</td>
-                <td data-label="Limit" className="num mono">{use === null ? "none" : fmtUsd(Number(r.cap_usd_per_day))}</td>
+                <td data-label="Set aside" className="num mono">{fmtUsd(Number(r.pending_cents) / 100)}</td>
+                <td data-label="Limit" className="num mono">{r.cap_usd_per_day === null ? "none" : fmtUsd(Number(r.cap_usd_per_day))}</td>
                 <td data-label="Used" className="bar-col">
-                  {use === null ? <span className="muted">no limit</span> : (
+                  {use === null ? <span className="muted">{paidOff(r) ? "Paid calls off" : "no limit"}</span> : (
                     <span className="bar-with-label">
                       <span className={`bar${tone}`}><span className="bar-fill" style={{ width: `${Math.min(100, use * 100)}%` }} /></span>
                       <span className="mono">{Math.round(use * 100)}%</span>

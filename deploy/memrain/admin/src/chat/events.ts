@@ -56,7 +56,12 @@ export interface ChatMessage {
   trace: TraceEvent[];
   created_at: string | null;
   saved_slug: string | null;
+  /** Its links that still work; null without one. */
+  shares: LiveShares | null;
 }
+
+/** `until`: when the last of them ends; `next`: when the first does; `ids`: which they are, none from an older server. */
+export interface LiveShares { count: number; until: string; next: string; ids: string[] }
 
 export interface ThreadDetail {
   thread: { id: string; title: string | null; created_at: string | null; updated_at: string | null };
@@ -200,7 +205,14 @@ function parseMessage(v: unknown): ChatMessage | null {
     trace: parseTraceList(v.trace),
     created_at: str(v.created_at),
     saved_slug: str(v.saved_slug),
+    shares: parseShares(v.shares),
   };
+}
+
+function parseShares(v: unknown): LiveShares | null {
+  const o = isObj(v) ? v : {};
+  const count = num(o.count), until = str(o.until);
+  return count !== null && count > 0 && until !== null ? { count, until, next: str(o.next) ?? until, ids: strings(o.ids) } : null;
 }
 
 export function parseThread(v: unknown): ThreadDetail {

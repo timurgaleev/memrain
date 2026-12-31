@@ -16,16 +16,16 @@
 import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import { registerSource } from "../src/core/sources.ts";
-import { putPage } from "../src/core/pages.ts";
+import { putPage, renamePage } from "../src/core/pages.ts";
 import { renderMeeting } from "../src/core/connectors/render.ts";
 import type { ConnectorContext, MeetingSentence } from "../src/core/connectors/model.ts";
 import { extractLoops, loopsExtractSources } from "../src/core/loops/extract.ts";
 import {
   addressedOwnerLabel, addressesOwner, attributionHolds, CONVERSATION_TEXT_CHARS, conversationText, decisionHolds, decisionMarked, labelIsOwner,
-  loopsExtractKinds, mentionsOwner, ownerLabels, quoteSpeaker, speakerTurns, type PageOwner,
+  loopsExtractKinds, mentionsOwner, ownerLabels, pageThreadRefSql, quoteSpeaker, speakerTurns, type PageOwner,
 } from "../src/core/loops/conversations.ts";
 import { judgedBody } from "../src/core/loops/reply-judge.ts";
-import { digestLoops } from "../src/core/loops/store.ts";
+import { digestLoops, muteLoop, ownerCloseLoop } from "../src/core/loops/store.ts";
 import { addMember, type MemberActor } from "../src/core/members.ts";
 import { setOwner } from "../src/core/brain-owner.ts";
 import type { LlmFn } from "../src/core/llm/haiku.ts";
@@ -433,6 +433,101 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         { summary: "Call the notary", quote: "call the notary about the lease by Monday", kind: "chat" },
         { summary: RU_TODO, quote: RU_PROMISE, kind: "meeting" },
       ]);
+    } finally {
+      await db.close();
+    }
+  });
+
+  // Value: protects=promises, the person's answers and mutes on a page that gets a new name; fails_when=the rename deletes them, or the next
+  // change of the transcript opens them a second time because their keys still name the old page; why_new=renames moved the scan row only.
+  it("keeps a renamed page's promises, their answers and their keys, also through the next change of the transcript", async () => {
+    const db = await open();
+    const e = db.storage.engine();
+    try {
+      await ownerBrain(db.storage);
+      const from = `voicenotes/${new Date(Date.now() - DAY).toISOString().slice(0, 10)}-moved`, to = "calls/moved";
+      const said = ["I'll send the offer to Lena by Friday.", "I will book the notary tomorrow.", "I will call the bank on Monday."];
+      const save = (slug: string, turns: string[]) => putPage(db.storage, {
+        slug, type: "note", title: "Lease", source_id: "default", ...VOICE_WRITER, compiled_truth: { voicenotes_id: "moved" },
+        markdown_body: `# Lease\n\n${vn(["Speaker 2", "Mark, what is next?"], ...turns.map((t): [string, string] => ["Speaker 1", t]))}`,
+      });
+      const s = stub((user) => answer({ owner: "Speaker 1", commitments: [...said, "I will order the desks."].filter((q) => user.includes(q)).map((q) => byMe(q, q)) }));
+      const run = () => extractLoops(e, "default", { llmFn: s.fn, sonnetFn: NOBODY, kinds: ALL, env: NAMES_ENV });
+      const held = async () => (await e.query<{ id: string; status: string; page_slug: string; evidence: Array<{ page_slug: string }>; keyed: boolean; snoozed: boolean }>(
+        `SELECT l.id::text AS id, l.status, l.page_slug, l.evidence, l.thread_ref = ${pageThreadRefSql("p")} AND starts_with(l.dedup_key, 'llm:' || l.thread_ref || ':') AS keyed,
+                l.snoozed_until IS NOT NULL AS snoozed FROM open_loops l JOIN pages p ON p.slug = l.page_slug ORDER BY l.id`)).rows;
+      await save(from, said);
+      expect(await run()).toMatchObject({ read: 1, opened: 3 });
+      const before = await held();
+      await ownerCloseLoop(e, undefined, Number(before[0]!.id), "done");
+      await e.query(`UPDATE open_loops SET snoozed_until = now() + interval '5 days' WHERE id = $1`, [before[1]!.id]);
+      expect((await renamePage(db.storage, from, to, { source_id: "default", manual: true })).renamed).toBe(true);
+      const kept = before.map((l, i) => ({
+        ...l, page_slug: to, status: i === 0 ? "done" : "open", snoozed: i === 1, evidence: l.evidence.map((x) => ({ ...x, page_slug: to })),
+      }));
+      expect(await held()).toEqual(kept);
+      expect(await run()).toMatchObject({ read: 0 });
+      await save(to, [...said, "I will order the desks."]);
+      expect(await run()).toMatchObject({ read: 1, opened: 1 });
+      expect((await held()).map((l) => [l.id, l.status, l.page_slug, l.snoozed]).slice(0, 3)).toEqual(kept.map((l) => [l.id, l.status, to, l.snoozed]));
+      expect(await held()).toHaveLength(4);
+      // A muted page stays muted under its next name.
+      await muteLoop(e, undefined, Number(before[2]!.id), "thread", true);
+      expect((await renamePage(db.storage, to, "calls/again", { source_id: "default", manual: true })).renamed).toBe(true);
+      await save("calls/again", said.slice(0, 1));
+      expect(await run()).toMatchObject({ candidates: 0 });
+    } finally {
+      await db.close();
+    }
+  });
+
+  // Value: protects=promises a reading run found, and an answer given to one, while their page is renamed; fails_when=the
+  // rename lets the run write rows under the old name after it moved the others, and deletes them with the old page;
+  // why_new=the case above renames with nobody reading; seam=none. no_claim=PGLite has one connection, so no overlap there.
+  it.skipIf(name === "PGLite")("a reading run that meets a rename loses no promise and reports none it did not keep", async () => {
+    const db = await open();
+    const e = db.storage.engine();
+    try {
+      await ownerBrain(db.storage);
+      const from = `voicenotes/${new Date(Date.now() - DAY).toISOString().slice(0, 10)}-met`, to = "calls/met";
+      const said = ["I'll send the offer to Lena by Friday.", "I will book the notary tomorrow."];
+      await putPage(db.storage, {
+        slug: from, type: "note", title: "Lease", source_id: "default", ...VOICE_WRITER, compiled_truth: { voicenotes_id: "met" },
+        markdown_body: `# Lease\n\n${vn(["Speaker 2", "Mark, what is next?"], ...said.map((t): [string, string] => ["Speaker 1", t]))}`,
+      });
+      const s = stub((user) => answer({ owner: "Speaker 1", commitments: said.filter((q) => user.includes(q)).map((q) => byMe(q, q)) }));
+      const run = () => extractLoops(e, "default", { llmFn: s.fn, sonnetFn: NOBODY, kinds: ALL, env: NAMES_ENV });
+      const held = async () => (await e.query<{ id: string; status: string; page_slug: string }>(`SELECT id::text AS id, status, page_slug FROM open_loops ORDER BY id`)).rows;
+      let resume = () => {}, reached = () => {};
+      const go = new Promise<void>((r) => { resume = r; });
+      const moved = new Promise<void>((r) => { reached = r; });
+      const over = <T extends object>(obj: T, patch: Partial<T>): T => new Proxy(obj, { get(t, k) {
+        if (k in patch) return patch[k as keyof T];
+        const v = t[k as keyof T];
+        return typeof v === "function" ? v.bind(t) : v;
+      } });
+      // The rename stands still right after it moved the promises there are.
+      const paused = over(e, { transaction: (fn) => e.transaction((tx) => fn(over(tx, { query: (async (sql: string, params?: unknown[]) => {
+        const r = await tx.query(sql, params);
+        if (sql.includes("UPDATE open_loops")) { reached(); await go; }
+        return r;
+      }) as Engine["query"] }))) });
+      const rename = renamePage(over(db.storage, { engine: () => paused }), from, to, { source_id: "default", manual: true });
+      await moved;
+      // The run waits for the rename, or writes at once where nothing holds it back: then a promise is answered too.
+      const reading = run();
+      const early = await Promise.race([reading.then(() => true), Bun.sleep(1500).then(() => false)]);
+      if (early) await ownerCloseLoop(e, undefined, Number((await held())[0]!.id), "done");
+      resume();
+      expect((await rename).renamed).toBe(true);
+      const read = await reading;
+      expect(await held()).toHaveLength(read.opened);
+      // The next run reads the page under its new name.
+      const next = await run();
+      expect(read.opened + next.opened).toBe(2);
+      const all = await held();
+      expect(all.map((l) => l.page_slug)).toEqual([to, to]);
+      expect(all.filter((l) => l.status === "done")).toHaveLength(early ? 1 : 0);
     } finally {
       await db.close();
     }

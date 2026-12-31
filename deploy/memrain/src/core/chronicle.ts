@@ -171,8 +171,8 @@ export async function getOnThisDay(
 
 /**
  * Most recent day an entity was seen — either its own page has a timeline row,
- * or an event page's `who` array references it (exact slug, or wikilink
- * substring). Finalized to a days_ago via the shared finalizer.
+ * or an event page's `who` array names it (the whole entry, or the target or
+ * label of a wikilink in it). Finalized to a days_ago via the shared finalizer.
  */
 export async function getLastSeen(
   storage: Storage,
@@ -180,8 +180,7 @@ export async function getLastSeen(
   opts: { asof?: string; excludeDiary?: boolean; sourceIds: readonly string[] },
 ): Promise<LastSeenResult> {
   const scope = requireScope(opts.sourceIds);
-  const like = `%${entity}%`;
-  const params: unknown[] = [entity, like, scope];
+  const params: unknown[] = [entity, scope];
   // "Last seen" is a PAST relation, but the chronicle legitimately stores
   // future events (a scheduled call, a planned milestone). Without an upper
   // bound one of those becomes the answer and finalizeLastSeen clamps the
@@ -201,7 +200,7 @@ export async function getLastSeen(
     WHERE (te.event_slug IS NULL OR ep.deleted_at IS NULL)
       AND ${timelineNotHeldSql("te")}
       AND (te.occurred_at AT TIME ZONE 'UTC')::date <= ${seenThrough}
-      AND ${scopeClause(3)}${opts.excludeDiary ? DIARY_EXCLUSION : ""}${andMemberLineage("timeline", "te.id")}
+      AND ${scopeClause(2)}${opts.excludeDiary ? DIARY_EXCLUSION : ""}${andMemberLineage("timeline", "te.id")}
       AND (
         p.slug = $1
         OR (ep.slug IS NOT NULL AND EXISTS (
@@ -209,7 +208,8 @@ export async function getLastSeen(
             CASE WHEN jsonb_typeof(ep.compiled_truth->'event'->'who') = 'array'
                  THEN ep.compiled_truth->'event'->'who' ELSE '[]'::jsonb END
           ) AS w(name)
-          WHERE w.name = $1 OR w.name LIKE $2
+          WHERE w.name = $1
+             OR EXISTS (SELECT 1 FROM regexp_matches(w.name, '\\[\\[([^][|]+)(?:\\|([^][]+))?\\]\\]', 'g') AS link(parts) WHERE $1 = ANY (link.parts))
         ))
       )
     ORDER BY te.occurred_at DESC, te.id DESC

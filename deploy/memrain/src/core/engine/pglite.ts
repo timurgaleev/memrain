@@ -94,7 +94,7 @@ export class PGliteEngine implements Engine {
     params: unknown[] = [],
   ): Promise<QueryResult<T>> {
     // A member's write outside a transaction runs in one, for its member check.
-    if (!this.inTransaction.getStore()?.open && needsMemberCheck(sql)) {
+    if (!this.inOpenTransaction() && needsMemberCheck(sql)) {
       return this.transaction((tx) => tx.query<T>(sql, params));
     }
     const r = await this.db.query<T>(sql, params);
@@ -129,7 +129,7 @@ export class PGliteEngine implements Engine {
     // Join only a transaction that is still open: a promise spawned inside one
     // and still running after it committed inherits the async context, and must
     // start its own transaction rather than run unguarded.
-    if (this.inTransaction.getStore()?.open) return fn(this);
+    if (this.inOpenTransaction()) return fn(this);
     const previous = this.txTail;
     let release!: () => void;
     this.txTail = new Promise<void>((resolve) => (release = resolve));
@@ -157,6 +157,10 @@ export class PGliteEngine implements Engine {
     } finally {
       release();
     }
+  }
+
+  inOpenTransaction(): boolean {
+    return this.inTransaction.getStore()?.open === true;
   }
 
   private txTail: Promise<void> = Promise.resolve();

@@ -88,6 +88,8 @@ export function carryForwardFences(
   const kept: Span[] = [];
   for (const s of spans) if (kept.length === 0 || s.start > kept[kept.length - 1]!.end) kept.push(s);
   if (kept.length === 0) return newBody;
+  // The same text once more: the page stays byte for byte, however its tables were set off.
+  if (outsideTables(newBody) === newBody && preservesOutsideText(old.markdown_body, newBody)) return old.markdown_body;
   const first = text(kept[0]!);
   const heading = KINDS.find(k => first.startsWith(`${k.heading}\n`) || first.startsWith(`${k.heading}\r\n`))?.heading;
   if (heading) {
@@ -103,13 +105,19 @@ export function carryForwardFences(
   return `${newBody}${sep}${kept.map(text).join("\n\n")}\n`;
 }
 
-/** A managed-table edit can keep provenance only when every outside byte stays put. */
+/**
+ * Whether `after` holds the text of `before` outside the tables Memrain keeps
+ * on a page. A table edit keeps provenance only then. The blank lines at the
+ * end do not count: a table is set off from the text by some. False when a
+ * table of `before` cannot be read.
+ */
 export function preservesOutsideText(before: string, after: string): boolean {
-  const oldOutside = outsideFences(before);
-  return oldOutside !== null && oldOutside === outsideFences(after);
+  const outside = outsideTables(before);
+  return outside !== null && outside.trimEnd() === outsideTables(after)?.trimEnd();
 }
 
-function outsideFences(body: string): string | null {
+/** A page's text without those tables; null when one of them cannot be read. */
+export function outsideTables(body: string): string | null {
   const split = body.split("\n");
   const lines = split.map((line, i) => i < split.length - 1 ? `${line}\n` : line);
   const spans: Span[] = [];

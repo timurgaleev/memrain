@@ -23,14 +23,22 @@
  * disconnected or replaced, while an answer was being written or during a
  * retry wait, gets nothing.
  *
- * A question gets one chat turn: the job claims it (`answering`) before the
- * turn starts, and a later run that finds it claimed (a crash or shutdown
- * mid-turn, a reply whose bookkeeping failed) sends a short "try again"
- * instead of spending a second answer. A note's page is named by the update
- * id and page_put leaves identical content unchanged, so a re-run writes
- * nothing new. A reply is retried as sendReply says by what the failure
- * tells about delivery, then the update is marked failed. An update already answered, failed or dropped
- * is skipped.
+ * One run works on an update at a time (store.ts holdUpdate): it holds the
+ * update from its first read to its end, every write is made in a transaction
+ * that holds it too, and a second run waits in the queue without using a
+ * retry. A run that finds its hold gone writes and sends nothing more.
+ *
+ * What a run saves carries the reply that tells of it, so the run after a
+ * crash sends that reply and does nothing twice. A question gets one chat
+ * turn: it is marked (`answering`) before the turn starts, and a later run
+ * that finds the mark but no answer (a crash or shutdown mid-turn) sends a
+ * short "try again" instead of spending a second answer. A note's page is
+ * named by the update id and only ever created, so whatever its writer changed
+ * since stays. A process that dies after Telegram took a reply and before that
+ * was saved leaves open whether it arrived: the next run sends it once more.
+ * Otherwise a reply is retried as sendReply says by what the failure tells
+ * about delivery, then the update is marked failed. An update already
+ * answered, failed or dropped is skipped.
  *
  * A plain message (no command, not forwarded) is read by the utility model
  * first (intent.ts): a question, a note, or feedback on the morning digest's
@@ -61,29 +69,36 @@ import { cutText, formatAnswer, replyForChatError, REPLIES } from "./reply.ts";
 import type { LlmFn } from "../llm/haiku.ts";
 import { classifyIntent, guessLang, itemsMeant, namesTime, withoutWhen, type IntentLang, type TelegramIntent } from "./intent.ts";
 import {
-  actionReply, actorFor, applyLoopAction, askedAbout, asksDay, backOn, badDayText, digestItems, digestLoopIds, isWhichText, localDay, noDigestText, parseCallbackData, recentDigest,
+  actionReply, actorFor, answerKeptText, applyLoopAction, askedAbout, asksDay, backOn, badDayText, digestItems, digestLoopIds, isPostponed, isWhichText, localDay, noDigestText, parseCallbackData, recentDigest,
   recordUndo, redrawDigest, savedText, TOASTS, undoLoops, undoMarkup, whichText, type Actor, type InlineKeyboard,
   cleanEntities, clipEntities, type MessageEntity,
 } from "./actions.ts";
-import type { OpenLoopRow } from "../loops/store.ts";
+import { publicBase } from "../digest/destinations.ts";
 import {
   botStatus,
   chatHolderLive,
   chatState,
   CHAT_ID_RE,
   claimAnswer,
+  finishedState,
+  holdUpdate,
   loadBotToken,
+  openUpdate,
   recordBotError,
   setChatThread,
-  takeSendLease,
+  leaseClock,
+  SEND_START_MS,
+  takeReplyLease,
   dropSendLease,
   extendSendLease,
   holdPendingReply,
   pendingReply,
   TELEGRAM_SEND_TIMEOUT_MS,
   setUpdateState,
+  takeRedraw,
   TelegramStateError,
-  updateState,
+  UpdateLostError,
+  type UpdateRun,
 } from "./store.ts";
 
 export { TELEGRAM_UPDATE_JOB_KIND };
@@ -127,8 +142,15 @@ const DEFAULT_SEND_DELAYS_MS = [1_000, 3_000];
 const MAX_SLEEP_MS = 30_000;
 /** Telegram's retry_after is honoured up to this. */
 const MAX_RATE_LIMIT_WAIT_MS = 10 * 60_000;
+/** How long a run waits in the queue while another one holds its update. */
+const HELD_WAIT_MS = 10_000;
+/** How often a run tries to save a paid answer, or that a reply was sent; a few minutes at the default delays. */
+const SAVE_TRIES = 60;
+/** A redraw waits this often, this long, for its turn before the job goes back to the queue. */
+const REDRAW_TRIES = 20;
+const REDRAW_WAIT_MS = 150;
 
-function parsePayload(raw: Record<string, unknown>): TelegramJobPayload {
+function parsePayload(raw: Record<string, unknown>, env: NodeJS.ProcessEnv): TelegramJobPayload {
   const p = raw as Partial<TelegramJobPayload>;
   if (typeof p.update_id !== "number" || !Number.isSafeInteger(p.update_id) || p.update_id < 0) {
     throw new UnrecoverableJobError("refused: telegram_update: update_id is required");
@@ -141,7 +163,7 @@ function parsePayload(raw: Record<string, unknown>): TelegramJobPayload {
       throw new UnrecoverableJobError("refused: telegram_update: callback is malformed");
     }
     // Checked again here (the webhook checked them first): a malformed entity is dropped, not acted on.
-    if (c.entities !== undefined) c.entities = cleanEntities(c.entities, c.text ?? "");
+    if (c.entities !== undefined) c.entities = cleanEntities(c.entities, c.text ?? "", publicBase(env));
   } else if (typeof p.text !== "string" || p.text.trim() === "") throw new UnrecoverableJobError("refused: telegram_update: text is required");
   if (p.reply_to !== undefined) {
     const r = p.reply_to as Partial<NonNullable<TelegramJobPayload["reply_to"]>>;
@@ -192,8 +214,8 @@ async function questionOwner(storage: Storage, memberId: string | null): Promise
 
 async function answerText(
   storage: Storage, p: TelegramJobPayload, question: string, holder: { memberId: string | null; threadId: string | null },
-  deps: TelegramJobDeps, signal?: AbortSignal, context?: string,
-): Promise<string | null> {
+  deps: TelegramJobDeps, signal: AbortSignal, context?: string,
+): Promise<{ text: string; threadId: string | null } | null> {
   const engine = storage.engine();
   const env = deps.env ?? process.env;
   const asker = await questionOwner(storage, holder.memberId);
@@ -203,23 +225,28 @@ async function answerText(
   try {
     // A member's turn writes as the member, so a disable mid-turn stops its writes too.
     const answer = await runAsMember(holder.memberId, () => runWithIsolation(access.isolation, access.folder, () => runChatTurn(
-      { storage, owner, env, ...(signal ? { signal } : {}), ...(deps.chat ?? {}) },
+      { storage, owner, env, signal, ...(deps.chat ?? {}) },
       { message: question, ...(thread !== undefined ? { threadId: thread } : {}), ...(context !== undefined ? { context } : {}) },
       () => {},
     )));
-    await setChatThread(engine, p.chat_id, answer.thread_id);
-    return formatAnswer(answer, deps.publicUrl ?? env.MEMRAIN_PUBLIC_URL, holder.memberId !== null);
+    return { text: formatAnswer(answer, deps.publicUrl ?? env.MEMRAIN_PUBLIC_URL, holder.memberId !== null), threadId: answer.thread_id };
   } catch (e) {
-    if (e instanceof ChatError) return replyForChatError(e.code);
+    // Stopped mid-turn (shutdown): the queue runs the job again, which sends "try again".
+    signal.throwIfAborted();
+    if (e instanceof ChatError) return { text: replyForChatError(e.code), threadId: null };
     console.error(`[telegram] answer failed: ${e instanceof Error ? e.name : "error"}`);
-    return REPLIES.error;
+    return { text: REPLIES.error, threadId: null };
   }
 }
 
 /**
  * Send the reply. Each attempt takes a send lease first (store.ts
- * takeSendLease), whose check `allowed` is: a chat revoked or relinked
- * meanwhile gets nothing. No transaction is held while Telegram answers. What
+ * takeReplyLease), whose check `allowed` is: a chat revoked or relinked
+ * meanwhile gets nothing, and a run that no longer holds the update (`run`)
+ * sends nothing. A run that died in its send leaves open whether the reply
+ * arrived: the next one sends it again, so it arrives twice at worst. No
+ * transaction is held while Telegram answers. A lease that took too long to
+ * get is given back and the job waits in the queue: no attempt was made. What
  * happens after a failure depends on what it says about delivery
  * (api.ts sendFailure):
  *   - never reached Telegram: retried after each of `sendRetryDelaysMs`;
@@ -231,21 +258,34 @@ async function answerText(
  *   - unknown outcome (timeout, 5xx, a broken answer): retried once at most,
  *     so a reply arrives twice at worst; its lease stays for UNCERTAIN_SEND_MS.
  * `held` is the lease a reply that waited in the queue kept; it ends once
- * the next attempt holds the chat (or finds it gone).
+ * the next attempt holds the chat (or finds it gone). The caller ends the
+ * update, then drops the lease it gets back.
  */
 async function sendReply(
-  engine: Engine, updateId: number, token: string, chatId: string, text: string, deps: TelegramJobDeps,
+  engine: Engine, run: UpdateRun, token: string, chatId: string, text: string, deps: TelegramJobDeps,
   allowed: (tx: Engine) => Promise<boolean>, held: string | null, markup: InlineKeyboard | null = null,
-): Promise<"sent" | "revoked"> {
+): Promise<{ lease: string } | { stop: "finished" | "revoked" }> {
   const delays = deps.sendRetryDelaysMs ?? DEFAULT_SEND_DELAYS_MS;
   let uncertainRetried = false;
   for (let attempt = 0; ; attempt++) {
-    const lease = await takeSendLease(engine, chatId, allowed);
+    run.signal.throwIfAborted();
+    const asked = leaseClock.now();
+    const taken = await takeReplyLease(engine, run.id, chatId, run.own, allowed);
     if (held !== null) {
       await dropSendLease(engine, held);
       held = null;
     }
-    if (lease === null) return "revoked";
+    if ("stop" in taken) return taken;
+    const { lease } = taken;
+    // Later attempts find this run's own lease, whose outcome is known here.
+    if (attempt === 0) uncertainRetried = taken.uncertain;
+    const late = leaseClock.now() - asked > SEND_START_MS;
+    if (late || run.signal.aborted) {
+      // Not sent. While an earlier send is uncertain the lease stays, so the next run knows of it.
+      if (!uncertainRetried) await dropSendLease(engine, lease);
+      run.signal.throwIfAborted();
+      throw new DeferJobError(new Date(Date.now() + HELD_WAIT_MS), "telegram_reply_late");
+    }
     let failure: unknown = null;
     try {
       await telegramCall(token, "sendMessage", {
@@ -257,10 +297,7 @@ async function sendReply(
     } catch (e) {
       failure = e;
     }
-    if (failure === null) {
-      await dropSendLease(engine, lease);
-      return "sent";
-    }
+    if (failure === null) return { lease };
     const kind = sendFailure(failure);
     if (kind === "uncertain") {
       // The lease stays: Telegram may still deliver this attempt.
@@ -279,8 +316,10 @@ async function sendReply(
     const wait = Math.min(retryAfter !== null ? retryAfter * 1000 : delays[attempt] ?? delays.at(-1) ?? 1000, MAX_RATE_LIMIT_WAIT_MS);
     if (wait > MAX_SLEEP_MS) {
       const until = Date.now() + wait;
-      await extendSendLease(engine, lease, until + TELEGRAM_SEND_TIMEOUT_MS + 60_000);
-      await holdPendingReply(engine, updateId, text, lease);
+      await run.write(async (tx) => {
+        await extendSendLease(tx, lease, until + TELEGRAM_SEND_TIMEOUT_MS + 60_000);
+        await holdPendingReply(tx, run.id, { text, markup }, lease);
+      });
       throw new DeferJobError(new Date(until), "telegram_rate_limited");
     }
     if (attempt >= delays.length) {
@@ -343,9 +382,13 @@ export function telegramNoteClientId(memberId: string | null): string {
  * Save a Telegram note as `telegram/<date>-<update id>` in the person's own
  * space, through the page_put dispatch under a principal that writes only
  * there and only under telegram/. A member's write runs as that member, so the
- * write guard refuses it once she is disabled.
+ * write guard refuses it once she is disabled. The page is only ever created:
+ * one already there, also one deleted since, stays as it is. `within` runs in
+ * the transaction that writes it.
  */
-export async function writeTelegramNote(storage: Storage, input: TelegramNoteInput): Promise<TelegramNoteOutcome> {
+export async function writeTelegramNote(
+  storage: Storage, input: TelegramNoteInput, within?: (tx: Engine, outcome: "saved" | "held") => Promise<void>,
+): Promise<TelegramNoteOutcome> {
   const target = await noteTarget(storage, input.memberId);
   if (target === null) return { outcome: "not_ready" };
   // The owner's own personal source is a member's source on a team brain: the write names the owner member.
@@ -367,11 +410,12 @@ export async function writeTelegramNote(storage: Storage, input: TelegramNoteInp
   const title = cutText(body.replace(/\s+/g, " "), NOTE_TITLE_MAX);
   const result = await runAsMember(writer, () => dispatchTool(storage, {
     name: "page_put",
-    arguments: { slug, type: "note", title, markdown_body: body, compiled_truth: { telegram_update_id: input.updateId }, written_by: clientId },
+    arguments: { slug, type: "note", title, markdown_body: body, compiled_truth: { telegram_update_id: input.updateId }, written_by: clientId, expected_version: 0 },
   }, {
     isPublic: false,
     authInfo: auth,
     ...(input.memberId !== null ? { memberPrincipal: `member:${input.memberId}` as const, trustCeiling: "member" as const } : {}),
+    ...(within !== undefined ? { withinWrite: (tx: Engine, written: { held?: unknown }) => within(tx, written.held !== undefined ? "held" : "saved") } : {}),
   }));
   const text = result.content?.[0]?.text ?? "{}";
   let parsed: { error?: unknown; held?: unknown } = {};
@@ -379,6 +423,13 @@ export async function writeTelegramNote(storage: Storage, input: TelegramNoteInp
   if (result.isError) {
     const code = typeof parsed.error === "string" && /^[a-z_]{1,64}$/.test(parsed.error) ? parsed.error : "unknown";
     if (NOTE_TERMINAL.has(code)) return { outcome: "refused", code };
+    if (code === "version_conflict") {
+      // scope: upstream the writer's own space; asks only whether this update's note is there, also when deleted since
+      const there = await storage.engine().query(
+        `SELECT 1 FROM pages WHERE slug = $1 AND source_id = $2 AND compiled_truth->>'telegram_update_id' = $3`, [slug, target.sourceId, String(input.updateId)]);
+      // Something else at this address: the note is not saved, and says so.
+      return there.rows.length > 0 ? { outcome: "saved", slug } : { outcome: "refused", code };
+    }
     throw new Error(`telegram_update: page_put failed (${code})`);
   }
   if (parsed.held === "source_busy") throw new Error("telegram_update: page_put failed (source_busy)");
@@ -408,25 +459,49 @@ export async function runTelegramUpdateJob(
   deps: TelegramJobDeps = {},
   signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
-  const p = parsePayload(raw);
-  const engine = storage.engine();
   const env = deps.env ?? process.env;
-  const state = await updateState(engine, p.update_id);
-  if (state === "answered" || state === "failed" || state === "dropped") return { update_id: p.update_id, skipped: state };
+  const p = parsePayload(raw, env);
+  const engine = storage.engine();
+  signal?.throwIfAborted();
+  const run = await holdUpdate(engine, p.update_id, signal);
+  const held = () => new DeferJobError(new Date(Date.now() + HELD_WAIT_MS), "telegram_update_in_flight");
+  if (run === null) throw held();
+  try {
+    return await handleUpdate(storage, p, run, deps, env);
+  } catch (e) {
+    if (!run.lost()) throw e;
+    const state = await finishedState(engine, p.update_id);
+    if (state === null) throw held();
+    return { update_id: p.update_id, skipped: state };
+  } finally {
+    await run.release();
+  }
+}
+
+/** The whole of one run, by the run that holds the update. */
+async function handleUpdate(
+  storage: Storage, p: TelegramJobPayload, run: UpdateRun, deps: TelegramJobDeps, env: NodeJS.ProcessEnv,
+): Promise<Record<string, unknown>> {
+  const engine = storage.engine();
+  const { signal } = run;
+  const end = (state: "answered" | "failed" | "dropped") => run.write((tx) => setUpdateState(tx, p.update_id, state));
+  await run.write((tx) => openUpdate(tx, p.update_id));
+  const state = await finishedState(engine, p.update_id);
+  if (state !== null) return { update_id: p.update_id, skipped: state };
 
   const chat = await chatState(engine, p.chat_id);
   const bot = await botStatus(engine);
   if (chat.state !== "approved" || !bot.enabled || !bot.connected) {
-    await setUpdateState(engine, p.update_id, "dropped");
+    await end("dropped");
     return { update_id: p.update_id, skipped: chat.state !== "approved" ? "chat_not_approved" : "bot_off" };
   }
   if (p.link_id === undefined || p.member_id === undefined || p.link_id !== chat.linkId || p.member_id !== chat.memberId) {
-    await setUpdateState(engine, p.update_id, "dropped");
+    await end("dropped");
     return { update_id: p.update_id, skipped: "chat_relinked" };
   }
   const holder = { memberId: chat.memberId, threadId: chat.threadId, linkId: chat.linkId };
   const dropped = async () => {
-    await setUpdateState(engine, p.update_id, "dropped");
+    await end("dropped");
     return { update_id: p.update_id, skipped: "person_not_live" };
   };
   if (!(await chatHolderLive(engine, holder.memberId))) return dropped();
@@ -435,36 +510,36 @@ export async function runTelegramUpdateJob(
     token = await loadBotToken(engine, env);
   } catch (e) {
     if (!(e instanceof TelegramStateError)) throw e;
-    await setUpdateState(engine, p.update_id, "failed");
+    await end("failed");
     await recordBotError(engine, e.code);
     throw new UnrecoverableJobError(`refused: telegram_update: ${e.code}`);
   }
 
-  if (p.callback !== undefined) return runButton(engine, p, holder, token, env, deps);
+  if (p.callback !== undefined) return runButton(engine, run, p, holder, token, env, deps);
   const said = p.text!;
   let message = classifyTelegramMessage(said, p.forwarded === true);
-  // A reply that waited out a long 429 in the queue goes out as it was written.
+  // A reply that waited out a long 429 in the queue, or was saved with the change it tells of, goes out as it was written.
   const pending = await pendingReply(engine, p.update_id);
   let lang: IntentLang = guessLang(said);
-  let feedback: { text: string; markup: InlineKeyboard | null } | null = null;
+  let feedback: Reply | null = null;
   // Only the owner's chats are read by the model; a chat kept from a database with members keeps the old rule.
-  if (pending === null && holder.memberId === null && isPlain(p)) {
+  const plain = pending === null && holder.memberId === null && isPlain(p);
+  if (plain && (await undoLoops(engine, p.update_id, p.chat_id)) !== null) {
+    // Changed by an earlier run that kept no reply (a release before this one): what it said and when is not known, so no Undo.
+    feedback = { text: answerKeptText(lang), markup: null };
+  } else if (plain) {
     // The model is paid: only for a chat still allowed.
     if (!(await stillAllowed(engine, p.chat_id, holder, token, env))) return dropped();
     const read = await readIntent(engine, p, holder.memberId, deps);
-    // The model took a moment: the chat may have moved meanwhile.
+    // The model took a moment: the job may have been stopped, or the chat moved, meanwhile.
+    signal.throwIfAborted();
     if (!(await stillAllowed(engine, p.chat_id, holder, token, env))) return dropped();
     if (read.intent !== null) {
       if (read.intent.lang !== "other") lang = read.intent.lang;
       if (read.intent.kind === "digest_feedback") {
-        await setUpdateState(engine, p.update_id, "answering");
-        // A run after a crash finds the loops closed already: it says again what the first run changed.
-        const before = read.actor !== null ? await undoLoops(engine, p.update_id, p.chat_id) : null;
-        feedback = before !== null && read.actor !== null
-          ? await replayFeedback(engine, p.update_id, read.actor, before, lang)
-          : read.actor === null || read.items.length === 0
-            ? { text: noDigestText(lang), markup: null }
-            : await applyFeedback(engine, p.update_id, p.chat_id, read.actor, read.intent, read.items, lang, said, p.reply_to?.text !== undefined && isWhichText(p.reply_to.text) ? p.reply_to.text : null, deps.now?.() ?? new Date());
+        feedback = read.actor === null || read.items.length === 0
+          ? { text: noDigestText(lang), markup: null }
+          : await applyFeedback(engine, run, p.chat_id, read.actor, read.intent, read.items, lang, said, p.reply_to?.text !== undefined && isWhichText(p.reply_to.text) ? p.reply_to.text : null, deps.now?.() ?? new Date());
       } else {
         message = { kind: read.intent.kind, body: said.trim() };
       }
@@ -475,6 +550,7 @@ export async function runTelegramUpdateJob(
   let outcome = "answered";
   if (pending !== null) {
     text = pending.text;
+    markup = pending.markup;
   } else if (feedback !== null) {
     text = feedback.text;
     markup = feedback.markup;
@@ -484,54 +560,103 @@ export async function runTelegramUpdateJob(
   } else if (message.kind === "digest") {
     // The choice is the person's, whichever of their chats it comes from (core/digest/daemon.ts).
     if (!(await stillAllowed(engine, p.chat_id, holder, token, env))) return dropped();
-    if (message.body !== "") await setDigestWanted(engine, holder.memberId, message.body === "on");
-    const on = await digestWanted(engine, holder.memberId);
-    text = message.body === "on" ? REPLIES.digestOn : message.body === "off" ? REPLIES.digestOff : REPLIES.digestStatus(on);
-    if (on && !digestFeatureOn(env)) text += REPLIES.digestNotYet;
+    text = await digestCommand(run, holder.memberId, message.body, env);
   } else if (message.kind === "note") {
-    await setUpdateState(engine, p.update_id, "answering");
     if (!(await stillAllowed(engine, p.chat_id, holder, token, env))) return dropped();
-    const note = await writeTelegramNote(storage, { memberId: holder.memberId, updateId: p.update_id, text: message.body, at: p.at ?? new Date().toISOString() });
+    const note = await writeTelegramNote(storage, { memberId: holder.memberId, updateId: p.update_id, text: message.body, at: p.at ?? new Date().toISOString() }, async (tx, saved) => {
+      await run.own(tx);
+      await holdPendingReply(tx, p.update_id, { text: saved === "held" ? REPLIES.held : savedText(lang), markup: null }, null);
+    });
     outcome = note.outcome;
     text = note.outcome === "saved" ? savedText(lang) : note.outcome === "held" ? REPLIES.held : note.outcome === "not_ready" ? REPLIES.notReady : REPLIES.notSaved;
-  } else if (!(await claimAnswer(engine, p.update_id))) {
-    // An earlier run started the turn and did not finish: no second paid answer.
-    text = REPLIES.error;
   } else {
     if (!(await stillAllowed(engine, p.chat_id, holder, token, env))) return dropped();
-    void telegramCall(token, "sendChatAction", { chat_id: p.chat_id, action: "typing" }, deps.fetch ? { fetch: deps.fetch } : {}).catch(() => {});
-    const answer = await answerText(storage, p, message.body, holder, deps, signal, p.reply_to?.text);
-    if (answer === null) return dropped();
-    text = answer;
-    // Stopped mid-turn (shutdown): the queue runs the job again, which sends "try again".
-    if (signal?.aborted) throw new Error("telegram_update: stopped before the reply");
+    const mine = await run.write(async (tx) => {
+      const claimed = await claimAnswer(tx, p.update_id);
+      // A job stopped by now has not begun the turn: nothing is saved and the next run does.
+      signal.throwIfAborted();
+      return claimed;
+    });
+    if (!mine) {
+      // An earlier run started the turn and did not finish: no second paid answer.
+      text = REPLIES.error;
+    } else {
+      void telegramCall(token, "sendChatAction", { chat_id: p.chat_id, action: "typing" }, deps.fetch ? { fetch: deps.fetch } : {}).catch(() => {});
+      const answer = await answerText(storage, p, message.body, holder, deps, signal, p.reply_to?.text);
+      if (answer === null) return dropped();
+      text = answer.text;
+      // Paid for: a run after this one sends it as it is.
+      await keepSaving(() => run.write(async (tx) => {
+        if (answer.threadId !== null) await setChatThread(tx, p.chat_id, answer.threadId);
+        await holdPendingReply(tx, p.update_id, { text: answer.text, markup: null }, null);
+      }), deps);
+    }
   }
   // An answer can take minutes, and a retry waits: the chat may have been
   // revoked or moved, its member disabled, or the bot disconnected or swapped,
   // meanwhile. Nothing is sent then.
-  let sent: "sent" | "revoked";
+  let sent: Awaited<ReturnType<typeof sendReply>>;
   try {
-    sent = await sendReply(engine, p.update_id, token, p.chat_id, text, deps, (tx) => stillAllowed(tx, p.chat_id, holder, token, env), pending?.lease ?? null, markup);
+    sent = await sendReply(engine, run, token, p.chat_id, text, deps, (tx) => stillAllowed(tx, p.chat_id, holder, token, env), pending?.lease ?? null, markup);
   } catch (e) {
-    if (e instanceof DeferJobError) throw e;
+    // Only Telegram's refusal ends the message. After a database error, or in a run that waits or was stopped, the queue sends the kept text.
+    if (!(e instanceof TelegramError)) throw e;
     const code = telegramErrorCode(e);
-    await setUpdateState(engine, p.update_id, "failed");
+    await end("failed");
     await recordBotError(engine, code);
     console.error(`[telegram] reply failed: ${code}`);
     throw new UnrecoverableJobError(`refused: telegram_update: ${code}`);
   }
-  if (sent === "revoked") {
-    await setUpdateState(engine, p.update_id, "dropped");
+  if ("stop" in sent) {
+    if (sent.stop === "finished") return { update_id: p.update_id, skipped: await finishedState(engine, p.update_id) };
+    await end("dropped");
     return { update_id: p.update_id, skipped: "revoked_before_reply" };
   }
-  await setUpdateState(engine, p.update_id, "answered");
+  // Telegram has the reply: true whoever holds the update by now, so saved without asking.
+  await keepSaving(() => setUpdateState(engine, p.update_id, "answered"), deps);
+  // After it: the lease is what tells the next run of this send.
+  await dropSendLease(engine, sent.lease);
   return { update_id: p.update_id, outcome, chars: text.length };
+}
+
+/**
+ * Save what cannot be done again: a paid answer, or that Telegram took the
+ * reply. Tried again while the database is away, or the next run would lose
+ * the answer or send the reply twice.
+ */
+async function keepSaving(save: () => Promise<void>, deps: TelegramJobDeps): Promise<void> {
+  for (let tried = 1; ; tried++) {
+    try {
+      return await save();
+    } catch (e) {
+      if (e instanceof UpdateLostError || tried >= SAVE_TRIES) throw e;
+      await sleep((deps.sendRetryDelaysMs ?? DEFAULT_SEND_DELAYS_MS).at(-1) ?? 1000);
+    }
+  }
 }
 
 /** Typed text the rule would call a note or a question: no command, not forwarded. The model reads only these. */
 function isPlain(p: TelegramJobPayload): boolean {
   return p.forwarded !== true && !(p.text ?? "").trim().startsWith("/");
 }
+
+/**
+ * `/digest`, `/digest on` and `/digest off`. A change is saved with its reply:
+ * run again, the command says the same and does not change a later choice.
+ */
+async function digestCommand(run: UpdateRun, memberId: string | null, body: string, env: NodeJS.ProcessEnv): Promise<string> {
+  return run.write(async (tx) => {
+    if (body !== "") await setDigestWanted(tx, memberId, body === "on");
+    const on = await digestWanted(tx, memberId);
+    let text = body === "on" ? REPLIES.digestOn : body === "off" ? REPLIES.digestOff : REPLIES.digestStatus(on);
+    if (on && !digestFeatureOn(env)) text += REPLIES.digestNotYet;
+    if (body !== "") await holdPendingReply(tx, run.id, { text, markup: null }, null);
+    return text;
+  });
+}
+
+/** A reply to send, with its button. */
+interface Reply { text: string; markup: InlineKeyboard | null }
 
 type DigestItem = { n: number; loop: { id: number; summary: string; loop_type: string } };
 
@@ -566,37 +691,30 @@ async function readIntent(
  * say which of several changes nothing and is asked.
  */
 async function applyFeedback(
-  engine: Engine, updateId: number, chatId: string, actor: Actor, intent: Extract<TelegramIntent, { kind: "digest_feedback" }>, items: DigestItem[],
+  engine: Engine, run: UpdateRun, chatId: string, actor: Actor, intent: Extract<TelegramIntent, { kind: "digest_feedback" }>, items: DigestItem[],
   lang: IntentLang, said: string, question: string | null, now: Date,
-): Promise<{ text: string; markup: InlineKeyboard | null }> {
+): Promise<Reply> {
   // The day is the model's reading: it counts when the person named a time, or the bot's own question had it.
   const until = intent.until !== undefined && (namesTime(said, intent.when) || (question !== null && asksDay(question, intent.until))) ? intent.until : undefined;
   const back = intent.action === "later" ? backOn(until, now) : null;
   if (intent.action === "later" && back === null) return { text: badDayText(lang), markup: null };
   const chosen = itemsMeant(intent.items, items, withoutWhen(said, intent.when));
   if (chosen === null) return { text: whichText(lang, intent.action, items.map((i) => ({ n: i.n, summary: i.loop.summary })), back?.day), markup: null };
-  const r = await applyLoopAction(engine, actor, intent.action, chosen.map((i) => i.loop.id), back?.at ?? null);
   const number = new Map(chosen.map((i) => [i.loop.id, i.n]));
-  // "Still open" changes nothing an Undo would put back.
-  const undo = r.changed.length > 0 && intent.action !== "keep";
-  if (undo) await recordUndo(engine, updateId, chatId, r.changed.map((l) => l.id));
-  return {
-    text: actionReply(lang, intent.action, r.changed.map((l) => ({ n: number.get(l.id) ?? 0, summary: l.summary })), r.refused.length, back?.day),
-    markup: undo ? undoMarkup(updateId, lang) : null,
-  };
-}
-
-/** The reply a first run of this update sent (or meant to): what it closed or postponed, with its Undo. */
-async function replayFeedback(
-  engine: Engine, updateId: number, actor: Actor, closed: number[], lang: IntentLang,
-): Promise<{ text: string; markup: InlineKeyboard | null }> {
-  // Numbered by their place in what was closed; the action read from the loops, not from a second model answer.
-  const items = await digestItems(engine, actor, closed);
-  const all = (is: (l: OpenLoopRow) => boolean) => items.length > 0 && items.every((i) => is(i.loop));
-  const later = all((l) => l.status === "open" && l.snoozed_until !== null);
-  const action = later ? "later" : all((l) => l.status === "done") ? "done" : "not_needed";
-  const day = later ? localDay(new Date(items[0]!.loop.snoozed_until!)) : undefined;
-  return { text: actionReply(lang, action, items.map((i) => ({ n: i.n, summary: i.loop.summary })), 0, day), markup: undoMarkup(updateId, lang) };
+  // The change, its Undo and the reply are saved together: a run after a crash says what this one did. One transaction
+  // also gives every item the same answer time, the one its Undo carries.
+  return run.write(async (tx) => {
+    const r = await applyLoopAction(tx, actor, intent.action, chosen.map((i) => i.loop.id), back?.at ?? null, { anew: true });
+    // "Still open" changes nothing an Undo would put back.
+    const undo = r.changed.length > 0 && intent.action !== "keep";
+    const reply = {
+      text: actionReply(lang, intent.action, r.changed.map((l) => ({ n: number.get(l.id) ?? 0, summary: l.summary })), r.refused.length, back?.day),
+      markup: undo ? undoMarkup(run.id, lang, r.changed) : null,
+    };
+    if (undo) await recordUndo(tx, run.id, chatId, r.changed.map((l) => l.id));
+    if (r.changed.length > 0) await holdPendingReply(tx, run.id, reply, null);
+    return reply;
+  });
 }
 
 /**
@@ -606,59 +724,117 @@ async function replayFeedback(
  * this chat and for its holder, listed it (an Undo: only loops its reply
  * closed), within the holder's write scope. The press is always answered (a
  * short toast); the digest is redrawn with its marks and buttons, or an Undo's
- * message loses its button. Nothing here calls a model.
+ * message loses its button. Nothing here calls a model. The change is saved
+ * with its toast before Telegram is told, and the update ends after the
+ * redraw: a press run again changes nothing more, it only tells and redraws.
+ * Redraws of one message go one after another (store.ts takeRedraw), each
+ * drawn once it has its turn, so two quick presses leave the later state.
  */
 async function runButton(
-  engine: Engine, p: TelegramJobPayload, holder: { memberId: string | null; linkId: string }, token: string, env: NodeJS.ProcessEnv,
+  engine: Engine, run: UpdateRun, p: TelegramJobPayload, holder: { memberId: string | null; linkId: string }, token: string, env: NodeJS.ProcessEnv,
   deps: TelegramJobDeps,
 ): Promise<Record<string, unknown>> {
   const cb = p.callback!;
   const allowed = () => stillAllowed(engine, p.chat_id, holder, token, env);
-  await setUpdateState(engine, p.update_id, "answering");
   if (!(await allowed())) {
-    await setUpdateState(engine, p.update_id, "dropped");
+    await run.write((tx) => setUpdateState(tx, p.update_id, "dropped"));
     return { update_id: p.update_id, skipped: "person_not_live" };
   }
+  const toast = await run.write(async (tx) => {
+    const kept = await pendingReply(tx, p.update_id);
+    if (kept !== null) return kept.text;
+    const said = await applyPress(tx, p, holder.memberId, deps.now?.() ?? new Date());
+    await holdPendingReply(tx, p.update_id, { text: said, markup: null }, null);
+    return said;
+  });
+  run.signal.throwIfAborted();
+  const call = deps.fetch ? { fetch: deps.fetch } : {};
+  // Best effort: a press not answered only spins a little longer in the app.
+  await telegramCall(token, "answerCallbackQuery", { callback_query_id: cb.id, text: toast }, call).catch(() => {});
+  const asked = leaseClock.now();
+  const turn = await redrawTurn(engine, p.chat_id, cb.message_id);
+  try {
+    // Drawn as the items stand now: a run that comes late must not put older marks back.
+    const edit = (await allowed()) ? await pressView(engine, p, holder.memberId, toast) : null;
+    run.signal.throwIfAborted();
+    // Too late to be over before the turn runs out.
+    if (leaseClock.now() - asked > SEND_START_MS) throw new DeferJobError(new Date(Date.now() + HELD_WAIT_MS), "telegram_redraw_late");
+    if (edit !== null && edit.text !== null) {
+      // "message is not modified" and the like change nothing that matters.
+      await telegramCall(token, "editMessageText", {
+        // Entities, not parse_mode: the text is Telegram's plain copy, and its formatting goes back as it came, moved by the marks.
+        chat_id: p.chat_id, message_id: cb.message_id, text: edit.text, entities: edit.entities, reply_markup: edit.markup,
+        link_preview_options: { is_disabled: true },
+      }, call).catch(() => {});
+    }
+  } finally {
+    // One that cannot be deleted now runs out on its own.
+    await turn.release().catch(() => {});
+  }
+  await run.write((tx) => setUpdateState(tx, p.update_id, "answered"));
+  return { update_id: p.update_id, outcome: "button", toast };
+}
+
+/** Wait for the turn to redraw a message; after a few seconds the job waits in the queue instead. */
+async function redrawTurn(engine: Engine, chatId: string, messageId: number) {
+  for (let i = 0; i < REDRAW_TRIES; i++) {
+    const turn = await takeRedraw(engine, chatId, messageId);
+    if (turn !== null) return turn;
+    await sleep(REDRAW_WAIT_MS);
+  }
+  throw new DeferJobError(new Date(Date.now() + 2_000), "telegram_redraw_in_flight");
+}
+
+/** What a press changes, in the transaction that keeps its toast; returns the toast. */
+async function applyPress(tx: Engine, p: TelegramJobPayload, memberId: string | null, now: Date): Promise<string> {
+  const cb = p.callback!;
   const action = parseCallbackData(cb.data);
-  const actor = action !== null ? await actorFor(engine, holder.memberId) : null;
+  const actor = action !== null ? await actorFor(tx, memberId) : null;
   let toast: string = TOASTS.gone;
-  let edit: { text: string | null; entities: MessageEntity[]; markup: InlineKeyboard } | null = null;
   if (action !== null && actor !== null) {
-    if (action.kind === "undo") {
-      const ids = await undoLoops(engine, action.updateId, p.chat_id);
+    if (action.kind === "undo" && action.answer === null) {
+      toast = TOASTS.oldUndo;
+    } else if (action.kind === "undo") {
+      const ids = await undoLoops(tx, action.updateId, p.chat_id);
       if (ids !== null) {
-        const r = await applyLoopAction(engine, actor, "reopen", ids);
+        const r = await applyLoopAction(tx, actor, "reopen", ids, null, { answer: action.answer });
         toast = TOASTS.undone(r.changed.length);
-        const text = cb.text !== undefined ? cutText(`${cb.text}\n\n↩ ${toast}`, 4096) : null;
-        // Appended at the end, so the message's own formatting keeps its places (cut only if the text was).
-        edit = { text, entities: text !== null ? clipEntities(cb.entities ?? [], text.length) : [], markup: { inline_keyboard: [] } };
       }
     } else {
-      const ids = await digestLoopIds(engine, p.chat_id, cb.message_id, actor.recipient);
+      const ids = await digestLoopIds(tx, p.chat_id, cb.message_id, actor.recipient);
       if (ids !== null && ids.includes(action.loopId)) {
-        const back = action.kind === "later" ? backOn(undefined, deps.now?.() ?? new Date()) : null;
-        const r = await applyLoopAction(engine, actor, action.kind, [action.loopId], back?.at ?? null);
+        const back = action.kind === "later" ? backOn(undefined, now) : null;
+        const r = await applyLoopAction(tx, actor, action.kind, [action.loopId], back?.at ?? null, action.kind === "reopen" ? { answer: action.answer } : {});
         toast = r.changed.length > 0
           ? action.kind === "reopen" ? TOASTS.reopened : action.kind === "done" ? TOASTS.done
             : back !== null ? TOASTS.later(ids.indexOf(action.loopId) + 1, back.day) : TOASTS.notNeeded
           : r.already.length > 0 ? TOASTS.already : TOASTS.refused;
-        edit = await redrawDigest(engine, actor, cb.text ?? null, cb.entities ?? [], ids);
+        if (action.kind === "later" && r.already.length > 0) {
+          const [item] = await digestItems(tx, actor, [action.loopId]);
+          if (item !== undefined && isPostponed(item.loop)) toast = TOASTS.postponed(localDay(new Date(item.loop.snoozed_until!)));
+        }
       }
     }
   }
-  const call = deps.fetch ? { fetch: deps.fetch } : {};
-  // Best effort: a press not answered only spins a little longer in the app.
-  await telegramCall(token, "answerCallbackQuery", { callback_query_id: cb.id, text: toast }, call).catch(() => {});
-  if (edit !== null && edit.text !== null && (await allowed())) {
-    // "message is not modified" and the like change nothing that matters.
-    await telegramCall(token, "editMessageText", {
-      // Entities, not parse_mode: the text is Telegram's plain copy, and its formatting goes back as it came, moved by the marks.
-      chat_id: p.chat_id, message_id: cb.message_id, text: edit.text, entities: edit.entities, reply_markup: edit.markup,
-      link_preview_options: { is_disabled: true },
-    }, call).catch(() => {});
+  return toast;
+}
+
+/** The message a press sits under as it should read now, with the marks and buttons left; null when it stays as it is. */
+async function pressView(
+  engine: Engine, p: TelegramJobPayload, memberId: string | null, toast: string,
+): Promise<{ text: string | null; entities: MessageEntity[]; markup: InlineKeyboard } | null> {
+  const cb = p.callback!;
+  const action = parseCallbackData(cb.data);
+  const actor = action !== null ? await actorFor(engine, memberId) : null;
+  if (action === null || actor === null) return null;
+  if (action.kind === "undo") {
+    if (action.answer === null || (await undoLoops(engine, action.updateId, p.chat_id)) === null) return null;
+    const text = cb.text !== undefined ? cutText(`${cb.text}\n\n↩ ${toast}`, 4096) : null;
+    // Appended at the end, so the message's own formatting keeps its places (cut only if the text was).
+    return { text, entities: text !== null ? clipEntities(cb.entities ?? [], text.length) : [], markup: { inline_keyboard: [] } };
   }
-  await setUpdateState(engine, p.update_id, "answered");
-  return { update_id: p.update_id, outcome: "button", toast };
+  const ids = await digestLoopIds(engine, p.chat_id, cb.message_id, actor.recipient);
+  return ids !== null && ids.includes(action.loopId) ? redrawDigest(engine, actor, cb.text ?? null, cb.entities ?? [], ids) : null;
 }
 
 export function registerTelegramHandler(storage: Storage, deps: TelegramJobDeps = {}): void {

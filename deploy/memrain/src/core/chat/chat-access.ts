@@ -372,4 +372,4 @@ async function evidenceReadable(engine: Engine, access: ChatOwnerAccess, ev: Ans
 }
 
 export const WITHHELD_ANSWER =
-  "This answer is withheld: it cites a page or take its owner can no longer read on this brain.";
+  "This answer is not shown any more: it used something that was forgotten or that you can no longer read.";

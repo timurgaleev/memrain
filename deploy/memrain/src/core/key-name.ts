@@ -21,18 +21,42 @@ export function keyLabel(raw: unknown): string | null {
   return label === "" || label.length > NAME_MAX ? null : label;
 }
 
-/** Gives a live key another name; false when there is none. */
-export async function renameKey(engine: Engine, name: string, label: string): Promise<boolean> {
+/** Old rows may share a name: then `id`, the row's own, says which one. */
+interface KeyChoice { name: string; id?: string }
+type KeyNotChosen = "not_found" | "name_not_unique";
+
+/** The one live key `key` means, held for the change; a name several share is refused, never guessed. */
+async function chooseKey(tx: Engine, key: KeyChoice): Promise<{ id: string; display_name: string | null } | KeyNotChosen> {
+  const live = await tx.query<{ id: string; display_name: string | null }>(
+    // scope: operator-only live keys of one name
+    `SELECT id::text AS id, display_name FROM access_tokens
+      WHERE name = $1 AND revoked_at IS NULL AND ($2::text IS NULL OR id::text = $2) FOR UPDATE`,
+    [key.name, key.id ?? null],
+  );
+  const [one, another] = live.rows;
+  if (one === undefined) return "not_found";
+  return another === undefined ? one : "name_not_unique";
+}
+
+/** Ends one live key at once and records who did it, and which key, in the same transaction. */
+export async function revokeKey(engine: Engine, key: KeyChoice, who: { actor: string; via: "cli" | "panel" }): Promise<{ id: string } | KeyNotChosen> {
   return engine.transaction(async (tx) => {
-    const was = await tx.query<{ id: string; display_name: string | null }>(
-      // scope: operator-only one key by its name
-      `SELECT id::text AS id, display_name FROM access_tokens WHERE name = $1 AND revoked_at IS NULL FOR UPDATE`,
-      [name],
-    );
-    if (was.rows.length === 0) return false;
-    if (was.rows.every((k) => k.display_name === label)) return true;
-    await tx.query(`UPDATE access_tokens SET display_name = $2 WHERE id::text = ANY($1::text[])`, [was.rows.map((k) => k.id), label]);
-    await recordAuthEvent(tx, { event: "key.renamed", outcome: "ok", via: "panel", credential: name, reason: `-> ${label}` });
-    return true;
+    const one = await chooseKey(tx, key);
+    if (typeof one === "string") return one;
+    await tx.query(`UPDATE access_tokens SET revoked_at = now() WHERE id::text = $1`, [one.id]);
+    await recordAuthEvent(tx, { event: "key.revoked", outcome: "ok", via: who.via, credential: key.name, reason: `by ${who.actor}, key ${one.id}` });
+    return { id: one.id };
+  });
+}
+
+/** Gives one live key another name. */
+export async function renameKey(engine: Engine, key: KeyChoice, label: string): Promise<"renamed" | KeyNotChosen> {
+  return engine.transaction(async (tx) => {
+    const one = await chooseKey(tx, key);
+    if (typeof one === "string") return one;
+    if (one.display_name === label) return "renamed";
+    await tx.query(`UPDATE access_tokens SET display_name = $2 WHERE id::text = $1`, [one.id, label]);
+    await recordAuthEvent(tx, { event: "key.renamed", outcome: "ok", via: "panel", credential: key.name, reason: `key ${one.id} -> ${label}` });
+    return "renamed";
   });
 }

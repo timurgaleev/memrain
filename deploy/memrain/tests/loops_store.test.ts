@@ -232,7 +232,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await storeThread(db.storage, SRC, "t2", [m("bob@example.com", [ME], 48, "Can you sign?")]);
       await sweepLoops(e, SRC, NOW);
       const [loop] = await openLoops(e);
-      expect((await closeLoop(e, undefined, loop!.id, "done"))!.closed_by).toBe("owner");
+      expect((await closeLoop(e, undefined, loop!.id, "done"))!.closed_by).toBe("owner_done");
       await sweepLoops(e, SRC, NOW);
       expect(await openLoops(e)).toEqual([]);
       // Their nudge is newer activity: the loop is theirs to reopen.
@@ -321,7 +321,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       s = await bySummary();
       expect([s["A?"].status, s["A?"].closed_by]).toEqual(["open", null]);
       expect([s["B?"].status, s["B?"].closed_by]).toEqual(["dropped", "muted"]);
-      expect([s["C?"].status, s["C?"].closed_by]).toEqual(["dropped", "owner"]);
+      expect([s["C?"].status, s["C?"].closed_by]).toEqual(["dropped", "owner_not_needed"]);
       // Lifting the thread mute brings the last one back.
       expect((await muteLoop(e, undefined, b, "thread", false, { now: NOW }))!.reopened).toEqual([b]);
     } finally { await db.close(); }

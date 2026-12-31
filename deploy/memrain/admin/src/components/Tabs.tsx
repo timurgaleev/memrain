@@ -12,7 +12,7 @@ export function Tabs({ label, titles, selected, onSelect, page = false, children
   titles: readonly string[];
   selected: number;
   onSelect: (i: number) => void;
-  /** The tabs split a whole page: they stand above its title, where the links between pages stand. */
+  /** The tabs split a whole page: they stand above its title, where the links between pages stand, and on a phone are one picker like them. */
   page?: boolean;
   children: ReactNode;
 }) {
@@ -45,6 +45,14 @@ export function Tabs({ label, titles, selected, onSelect, page = false, children
           </button>
         ))}
       </div>
+      {page && (
+        <div className="section-picker">
+          <label htmlFor={`${base}-pick`}>Section</label>
+          <select id={`${base}-pick`} value={selected} onChange={(e) => onSelect(Number(e.target.value))}>
+            {titles.map((t, i) => <option key={t} value={i}>{t}</option>)}
+          </select>
+        </div>
+      )}
       <div role="tabpanel" id={`${base}-panel`} aria-labelledby={`${base}-tab-${selected}`} className={page ? undefined : "tab-panel"}>
         {children}
       </div>

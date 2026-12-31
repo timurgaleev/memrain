@@ -22,7 +22,8 @@
 import type { Engine } from "../engine/interface.ts";
 import { endingAccess } from "../connectors/account-status.ts";
 import type { RowPosition } from "../page-list-cursor.ts";
-import { HEALTH_KINDS, healthKindsOff, healthProblems, type HealthOptions } from "./health.ts";
+import { healthKindsOff, healthProblems, type HealthOptions } from "./health.ts";
+import { HEALTH_KINDS } from "./health-kinds.ts";
 
 export const NOTIFICATION_KINDS = [
   "needs_reconnect",
@@ -194,6 +195,7 @@ export const HEALTH_BASELINE_KEY = "notifications.health_baselined_at";
 /** Health kinds added after the first ones: each is baseline on its own first run, so an upgrade pages for nothing already wrong. */
 export const KIND_BASELINE_KEYS: Readonly<Partial<Record<string, string>>> = {
   source_unread: "notifications.source_unread_baselined_at",
+  folder_stopped: "notifications.folder_stopped_baselined_at",
 };
 const baselineKey = (kind: string) => KIND_BASELINE_KEYS[kind] ?? HEALTH_BASELINE_KEY;
 

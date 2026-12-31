@@ -11,7 +11,7 @@
  * COALESCE(effective_date, updated_at) — cast to timestamptz so the compare is
  * temporal, never a lexical string compare across the "…T…" vs "… …+00" gap.
  */
-import { isPageKind, PAGE_KINDS, pageKindFilterSql, type PageKind } from "../meetings.ts";
+import { isPageKind, PAGE_KINDS, searchKindSql, type PageKind } from "../meetings.ts";
 import { OperationError } from "../operation-error.ts";
 import { validateSlugPrefix } from "../pages.ts";
 import { documentPageSlugsSql } from "../model-read-opt-out.ts";
@@ -66,7 +66,7 @@ export function pageRowFilterClauses(params: unknown[], f: PageFilters | undefin
   validatePageFilters(f);
   let sql = "";
   if (f.types?.length) sql += ` AND p.type = ANY($${params.push([...f.types])}::text[])`;
-  if (f.kind) sql += ` AND ${pageKindFilterSql("p", f.kind)}`;
+  if (f.kind) sql += ` AND ${searchKindSql("p", f.kind)}`;
   if (f.slugPrefix) sql += ` AND p.slug LIKE $${params.push(f.slugPrefix.replace(/([\\%_])/g, "\\$1") + "%")} ESCAPE '\\'`;
   if (f.minTrust !== undefined && f.minTrust !== "external") {
     sql += ` AND (${pageRankSql("p")}) >= $${params.push(trustRank(f.minTrust))}::int`;

@@ -11,6 +11,7 @@
  * this adapter exists earlier so the rest of the codebase can be written
  * once against the Engine interface.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import { readFileSync } from "node:fs";
 import postgres, { type Sql } from "postgres";
 import type { Engine, PoolerMode, QueryResult, ServerNotice } from "./interface.ts";
@@ -86,6 +87,20 @@ export function pgSslOption(url: string, env: NodeJS.ProcessEnv = process.env): 
   return { rejectUnauthorized: true, ca };
 }
 
+/**
+ * postgres-js sends every timestamptz parameter through `new Date`, which drops
+ * the microseconds: a value read as text and compared again never matched its
+ * own row. Text that names its offset goes to the server as it is, as PGLite does.
+ */
+const TIMESTAMPTZ = 1184;
+const HAS_OFFSET = /:\d{2}(?:\.\d+)?\s?(?:z|[+-]\d{2}(?::?\d{2}){0,2})$/i;
+const exactTimestamptz = {
+  to: TIMESTAMPTZ,
+  from: [TIMESTAMPTZ],
+  serialize: (x: string | number | Date): string => (typeof x === "string" && HAS_OFFSET.test(x) ? x : new Date(x).toISOString()),
+  parse: (x: string): Date => new Date(x),
+};
+
 /** The options postgres-js receives for `opts`. */
 export function buildPostgresOptions(opts: PostgresEngineOptions) {
   const max = opts.max ?? 10;
@@ -139,7 +154,7 @@ export class PostgresEngine implements Engine {
     }
     this.opts = opts;
     if (opts.pooler) this.pooler = opts.pooler;
-    this.sql = postgres(opts.url, { ...buildPostgresOptions(opts), onnotice: (n) => this.onNotice?.(n) });
+    this.sql = postgres(opts.url, { ...buildPostgresOptions(opts), types: { timestamptz: exactTimestamptz }, onnotice: (n) => this.onNotice?.(n) });
   }
 
   /** postgres-js takes one notice handler for the whole pool, so a statement that listens sets it while it runs. */
@@ -213,7 +228,8 @@ export class PostgresEngine implements Engine {
     // `UNSAFE_TRANSACTION`. Its sql.begin() is the supported path.
     // We wrap the inner sub-sql in an Engine façade so callers can
     // use the same shape across both adapters.
-    return this.sql.begin(async (sql) => {
+    const token = { open: true };
+    return this.inTransaction.run(token, () => this.sql.begin(async (sql) => {
       const tx: Engine = {
         kind: "postgres",
         root: this,
@@ -241,8 +257,14 @@ export class PostgresEngine implements Engine {
       };
       await assertCallerMemberEnabled(tx, { lock: true });
       return fn(tx);
-    }) as Promise<T>;
+    }).finally(() => { token.open = false; }) as Promise<T>);
   }
+
+  inOpenTransaction(): boolean {
+    return this.inTransaction.getStore()?.open === true;
+  }
+
+  private readonly inTransaction = new AsyncLocalStorage<{ open: boolean }>();
 
   /** Escape hatch — used by phase-10 migrate-engine. */
   rawSql(): Sql {

@@ -37,7 +37,7 @@ const SAVE_MESSAGES: Record<SaveError, string> = {
   write_refused: "The page write was refused. The server log says why.",
   slug_taken: "A page with this name already exists.",
   busy: "This answer is already being saved.",
-  folder_closed: "A folder rule closes the folder chat answers are saved in to you. Ask the brain owner for access.",
+  folder_closed: "A folder rule closes the folder chat answers are saved in to you. You can change the rule on Rules.",
   no_private_place: "Not everyone who reads the shared pages may see what this answer draws on, and you have no private source to save it in.",
 };
 
@@ -209,7 +209,8 @@ async function save(storage: Storage, owner: ChatOwner, messageId: number, membe
   if (grant && (await folderClosedTo(engine, grant.principal, grant.sourceId, base))) return refuse(409, "folder_closed");
   const derivedFrom = await storedEvidence(engine, messageId);
   for (let i = 1; i <= SLUG_ATTEMPTS; i++) {
-    const slug = i === 1 ? base : `${base}-${i}`;
+    // The last try is this message's own name: a question without Latin letters shares its name with every other one of the day.
+    const slug = i === 1 ? base : i < SLUG_ATTEMPTS ? `${base}-${i}` : `${base}-m${messageId}`;
     // The write's receipt commits with the page: a save retried after the
     // page was written but before its slug was recorded replays it instead of
     // finding the name taken and writing the answer again under the next one.

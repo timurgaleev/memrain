@@ -19,6 +19,9 @@
  * Saving the digest's "Send it" as on from the admin also switches its
  * background task on, in the same transaction: one switch.
  *
+ * The place pages about people are saved in must be a source only the owner
+ * reads, asked in that transaction too.
+ *
  * Any refusal rolls the whole batch back and reports each change's verdict.
  */
 import type { Engine } from "./engine/interface.ts";
@@ -34,6 +37,7 @@ import {
   projectLiveSetting,
   redactConfigValue,
 } from "./runtime-config.ts";
+import { sourceSettingProblem } from "./owner-only.ts";
 import { bootState, dbConfigDisabled } from "./settings-effective.ts";
 import { guardFallback, guardMode, guardRank, settingDef, type SettingApply, type SettingDef } from "./settings-registry.ts";
 
@@ -97,7 +101,10 @@ interface Planned {
 export function valueProblem(canon: string, v: string): string | null {
   if (Buffer.byteLength(v, "utf8") > MAX_VALUE_BYTES) return `${canon} takes at most ${MAX_VALUE_BYTES} bytes`;
   if (CONTROL_RE.test(v)) return `${canon} cannot hold a line break or other control character`;
-  return settingDef(canon)?.validate(v) ?? null;
+  const def = settingDef(canon);
+  if (!def) return null;
+  const typed = validateConfigValue(canon, v, true);
+  return typed.ok ? def.validate(v) : typed.error;
 }
 
 type Refusal = Extract<WriteResult, { ok: false }>;
@@ -260,6 +267,12 @@ export async function writeSettings(
       planned.forEach((p, i) => {
         if (!("ok" in p)) results[i] = judge(p, rows, actor);
       });
+      for (const [i, p] of planned.entries()) {
+        if ("ok" in p || p.value === null || !results[i]!.ok) continue;
+        // Locked, so a source this batch names stays what it is until the commit.
+        const problem = await sourceSettingProblem(tx, p.canon, p.value, true);
+        if (problem) results[i] = refuse(p.change.key, "invalid", problem);
+      }
       if (results.some((r) => !r.ok)) throw new Rollback();
 
       for (const [i, p] of planned.entries()) {

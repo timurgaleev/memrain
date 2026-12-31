@@ -53,7 +53,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
   it("holds an ambiguous import without altering body, versions or fact identities", async () => {
     const s = session("ambiguous-carry");
     const slug = "transcripts/chatgpt/ambiguous-carry-p1";
-    const written = await putPage(db.storage, { slug, markdown_body: withFence("Legacy source."), compiled_truth: {} });
+    const written = await putPage(db.storage, { slug, markdown_body: withFence("Legacy source."), compiled_truth: { conversation_id: s.id, part: 1 }, written_by: "transcripts-ingest" });
     await reconcileFactsForPage(db.storage, slug, written.content_hash, "default");
     const snapshot = async () => ({
       page: (await db.storage.engine().query("SELECT * FROM pages WHERE slug=$1", [slug])).rows,

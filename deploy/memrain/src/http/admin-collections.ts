@@ -207,7 +207,7 @@ async function overview(engine: Engine, publicBearer: boolean): Promise<Record<s
     credentials: creds,
     // Who changed access last, for "Changed by X at T. Reload." after a 409.
     last_change: (await engine.query<{ actor: string; via: string; action: string; at: string }>(
-      `SELECT actor, via, action, created_at::text AS at FROM collection_audit ORDER BY id DESC LIMIT 1`,
+      `SELECT actor, via, action, created_at::text AS at FROM collection_audit WHERE action <> 'pages_download' ORDER BY id DESC LIMIT 1`,
     )).rows[0] ?? null,
   };
 }
@@ -217,7 +217,7 @@ async function whoReads(engine: Engine, sourceId: string): Promise<Response> {
   if (src.rows.length === 0) return json({ error: "not_found", message: `unknown source "${sourceId}"` }, 404);
   const state = await readAccessState(engine);
   if (state.model !== "collections") {
-    return json({ source_id: sourceId, model: state.model, known: false, reason: "The brain still reads through per-credential lists until the switch." });
+    return json({ source_id: sourceId, model: state.model, known: false, reason: "Memrain still reads through per-credential lists until the switch." });
   }
   let rows: CollectionRows | null = null;
   try {

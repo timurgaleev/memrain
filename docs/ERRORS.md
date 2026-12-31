@@ -46,7 +46,7 @@ the entry below.
 | [`link_interval_conflict`](#link_interval_conflict) | conflict | no | 1 | The link's dates overlap a recorded value |
 | [`mass_delete_refused`](#mass_delete_refused) | refused | no | 1 | Too many deletions at once |
 | [`not_found`](#not_found) | not_found | no | 1 | Nothing by that name is visible to you |
-| [`page_shrink_refused`](#page_shrink_refused) | refused | no | 1 | The write would shrink the page sharply |
+| [`page_shrink_refused`](#page_shrink_refused) | refused | no | 1 | The new text may be only a part of the page |
 | [`page_too_large`](#page_too_large) | invalid_request | no | 2 | The page body is over the size limit |
 | [`permission_denied`](#permission_denied) | permission | no | 1 | This credential may not do that |
 | [`precondition_required`](#precondition_required) | invalid_request | no | 2 | The overwrite must name the version it read |
@@ -187,11 +187,11 @@ the entry below.
 
 ### page_shrink_refused
 
-**The write would shrink the page sharply.** Class: refused. Retryable: no. CLI exit: 1.
+**The new text may be only a part of the page.** Class: refused. Retryable: no. CLI exit: 1.
 
-**What happened.** A full-body write would replace a much larger stored body with a much smaller one, which usually means a truncated draft rather than an intended rewrite.
+**What happened.** A full-body write would replace a long page with a shorter text. One `page_get` answers with at most 256 KiB, so for a longer page any shorter text is refused; for a page over 128 KiB, an unchanged piece of it; and under `MEMRAIN_REQUIRE_WRITE_PRECONDITION`, less than half of a page over 32 KiB. A file cut at the extraction limit is refused the same way over a page that is clearly longer (by more than a tenth) or holds a whole text. A file is also refused over a page that was edited after the first part of that file was stored on it; nothing was overwritten.
 
-**What to do.** Use `page_edit` or `page_append` for a partial change. To replace the body on purpose, pass `allow_shrink: true`.
+**What to do.** Use `page_edit` to change a part and `page_append` to add text. If the shorter text is the whole new page, pass `allow_shrink: true`. For a cut file, raise the limit that the message names and send the file again.
 
 ### page_too_large
 

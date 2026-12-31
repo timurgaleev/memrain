@@ -48,6 +48,57 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.60.0] — 2026-12-31
+
+### Added
+
+- **All your promises on one page.** Promises in the menu lists what you promised, what others promised you, who waits for your answer, and older promises to check, with Done, Not needed, Later and Undo. Search, source and date narrow the list.
+- **Forget a wrong fact.** Matching copies go too, and the same source does not teach it again.
+- **Download the pages** gives one ZIP file of plain text files.
+
+### Changed
+
+- **Every paid model call goes one way.** Its full maximum is set aside in one step against every limit that applies, before it is sent, and settled once afterwards: charged, known to be free, or unknown. An unknown one counts until midnight UTC. A call that cost more than was set aside now counts in full. Migration 283 keeps the price a half-price batch was sent at.
+- **Search goes on at the daily limit.** It finds pages by words only and says so (`search_notice`).
+- **Spend tells what is not known.** "Spent today" and "Set aside today, cost not known yet" are two figures; a limit of zero reads "paid calls are off"; a total with calls of unknown cost says it is not complete.
+- **Long pages open in parts**, with Show all. A passage opens at its place.
+- **A recording sent again keeps your work.** Text you added to its page stays, a transcript you changed is not replaced, and a page you deleted stays deleted. The VoiceNotes card says what happened to the last recording.
+- **Undo in Telegram takes back only its own answer.** An Undo button sent before this release changes nothing and says where to bring the item back.
+- **To review** reaches and searches every proposal and held entry, and says what a yes does.
+- Below 1100 px every table is a list of cards with its labels. Numbers that wait for a restart, failed reads and unknown values each say so instead of showing an old value or 0.
+
+### Fixed
+
+- **A cut text never replaces a whole or clearly longer one**, and a capture that runs late or again does not write over a newer one or over what a person saved.
+- **Renaming a page keeps its promises, answers and mutes**, also while the page is being read for promises.
+- **Answers check their quotes and sources**, and Search and Ask say when they did not finish.
+- **Topic pages of a large memory are not written, and paid for, again every night** when their sources and the model are unchanged.
+- A file of exactly the size limit is no longer reported as cut; `allow_shrink` works on pages over 256 KB.
+- A folder on the server that is no longer read raises an alert. Migration 281.
+- The Promises list opens in about a tenth of a second on a large memory; it took two seconds.
+- The address book can never be opened to others.
+- **Revoking a key ends that key only** and is recorded. A name that several active keys share is refused; `memrain auth revoke <name> --id <id>` names one.
+- "Save them in" for pages about people is a list of the sources that work, not a free text field.
+- **One run at a time works on a Telegram message.** A note sent twice never writes over a page, a question gets one answer, and a reply Telegram accepted is not sent again while the server runs. After a restart a pressed button is finished without doing the action again, and quick presses leave the buttons as the items stand.
+- **Approving a replacement for a standing rule finishes** on Postgres; the card stayed in the list. A correction sent or approved while its page is being renamed no longer leaves a card that cannot be approved, or a second copy of the fact.
+- A Telegram message that arrives in the moment the server stops is no longer lost, and a finished answer is kept and sent when the database fails for a moment.
+- A new Telegram link stays on the page when an earlier link was used.
+- Two apps never read the same when you give access: part of their ids is shown until they differ.
+- Lists of notifications no longer skip entries made in the same millisecond.
+- When a conversation or a long document gets shorter, a part that somebody else wrote on stays as it is, and search still finds it. The transcript import says how many it left. A page of yours that only names a part or a document in its header stays too, also when the document is deleted at its source or the account is disconnected.
+- `pages versions prune` leaves out a page that a sent text still waits for, and says how many pages these are, how old the oldest text is, and how to see or cancel the oldest one. It keeps the last imported text of a page, unless the import said that the text is whole.
+- Retrying a text sent to `/ingest` that was not written starts it afresh, also after it was cancelled. One that was written is not written again. Cancelling a text that is being written stops it, unless it was saved already.
+- `/ingest` says when a text was sent before and what became of it, instead of calling it queued. Nothing new is written then.
+- Two imports of one conversation at the same time no longer mix or delete each other's parts: the one that began last stays.
+- A page that holds only the first part of a long file keeps your edits, also after the file was renamed and old versions were pruned, for folders, connected drives and `memrain capture --file`. The file is held back and not sent again on every run. Files of a folder stored in part are read again once after you raise the limit. Files stored by an earlier version, which did not say whether the text is whole, are read again once after the update; a page whose text stays the same is not written again and costs nothing.
+- A folder push no longer leaves an undone edit on the page when the server was behind and still had that edit to write: the next push puts the file's text back.
+- A folder push reports a file that the server accepted but could not store, at its next run. Before, it counted as sent. A new file time alone sends nothing.
+- `memrain capture --file` no longer writes over a captured page you edited, and keeps the notes and facts Memrain added to it.
+- A note or fact Memrain adds to an imported page no longer stops later imports of its file.
+- A moved file whose page is held back stays in search. Deleting or renaming a page never removes another page from search.
+- Stop, and the end of the day, are checked right before a half-price batch is sent. Spend shows an unknown cost as unknown, not as $0, also when you set a price later.
+- A note saved at the address of a page that was just deleted, or whose file was just removed, keeps its place in search.
+
 ## [0.59.0] — 2026-12-30
 
 ### Added

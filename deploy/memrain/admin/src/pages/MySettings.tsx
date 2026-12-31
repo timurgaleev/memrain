@@ -6,6 +6,7 @@ import { TextControl } from "../components/FeatureControls.tsx";
 import { InlineSettingsPanel, LockedSetting, useInlineSettings } from "../components/InlineSetting.tsx";
 import { OwnAdvice } from "../components/OwnAdvice.tsx";
 import { PageIntro } from "../components/PageIntro.tsx";
+import { PagesDownload } from "../components/PagesDownload.tsx";
 import { Section } from "../components/Tile.tsx";
 import { Toast, type ToastSpec } from "../components/Toast.tsx";
 import { useAsync, useNow } from "../hooks.ts";
@@ -47,6 +48,7 @@ export function MySettingsPage() {
         <p>Messages and promises Memrain took off your list, each with the reason. You can bring any of them back.</p>
         <a href="#notifications">See what was set aside</a>
       </Personal>
+      <PagesDownload />
       <Toast toast={toast} onClose={closeToast} />
     </div>
   );
@@ -137,7 +139,7 @@ function AboutMe() {
         <div className="field measure-lg">
           <label htmlFor="owner-names">Names people call me</label>
           {s.locked ? <span className="row"><span>{now || "None"}</span><LockedSetting s={s} /></span> : (
-            <TextControl key={`${now}:${settings.saves}`} id="owner-names" now={now} name="Names people call me" placeholder="Nickname, short name, your name in another script"
+            <TextControl key={`${now}:${settings.saves}`} id="owner-names" now={now} name="Names people call me" placeholder="Nickname, name in another script"
               busy={settings.busy} disabled={settings.busy}
               onSave={(v) => void settings.save(s, v === "" ? null : v, v === "" ? "Your names are cleared." : "Your names are saved.")} />
           )}

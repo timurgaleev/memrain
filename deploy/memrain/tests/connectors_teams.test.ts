@@ -16,7 +16,7 @@ import type { PageResult, RenderedSyncItem, SyncAccount, SyncAdapter, SyncItem }
 import { microsoftProvider } from "../src/core/connectors/microsoft/provider.ts";
 import type { Engine } from "../src/core/engine/interface.ts";
 import { parseTeamsChatCursor, TEAMS_CHAT_STREAM, teamsChatAdapter, teamsMessageText } from "../src/core/connectors/microsoft/teams-chat.ts";
-import { parseVtt, TEAMS_TRANSCRIPTS_STREAM, teamsTranscriptsAdapter } from "../src/core/connectors/microsoft/teams-transcripts.ts";
+import { calendarEventSlug, parseVtt, TEAMS_TRANSCRIPTS_STREAM, teamsTranscriptsAdapter } from "../src/core/connectors/microsoft/teams-transcripts.ts";
 
 const GRAPH = ["https://graph", "microsoft", "com"].join(".");
 const TOKEN = ["acc", "ess", "-teams-value"].join("");
@@ -935,6 +935,106 @@ describe("teams transcripts adapter", () => {
     expect(items.map(i => i.title)).toEqual(["Board review"]);
     expect(items[0]!.body).toContain(`[[calendar/${accountRef(OWNER, "microsoft")}/${shortHash("ical:ical-board")}]]`);
     expect(out.items.filter(i => i.failure !== undefined)).toEqual([]);
+  });
+
+  // Value: protects=a transcript carrying the title and time of the call it was made in, on a sync and on a
+  // single read; fails_when=the next call on the same link takes it, or a call opened early no longer finds its own; why_new=only one occurrence per link was tested; seam=none
+  it("files a transcript under the call it was made in, when calls on one link follow each other", async () => {
+    const at = (hm: string) => `2026-11-15T${hm}:00Z`;
+    const call = (id: string, title: string, from: string, to: string, email: string) => event(id, `ical-${id}`, title, `2026-11-15T${from}:00.0000000`, `2026-11-15T${to}:00.0000000`, joinOne,
+      { organizer: { emailAddress: { name: title, address: email } }, attendees: [] });
+    const calls = [call("a", "First", "14:00", "14:30", "first@example.test"), call("b", "Second", "14:30", "15:00", "second@example.test")];
+    const made: Record<string, [string, string, string]> = {
+      inside: ["14:20", "14:25", "First"],
+      start: ["14:02", "14:28", "First"],
+      over: ["14:10", "14:40", "First"],
+      opened: ["14:27", "14:58", "Second"],
+      early: ["13:50", "13:58", "First"],
+      late: ["15:05", "15:15", "Second"],
+    };
+    const world = () => graph((url): Reply | null => {
+      const p = url.pathname;
+      if (p === "/v1.0/me/calendarView") return { body: { value: calls } };
+      if (p === "/v1.0/me/onlineMeetings") return { body: { value: [{ id: "m" }] } };
+      if (p === "/v1.0/me/onlineMeetings/m/transcripts") return { body: { value: Object.entries(made).map(([id, [from, to]]) => ({ id, meetingId: "m", createdDateTime: at(from), endDateTime: at(to) })) } };
+      return p.endsWith("/content") ? { body: vttOne } : null;
+    });
+    const idOf = (name: string) => `transcript:${shortHash(`m:${name}`)}`;
+    const adapter = () => teamsTranscriptsAdapter(account("teams_transcripts"), { now: () => T0, env: {} });
+    const items = rendered((await drain(adapter(), world().client, TEAMS_TRANSCRIPTS_STREAM, null)).items);
+    const titles = Object.fromEntries(Object.keys(made).map((name) => [name, items.find((i) => i.externalId === idOf(name))?.title]));
+    expect(titles).toEqual(Object.fromEntries(Object.entries(made).map(([name, [, , title]]) => [name, title])));
+
+    const again = await adapter().refetch!({ client: world().client, account: account("x"), externalId: idOf("inside"), version: `2026-11-15T14:20:00.000Z|x`,
+      holds: async () => true, cursor: async () => null });
+    expect(again).toMatchObject({ kind: "item", item: { title: "First" } });
+  });
+
+  // Value: protects=the call a transcript is filed under when two calendar entries begin together on one link; fails_when=the entry Graph
+  // happens to list first is taken before the other is looked at, or copies of one event stop counting as one;
+  // why_new=calls on one link always began at different times; seam=none
+  it("tells two entries that begin together on one link apart, and copies of one event not", async () => {
+    const entry = (uid: string, to: string, extra: Record<string, unknown> = {}) => event(`id-${uid}`, uid, uid, "2026-11-15T14:00:00.0000000", `2026-11-15T${to}:00.0000000`, joinOne,
+      { organizer: { emailAddress: { name: uid, address: `${uid}@example.test` } }, attendees: [], ...extra });
+    const read = async (mine: unknown[], theirs: unknown[] = []) => {
+      const world = graph((url): Reply | null => {
+        const p = url.pathname;
+        if (p.endsWith("/calendarView")) return { body: { value: p.includes("/calendars/") ? theirs : mine } };
+        if (p === "/v1.0/me/onlineMeetings") return { body: { value: [{ id: "m" }] } };
+        if (p === "/v1.0/me/onlineMeetings/m/transcripts") return { body: { value: [{ id: "t", meetingId: "m", createdDateTime: "2026-11-15T14:40:00Z", endDateTime: "2026-11-15T14:50:00Z" }] } };
+        return p.endsWith("/content") ? { body: vttOne } : null;
+      });
+      const config = theirs.length > 0 ? { calendars: ["primary", "shared-1"] } : {};
+      const [item] = rendered((await drain(teamsTranscriptsAdapter(account("teams_transcripts", config), { now: () => T0, env: {} }), world.client, TEAMS_TRANSCRIPTS_STREAM, null)).items);
+      return { title: item!.title, linked: JSON.stringify(item).includes("calendar_event") };
+    };
+    const short = entry("short", "14:15"), long = entry("long", "15:00"), other = entry("other", "15:00");
+    for (const both of [[short, long], [long, short]]) expect(await read(both)).toEqual({ title: "long", linked: true });
+    for (const both of [[long, other], [other, long]]) expect(await read(both)).toEqual({ title: expect.not.stringMatching(/long|other/), linked: false });
+    // One event on two calendars, which give it different ids.
+    expect(await read([long], [{ ...long, id: "id-copy" }])).toEqual({ title: "long", linked: true });
+    // Nothing on the link was on when it was made: nobody's call.
+    const early = event("id-a", "a", "a", "2026-11-15T09:00:00.0000000", "2026-11-15T09:30:00.0000000", joinOne), noon = event("id-b", "b", "b", "2026-11-15T12:00:00.0000000", "2026-11-15T12:30:00.0000000", joinOne, { attendees: [] });
+    expect((await read([early, noon])).linked).toBe(false);
+  });
+
+  // Value: protects=the call a transcript is filed under; fails_when=a transcript that ended before a call began, or one
+  // that fits two calls, is filed under a guess, with that call's title or calendar page; why_new=every call had an end.
+  it("files nothing under a call it cannot be sure of", async () => {
+    type Call = [title: string, from: string, to: string | null, email: string];
+    const read = async (calls: Call[], from: string, to: string) => {
+      const events = calls.map(([title, start, end, email], i) => {
+        const e = event(`e${i}`, `ical-${i}`, title, `2026-11-15T${start}:00.0000000`, `2026-11-15T${end ?? start}:00.0000000`, joinOne, { organizer: { emailAddress: { name: title, address: email } }, attendees: [] });
+        return end === null ? { ...e, end: undefined } : e;
+      });
+      const world = graph((url): Reply | null => {
+        const p = url.pathname;
+        if (p === "/v1.0/me/calendarView") return { body: { value: events } };
+        if (p === "/v1.0/me/onlineMeetings") return { body: { value: [{ id: "m" }] } };
+        if (p === "/v1.0/me/onlineMeetings/m/transcripts") return { body: { value: [{ id: "t", meetingId: "m", createdDateTime: `2026-11-15T${from}:00Z`, endDateTime: `2026-11-15T${to}:00Z` }] } };
+        return p.endsWith("/content") ? { body: vttOne } : null;
+      });
+      const [item] = rendered((await drain(teamsTranscriptsAdapter(account("teams_transcripts"), { now: () => T0, env: {} }), world.client, TEAMS_TRANSCRIPTS_STREAM, null)).items);
+      return { title: item!.title, event: calls.map((_, i) => `ical-${i}`).find((uid) => JSON.stringify(item).includes(calendarEventSlug(OWNER, uid))) ?? null, start: item!.truth!.occurred_at };
+    };
+    const first: Call = ["First", "14:00", null, "first@example.test"], second: Call = ["Second", "14:30", "15:00", "second@example.test"];
+    const at = (hm: string) => `2026-11-15T${hm}:00.000Z`;
+    const unsure = (hm: string) => ({ title: expect.not.stringMatching(/First|Second/), event: null, start: at(hm) });
+    // It ended before the second began, and the first may well have run until then.
+    expect(await read([first, second], "14:20", "14:25")).toEqual({ title: "First", event: "ical-0", start: at("14:00") });
+    // The second holds all of it.
+    expect((await read([first, second], "14:35", "14:50")).title).toBe("Second");
+    // Begun in the first, whose end nobody gave, and most of it in the second.
+    expect(await read([first, second], "14:20", "14:45")).toEqual(unsure("14:20"));
+    // Between two calls: the first ran over, or the second was opened early.
+    const ended: Call = ["First", "14:00", "14:20", "first@example.test"];
+    expect(await read([ended, second], "14:25", "14:28")).toEqual(unsure("14:25"));
+    // Two at once on one link.
+    expect(await read([["First", "14:00", "15:00", "first@example.test"], ["Second", "14:10", "15:00", "second@example.test"]], "14:35", "14:50")).toEqual(unsure("14:35"));
+    // The same title either way: nothing is guessed about it.
+    expect(await read([ended, ["First", "14:30", "15:00", "first@example.test"]], "14:25", "14:28")).toEqual({ title: "First", event: null, start: at("14:25") });
+    // A call long over does not count.
+    expect((await read([["First", "09:00", null, "first@example.test"], second], "14:25", "14:28")).title).toBe("Second");
   });
 
   it("stops rather than store a transcript without its calendar link when the series cannot be read", async () => {

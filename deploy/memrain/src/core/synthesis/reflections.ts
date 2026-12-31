@@ -334,7 +334,7 @@ export async function reflectionsPhase(
     const hold = budget.reserve(model, estimateUsage(user.length, maxTokens));
     if (hold === null) return null;
     try {
-      const call = await budget.track(() => callWithTruncationRetry(
+      const call = await budget.track(hold, () => callWithTruncationRetry(
         "reflections",
         maxTokens,
         (cap) =>

@@ -10,7 +10,7 @@
  * why_new=new renderers and a new channel type; seam=none
  */
 import { describe, expect, it } from "bun:test";
-import { digestView, formatDigest, shownLoops, type DigestData, type DigestLoop } from "../src/core/digest/content.ts";
+import { digestView, formatDigest, keepItems, shownLoops, type DigestData, type DigestLoop } from "../src/core/digest/content.ts";
 import {
   emailDigest, escapeSlack, GOOGLE_CHAT_MAX_BYTES, googleChatDigest, SLACK_MAX_BLOCKS, slackDigest, TEAMS_MAX_BYTES, teamsDigest, type RenderLinks,
 } from "../src/core/digest/render.ts";
@@ -58,7 +58,7 @@ describe("digest renderers", () => {
     expect(body.text).toBe("Good morning. 1 thing waits for you · 1 meeting");
     const many = slackDigest(digestView(big, DAY, BERLIN), links);
     expect((many.blocks as unknown[]).length).toBeLessThanOrEqual(SLACK_MAX_BLOCKS);
-    expect(JSON.stringify(many)).toMatch(/and \d+ more  <https:\/\/brain\.example\.test\/admin\/\|See all>/);
+    expect(JSON.stringify(many)).toMatch(/and \d+ more  <https:\/\/brain\.example\.test\/admin\/#promises\/owe\|See all>/);
   });
 
   // A link we did not build (a host with a `|` or `>`) is never put inside `<url|text>`.
@@ -101,6 +101,21 @@ describe("digest renderers", () => {
     expect(mail.text.endsWith("That's everything. Have a good Friday.\n")).toBe(true);
   });
 
+  // Value: protects=every item the digest leaves out being one click away; fails_when="See all" opens Home or another part
+  // of the page of promises than the list it stands under; seam=none
+  it("sends each \"See all\" to its own part of the page of promises", () => {
+    const more = { ...data, promises: [loop(1, "Send the deck", { loopType: "commitment_owed_by_me" })], promisesTotal: 4, waitingTotal: 9, first: [loop(2, "Call Mira", { advice: { do: "Call Mira", why: "she waits", minutes: null } })] };
+    const x = digestView(more, DAY, BERLIN);
+    const urls = (out: unknown) => [...new Set(JSON.stringify(out).match(/#promises[a-z/]*/g))];
+    for (const out of [slackDigest(x, links), teamsDigest(x, links), googleChatDigest(x, links), emailDigest(x, links).html, emailDigest(x, links).text]) {
+      expect(urls(out)).toEqual(["#promises/owe", "#promises/waiting"]);
+    }
+    // Cut to fit, "Today's priorities" are drawn from several parts.
+    const cut = keepItems(x, 0);
+    expect(cut.lists.map((l) => l.section)).toEqual([undefined, "owe", "waiting"]);
+    expect(urls(slackDigest(cut, links))).toEqual(["#promises", "#promises/owe", "#promises/waiting"]);
+  });
+
   // Value: protects=the question about an old promise and what may be missing, in every channel; fails_when=a renderer
   // leaves out the list, its foot line or a note, or a day with nothing but a sync gap reads as calm; why_new=new list and
   // notes; seam=none
@@ -116,6 +131,45 @@ describe("digest renderers", () => {
     ]) for (const out of told) expect(out).toContain(line);
     expect(digestView({ ...empty, unread: 1 }, DAY, BERLIN)).toMatchObject({ empty: false, notes: ["I could not read 1 conversation, so a promise may be missing."] });
     expect(digestView({ ...empty, ask: [], unread: 0, behind: [] }, DAY, BERLIN)).toMatchObject({ empty: true, notes: [] });
+  });
+
+  it("says how many promises it leaves out and where they are, everywhere", () => {
+    const only = { ...empty, unnamed: 3 };
+    const x = digestView(only, DAY, BERLIN);
+    expect(x).toMatchObject({ empty: false, headline: "3 promises without a name or date" });
+    const line = "3 open promises without a name or date are not listed here.";
+    const [slack, teams, chat] = [slackDigest(x, links), teamsDigest(x, links), googleChatDigest(x, links)].map((o) => JSON.stringify(o));
+    const mail = emailDigest(x, links);
+    for (const out of [formatDigest(only, DAY, BERLIN, links.list), slack!, teams!, chat!, mail.text, mail.html]) {
+      expect(out).toContain(line);
+      expect(out).toContain(links.list!);
+      expect(out).not.toContain("Nothing waits");
+    }
+    expect(formatDigest(only, DAY, BERLIN)).toContain(`<i>${line}</i>\n`);
+    expect(digestView({ ...data, unnamed: 1 }, DAY, BERLIN)).toMatchObject({ headline: "1 thing waits for you · 1 meeting", unlisted: "1 open promise without a name or date is not listed here." });
+  });
+
+  // Value: protects=a person who gets a shortened digest knows what it leaves out and where that is; fails_when=the count of
+  // unlisted promises or a link is cut off the end of a Telegram message, or Slack refuses a section over 3,000 characters.
+  it("a day of long, escaped text keeps every count and link, and only whole items and meetings", () => {
+    const wide = (id: number) => loop(id, "&".repeat(160), { loopType: "commitment_owed_by_me", remind: true });
+    const day: DigestData = { ...empty, promises: Array.from({ length: 7 }, (_, i) => wide(i + 1)), promisesTotal: 9, unnamed: 3,
+      events: Array.from({ length: 5 }, () => ({ at: `${DAY}T12:00:00.000Z`, allDay: false, title: "&".repeat(150), organizer: "&".repeat(150), prep: "&".repeat(150) })), eventsTotal: 6 };
+    const text = formatDigest(day, DAY, BERLIN, links.list);
+    expect(text.length).toBeLessThanOrEqual(4096);
+    expect(text).toContain(`<i>3 open promises without a name or date are not listed here.</i> <a href="${links.list}#promises/owe">See all</a>`);
+    const items = text.split("\n").filter((l) => /^\d+\. &amp;/.test(l)).length;
+    expect(items).toBeGreaterThan(0);
+    expect(items).toBeLessThan(7);
+    expect(text).toContain(`\nand ${9 - items} more <a href="${links.list}#promises/owe">See all</a>\n`);
+    expect(text).toMatch(/<b>📅 Today<\/b>\n(.*\n)*and \d more\n/);
+    expect(text.endsWith("\n…")).toBe(true);
+
+    const slack = slackDigest(digestView(day, DAY, BERLIN), links);
+    const sections = (slack.blocks as Array<{ text?: { text: string } }>).map((b) => b.text?.text ?? "");
+    expect(Math.max(...sections.map((s) => s.length))).toBeLessThanOrEqual(3000);
+    expect(sections.join("\n").match(/14:00|13:00/g)).toHaveLength(5);
+    expect(sections.join("\n")).toContain("and 1 more");
   });
 
   // Value: protects=a digest short enough to read, with the most urgent first; fails_when=more than seven numbered items show,

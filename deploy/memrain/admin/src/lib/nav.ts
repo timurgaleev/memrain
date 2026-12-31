@@ -33,6 +33,7 @@ const EXPERTS = "For experts";
 
 export const NAV: readonly NavItem[] = [
   one(MINE, "overview", "Home", ["setup"]),
+  one(MINE, "promises", "Promises"),
   one(MINE, "ask", "Ask"),
   {
     group: MINE,

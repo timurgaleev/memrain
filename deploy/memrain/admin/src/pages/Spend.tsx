@@ -2,8 +2,9 @@ import { useState } from "react";
 import { api } from "../api.ts";
 import { useAsync } from "../hooks.ts";
 import { Section } from "../components/Tile.tsx";
-import { fmtInt, fmtUsd } from "../lib/format.ts";
+import { fmtInt, fmtKnownUsd, fmtUsd } from "../lib/format.ts";
 import { outcomeName, spenderName, workName } from "../lib/work-names.ts";
+import { unknownCost } from "../admin-types.ts";
 import type { AgentSpendRow, SpendReport } from "../admin-types.ts";
 import { CapTable, SpendTable } from "./Status.tsx";
 import { PageIntro } from "../components/PageIntro.tsx";
@@ -52,15 +53,27 @@ export function SpendPage() {
         {(r) => (
           <>
             <div className="metrics">
-              <div className="metric"><div className="metric-value">{fmtUsd(r.total_usd)}</div><div className="metric-label">Total, {win}</div></div>
-              <div className="metric"><div className="metric-value">{fmtInt(r.calls)}</div><div className="metric-label">Paid calls</div></div>
+              <div className="metric"><div className="metric-value">{fmtKnownUsd(r.total_usd, r.calls, unknownCost(r))}</div><div className="metric-label">Total, {win}</div></div>
+              <div className="metric"><div className="metric-value">{fmtInt(r.calls)}</div><div className="metric-label">AI calls</div></div>
               <div className="metric">
-                <div className="metric-value">{fmtUsd(r.today.brain_usd)}</div>
-                <div className="metric-label">Today{r.today.brain_cap_usd !== null ? `, of ${fmtUsd(r.today.brain_cap_usd)}` : ", no limit"}</div>
+                <div className="metric-value">{fmtUsd(r.today.spent_usd)}</div>
+                <div className="metric-label">Spent today{ofLimit(r.today.brain_cap_usd)}</div>
               </div>
+              {r.today.set_aside_usd > 0 && (
+                <div className="metric">
+                  <div className="metric-value">{fmtUsd(r.today.set_aside_usd)}</div>
+                  <div className="metric-label">
+                    Set aside today, cost not known yet{" "}
+                    <InfoTip label="Set aside today">
+                      The most that calls still running can cost, and calls that broke off before the provider said what
+                      they cost. It counts towards the daily limit until midnight UTC, because the provider may charge for it.
+                    </InfoTip>
+                  </div>
+                </div>
+              )}
               <div className="metric">
                 <div className="metric-value">{fmtUsd(r.today.cycle_usd)}</div>
-                <div className="metric-label">Regular upkeep today{r.today.cycle_cap_usd !== null ? `, of ${fmtUsd(r.today.cycle_cap_usd)}` : ", no limit"}</div>
+                <div className="metric-label">Regular upkeep today{ofLimit(r.today.cycle_cap_usd)}</div>
               </div>
             </div>
 
@@ -69,16 +82,16 @@ export function SpendPage() {
                 <span>The totals are not complete.</span>
                 <ul className="blocker-list">
                   {r.coverage.unpriced_calls > 0 && (
-                    <li>{fmtInt(r.coverage.unpriced_calls)} calls went to a model with no price and are left out{r.coverage.unpriced_models.length > 0 && <>: {r.coverage.unpriced_models.map((m, i) => <span key={m} title={m}>{i > 0 && ", "}{modelName(m)}</span>)}</>}.</li>
+                    <li>{fmtInt(r.coverage.unpriced_calls)} calls went to a model with no price and are left out{r.coverage.unpriced_models.length > 0 && <>: {r.coverage.unpriced_models.map((m, i) => <span key={m} title={m}>{i > 0 && ", "}{modelName(m)}</span>)}</>}. <a href={advancedHref("MEMRAIN_PRICING_OVERRIDES")}>Enter its price</a></li>
                   )}
-                  {r.coverage.no_usage_calls > 0 && <li>{fmtInt(r.coverage.no_usage_calls)} calls failed before the provider said what they cost.</li>}
+                  {r.coverage.no_usage_calls > 0 && <li>{fmtInt(r.coverage.no_usage_calls)} {r.coverage.no_usage_calls === 1 ? "call has" : "calls have"} no confirmed cost, or only part of it. The most they can cost counts against the daily limit only on the UTC day they were sent.</li>}
                   {r.coverage.tokens_unrecorded_calls > 0 && <li>{fmtInt(r.coverage.tokens_unrecorded_calls)} older calls have a cost but no size recorded.</li>}
                 </ul>
               </div>
             )}
 
             {r.calls === 0 && r.outcomes.length === 0 && (
-              <div className="empty-note">No paid calls in the {win}. Costs show here once Ask or a paid feature is used.</div>
+              <div className="empty-note">No AI calls in the {win}. Costs show here once Ask or a paid feature is used.</div>
             )}
           </>
         )}
@@ -114,6 +127,9 @@ export function SpendPage() {
   );
 }
 
+const ofLimit = (cap: number | null): string =>
+  cap === null ? ", no limit" : `, of ${fmtUsd(cap)}${cap === 0 ? ": paid calls are off" : ""}`;
+
 const ASK_DAY = "MEMRAIN_CHAT_USER_DAY_USD";
 
 /** The most Memrain may spend in a day, and the part of it Ask may use, as sentences. */
@@ -137,7 +153,7 @@ function SpendLimits() {
       {() => (
         <>
           {settings.row(LIMIT_KEY) && dailyLimit(settings.report.data?.settings ?? []) === null && (
-            <p>No daily limit is set, so Ask and paid background tasks stay off.</p>
+            <p>No daily limit is set. Ask and most paid background tasks stay off, but reading new pages can still cost money, without a limit.</p>
           )}
           <div className="alert-levels">
             <LevelField level={{ key: LIMIT_KEY, before: "Memrain may spend up to", after: "USD a day in total", money: true }} settings={settings} />

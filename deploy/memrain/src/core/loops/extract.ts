@@ -682,11 +682,15 @@ async function recordRejected(engine: Engine, sourceId: string, row: Candidate):
   await recordScan(engine, sourceId, row, "rejected");
 }
 
-/** Record a revision read with no loop written, while the page is still at that revision. */
+/**
+ * Record a revision read with no loop written, while the page is still at that revision. FOR KEY SHARE, here and
+ * wherever a row is hung on a page read in the same statement: one that waited for a rename finds the page gone and
+ * writes nothing, where the foreign key would fail the whole run.
+ */
 async function recordScan(engine: Engine, sourceId: string, row: Candidate, outcome: "rejected" | "empty"): Promise<void> {
   await engine.query(
     `INSERT INTO loop_extract_scans (source_id, page_slug, content_hash, outcome, loops, scanned_at, reader)
-     SELECT $1, $2, $3, $4, 0, now(), ${READER} FROM pages WHERE slug = $2 AND source_id = $1 AND content_hash = $3 AND deleted_at IS NULL
+     SELECT $1, $2, $3, $4, 0, now(), ${READER} FROM pages WHERE slug = $2 AND source_id = $1 AND content_hash = $3 AND deleted_at IS NULL FOR KEY SHARE
      ON CONFLICT (source_id, page_slug) DO UPDATE SET content_hash = EXCLUDED.content_hash, outcome = EXCLUDED.outcome, loops = 0, dropped = '{}', scanned_at = now(), reader = EXCLUDED.reader,
        -- An older reader's tries at a conversation do not count against this one's.
        attempts = CASE WHEN loop_extract_scans.content_hash = EXCLUDED.content_hash AND NOT ($5::boolean AND loop_extract_scans.reader < ${READER})

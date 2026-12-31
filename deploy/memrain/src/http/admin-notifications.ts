@@ -68,8 +68,9 @@ const HINTS: Record<NotificationKind, string> = {
   telegram_webhook_lost: "Telegram does not deliver messages to Memrain. Connect the bot again on Services. This is never sent through Telegram itself.",
   jobs_failing: "Many runs failed in the last hour. Tasks shows which ones and why, under Runs that failed or wait.",
   disk_low: "The server's disk is almost full, and saving stops when it is. The person who runs the server must free space or add more.",
-  source_unread: "Something is saved here that no app may read, so apps answer as if it did not exist. Choose who may read it, or mark it private, on Connected accounts.",
+  source_unread: "Something is saved here that no app may read, so apps answer as if it did not exist. Choose who may read it on Who can read what. If nobody should, hide the warning on Rules.",
   client_secret_ending: "Create a new secret at the provider and save it with its end date on Connected accounts, under Providers. The accounts need no reconnect.",
+  folder_stopped: "Saved pages stay, but new and changed files do not arrive. The person who runs the server must connect the drive or share again. This closes by itself then.",
 };
 
 const json = (body: unknown, status = 200) => Response.json(body, { status, headers: { "cache-control": "no-store" } });
@@ -155,7 +156,7 @@ async function handleChannels(req: Request, p: string, engine: Engine, publicUrl
       } else {
         error = await sendChannelTest(engine, id, publicUrl);
       }
-      return error === null ? json({ ok: true }) : json({ error, message: "The channel refused or could not be reached." }, 502);
+      return error === null ? json({ ok: true }) : json({ error, message: "The channel did not take the test message. Check that its address still works, then try again." }, 502);
     }
   } catch (e) {
     if (e instanceof ChannelError) return json({ error: e.code, message: e.message }, CHANNEL_ERRORS[e.code]);
@@ -183,10 +184,14 @@ async function lapsedGrants(engine: Engine, notifications: ReadonlyArray<{ kind:
   return out;
 }
 
-/** The hint for a kind; an open secret reminder says the day first, which the list shows nowhere else. */
+/** The hint for a kind; an open secret reminder or folder problem says first what is wrong, which the list shows nowhere else. */
 async function hintOf(engine: Engine, n: { kind: NotificationKind; ref: string; resolved_at: string | null }): Promise<string> {
-  if (n.kind !== "client_secret_ending" || n.resolved_at !== null) return HINTS[n.kind];
-  return `${await notificationSentence(engine, n, "alert")}. ${HINTS[n.kind]}`;
+  if ((n.kind !== "client_secret_ending" && n.kind !== "folder_stopped") || n.resolved_at !== null) return HINTS[n.kind];
+  // Nothing in the panel can confirm it, so this one names the command.
+  const hint = n.kind === "folder_stopped" && n.ref.startsWith("held:")
+    ? `Searches still find those pages. Put the files back and this closes by itself. If they were deleted on purpose, the person who runs the server must confirm it there: memrain folder sync ${n.ref.slice(5)} --allow-mass-delete`
+    : HINTS[n.kind];
+  return `${await notificationSentence(engine, n, "alert")}. ${hint}`;
 }
 
 export async function handleAdminNotifications(req: Request, url: URL, engine: Engine, deps: { publicUrl?: string | undefined } = {}): Promise<Response | null> {

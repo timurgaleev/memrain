@@ -36,6 +36,7 @@ import { ChatError, chatErrorMessage, type ChatErrorCode } from "../core/chat/fa
 import { OperationError } from "../core/operation-error.ts";
 import { deleteChatThread, chatThreadsPage, getChatThread, isThreadId, confirmAnswer, OPERATOR_CHAT_OWNER, threadMessages, withdrawAnswer, type ChatCitation } from "../core/chat/store.ts";
 import { saveAnswerAsPage, type SaveGrant } from "../core/chat/save.ts";
+import { chatShareEnabled, liveShares } from "../core/chat/share.ts";
 import { handleShareCreate } from "./share.ts";
 
 export interface ChatApiDeps {
@@ -305,7 +306,9 @@ export async function handleChatRoutes(
         else if (m.saved_slug !== null && !(await savedPageReadable(engine, owner.key, m.saved_slug, access))) messages.push({ ...m, saved_slug: null });
         else messages.push(m);
       }
-      return json({ thread: t, messages: await withSourceUrls(engine, owner, messages) });
+      const links = chatShareEnabled() ? await liveShares(engine, owner, stored.map((m) => m.id)) : null;
+      const shown = await withSourceUrls(engine, owner, messages);
+      return json({ thread: t, messages: shown.map((m) => (links?.has(m.id) ? { ...m, shares: links.get(m.id) } : m)) });
     }
     if (req.method === "DELETE") return (await deleteChatThread(engine, owner, id)) ? json({ ok: true }) : notFound();
     return json({ error: "method_not_allowed" }, 405);

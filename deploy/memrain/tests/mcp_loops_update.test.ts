@@ -88,13 +88,13 @@ describe("MCP loops_update", () => {
   // Value: protects=done closes one loop as the owner, once; fails_when=a closed or foreign id is rewritten.
   it("closes an open loop in the write source, and reports not_found for a closed one", async () => {
     const { body } = await call({ id: ids["a1"], action: "done" }, writer("mail-a"));
-    expect(body).toMatchObject({ ok: true, loop: { id: ids["a1"], status: "done", closed_by: "owner", trust: "external" } });
+    expect(body).toMatchObject({ ok: true, loop: { id: ids["a1"], status: "done", closed_by: "owner_done", trust: "external" } });
     expect(body["loop"]["summary"].startsWith(`<external_content trust="external">`)).toBe(true);
     expect(body["loop"]).not.toHaveProperty("counterparty");
     const again = await call({ id: ids["a1"], action: "dropped" }, writer("mail-a"));
     expect(again.r.isError).toBe(true);
     expect(again.body["error"]).toBe("not_found");
-    expect(await rowOf(ids["a1"]!)).toEqual({ status: "done", closed_by: "owner" });
+    expect(await rowOf(ids["a1"]!)).toEqual({ status: "done", closed_by: "owner_done" });
   });
 
   // Value: protects=a federated READ grant never writes loops; fails_when=the handler scopes by the read set.
@@ -128,16 +128,16 @@ describe("MCP loops_update", () => {
 
   // Value: protects=an orphaned OAuth client cannot write every source's loops; fails_when=the default
   // effectiveWriteSourceIdForIngress call (undefined = unscoped) is used with the fail-closed flag off.
-  it("reopen puts back only a loop the reply judge closed, in the write source, and keeps the judge off it; dry_run writes nothing", async () => {
+  it("reopen puts back a loop the reply judge or the owner closed, in the write source, and keeps the judge off it; dry_run writes nothing", async () => {
     // Value: protects=the owner can undo a wrong reply-judge verdict without reaching other closes or sources;
-    // fails_when=reopen touches an owner-closed loop or another source, or leaves the loop eligible for the judge again.
+    // fails_when=reopen touches a loop the owner answered or another source, or leaves the loop eligible for the judge again.
     const e = storage.engine();
     const judgeClose = (id: number) => e.query(
       `UPDATE open_loops SET status = 'dropped', closed_at = NOW(), closed_by = 'not_reply_needed',
               reply_check = 'not_needed', reply_check_key = 'v1:old', reply_check_reason = 'automated notice' WHERE id = $1`, [id]);
     await judgeClose(ids["a1"]!);
     await judgeClose(ids["b1"]!);
-    await e.query(`UPDATE open_loops SET status = 'dropped', closed_at = NOW(), closed_by = 'owner' WHERE id = $1`, [ids["a2"]!]);
+    await e.query(`UPDATE open_loops SET status = 'dropped', closed_at = NOW(), closed_by = 'reply' WHERE id = $1`, [ids["a2"]!]);
 
     const preview = await call({ id: ids["a1"], action: "reopen", dry_run: true }, writer("mail-a"));
     expect(preview.body).toMatchObject({ ok: true, dry_run: true, loop: { status: "dropped", closed_by: "not_reply_needed", reply_check: "not_needed" } });
@@ -156,8 +156,19 @@ describe("MCP loops_update", () => {
       expect(r.r.isError).toBe(true);
       expect(r.body.error).toBe("not_found");
     }
-    expect(await rowOf(ids["a2"]!)).toEqual({ status: "dropped", closed_by: "owner" });
+    expect(await rowOf(ids["a2"]!)).toEqual({ status: "dropped", closed_by: "reply" });
     expect(await rowOf(ids["b1"]!)).toEqual({ status: "dropped", closed_by: "not_reply_needed" });
+
+    // What an app closed, an app can put back; a close from before the reason was stored reads by its status.
+    for (const [action, reason] of [["done", "owner_done"], ["dropped", "owner_not_needed"]] as const) {
+      await call({ id: ids["a1"], action }, writer("mail-a"));
+      const kept = (await e.query<{ reply_check: string }>(`SELECT reply_check FROM open_loops WHERE id = $1`, [ids["a1"]!])).rows[0]!;
+      expect([(await rowOf(ids["a1"]!))?.closed_by, kept.reply_check]).toEqual([reason, "needed"]);
+      await e.query(`UPDATE open_loops SET closed_by = 'owner' WHERE id = $1`, [ids["a1"]!]);
+      const again = await call({ id: ids["a1"], action: "reopen", dry_run: true }, writer("mail-a"));
+      expect(again.body.loop.closed_by).toBe(reason);
+      expect((await call({ id: ids["a1"], action: "reopen" }, writer("mail-a"))).body.loop.status).toBe("open");
+    }
   });
 
   it("refuses an authenticated caller with no write source, with the global fail-closed flag off", async () => {
@@ -193,6 +204,6 @@ describe("MCP loops_update", () => {
 
   it("the operator path is unscoped", async () => {
     const { body } = await call({ id: ids["b1"], action: "dropped" });
-    expect(body["loop"]).toMatchObject({ status: "dropped", closed_by: "owner" });
+    expect(body["loop"]).toMatchObject({ status: "dropped", closed_by: "owner_not_needed" });
   });
 });

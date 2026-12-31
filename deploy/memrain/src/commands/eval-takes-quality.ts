@@ -66,7 +66,7 @@ export async function runEvalTakesQuality(opts: EvalTakesQualityOptions): Promis
 async function judgeTakes(opts: EvalTakesQualityOptions, takes: TakeSample[], maxUsd: number): Promise<number> {
   if (opts.dryRun) {
     const worst = takes.reduce((sum, t) => sum + (worstCaseUsd({
-      operation: "takes-quality", model: DEFAULT_HAIKU_MODEL, worstCase: { input: JUDGE_SYSTEM + judgePrompt(t), maxOutputTokens: JUDGE_MAX_TOKENS },
+      operation: "takes-quality", model: DEFAULT_HAIKU_MODEL, worstCase: { input: judgePrompt(t), cachedInput: JUDGE_SYSTEM, maxOutputTokens: JUDGE_MAX_TOKENS },
     }) ?? Number.NaN), 0);
     console.log(JSON.stringify({ takes: takes.length, model: DEFAULT_HAIKU_MODEL, max_usd: worst, cap_usd: maxUsd, cap_covers: worst <= maxUsd }, null, 2));
     return 0;

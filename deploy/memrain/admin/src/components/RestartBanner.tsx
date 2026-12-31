@@ -114,7 +114,7 @@ function RestartDialog({ pending, onClose, onStarted }: { pending: string[]; onC
       )}
       <ul className="restart-dialog-effects">
         <li>Requests in progress, including calls from connected AI apps, finish first. New ones are turned away until Memrain is back.</li>
-        <li><strong>You and every other admin are signed out.</strong> Sign in again with your passkey once it is back.</li>
+        <li><strong>You are signed out on every device.</strong> Sign in again with your passkey once it is back.</li>
         <li>Memrain is unavailable while it starts. Background work picks up where it stopped.</li>
       </ul>
       {error && <p className="error-text restart-dialog-error" role="alert">{error}</p>}

@@ -1,9 +1,10 @@
-import React, { useMemo } from "react";
-import { parseMarkdown } from "../lib/markdown.ts";
+import React, { memo, useMemo } from "react";
+import { imageText, pageBlocks } from "../lib/markdown.ts";
 import type { Block, Inline } from "../lib/markdown.ts";
 import { buildHash } from "../lib/route.ts";
 
-// Renders the typed tree from lib/markdown.ts. Every leaf is a React text
+// Renders the typed tree from lib/markdown.ts; visibleText there says the same
+// text without a page, so a change here goes there too. Every leaf is a React text
 // child, so stored text can never become markup; hrefs come only from
 // safeHref, and an image is named, never fetched.
 
@@ -20,7 +21,7 @@ function renderInline(nodes: Inline[], keyPrefix: string): React.ReactNode[] {
       case "em":
         return <em key={key}>{renderInline(n.c, key)}</em>;
       case "image":
-        return <span key={key} className="md-image">[image: {n.alt || "untitled"}]</span>;
+        return <span key={key} className="md-image">{imageText(n.alt)}</span>;
       case "wikilink":
         return <a key={key} href={buildHash({ name: "page", param: n.slug })} className="md-internal">{n.label}</a>;
       case "link":
@@ -71,16 +72,12 @@ function renderBlock(b: Block, key: string, shift: number): React.ReactNode {
   }
 }
 
-const plain = (nodes: Inline[]): string => nodes.map((n) => (n.t === "text" || n.t === "code" ? n.v : n.t === "wikilink" ? n.label : n.t === "image" ? "" : plain(n.c))).join("");
-
-/** `title`: the heading the page already shows. The body then starts one level below it and does not repeat it. */
-export function Markdown({ source, title }: { source: string; title?: string }) {
-  const parsed = useMemo(() => {
-    const p = parseMarkdown(source);
-    const first = p.blocks[0];
-    const repeats = title !== undefined && first?.t === "heading" && plain(first.c).trim().toLowerCase() === title.trim().toLowerCase();
-    return repeats ? { ...p, blocks: p.blocks.slice(1) } : p;
-  }, [source, title]);
+/**
+ * `title`: the heading the page already shows. The body then starts one level below it and does not repeat it.
+ * `whole`: the source is shown to its end, however long. Memoized: a page's clock ticks beside a text of megabytes.
+ */
+export const Markdown = memo(function Markdown({ source, title, whole = false }: { source: string; title?: string; whole?: boolean }) {
+  const parsed = useMemo(() => pageBlocks(source, title, whole ? Infinity : undefined), [source, title, whole]);
   const shift = title === undefined ? 0 : 1;
   if (parsed.blocks.length === 0) return <div className="empty-note">This page has no text.</div>;
   return (
@@ -89,4 +86,4 @@ export function Markdown({ source, title }: { source: string; title?: string }) 
       {parsed.truncated && <div className="notice">This page is long, so only its first part is shown. “As written” has all of it.</div>}
     </div>
   );
-}
+});

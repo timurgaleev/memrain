@@ -30,7 +30,7 @@ import {
 } from "../core/facts-extract.ts";
 import { isOwnerSpeaker } from "../core/facts-owner.ts";
 import { isPasteOnly } from "../core/transcripts/pasted-content.ts";
-import { BudgetTracker, BudgetExhausted } from "../core/budget.ts";
+import { BudgetTracker, BudgetExhausted, isBudgetRefusal } from "../core/budget.ts";
 import { resolveFactsModel, type SonnetFn } from "../core/llm/sonnet.ts";
 
 /** Conservative worst-case usage for the pre-flight budget guard: the sanitizer
@@ -144,7 +144,7 @@ export async function runExtractConversationFacts(
     if (hold === null) return "refused";
     let result: ExtractTurnResult;
     try {
-      result = await budget.track(() => extractFactsFromTurn(text, {
+      result = await budget.track(hold, () => extractFactsFromTurn(text, {
         ...(opts.sonnetFn ? { sonnetFn: opts.sonnetFn } : {}),
         modelId,
         observationDate,
@@ -153,10 +153,10 @@ export async function runExtractConversationFacts(
         // retry is dropped.
         canAffordRetry: (projected) => budget.widen(hold, modelId, projected),
       }));
-    } catch {
+    } catch (e) {
       // A model/network error skips this text; never abort the batch.
       budget.release(hold);
-      return "error";
+      return isBudgetRefusal(e) ? "refused" : "error";
     }
     try {
       budget.settle(hold, result.modelId, result.usage);

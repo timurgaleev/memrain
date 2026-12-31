@@ -67,10 +67,11 @@ configured region:
   operator switches it on, and it runs under its own budget. The background
   ones (daemons, connector facts) and the Ask chat also refuse to call a
   model until the operator sets a brain-wide daily cap,
-  `MEMRAIN_DAILY_BUDGET_USD`. One exception: a brand-new install starts with
-  a $1.00 daily cap, the Ask chat and the reply judge switched on (with
-  connected accounts and background tasks); an existing brain is never
-  changed, and each of these can be switched off in Settings.
+  `MEMRAIN_DAILY_BUDGET_USD`. One exception: a new AWS install starts with a
+  $1.00 daily cap, the Ask chat and the reply judge switched on (with
+  connected accounts and background tasks). An upgrade keeps your settings,
+  and you can switch each of these off on the Features page. The local
+  Docker trial makes no AI calls.
 
   | Feature | Switch | What the model sees |
   |---|---|---|

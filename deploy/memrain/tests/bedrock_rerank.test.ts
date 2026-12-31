@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BedrockAgentRuntimeClient } from "@aws-sdk/client-bedrock-agent-runtime";
 import { Storage } from "../src/core/storage.ts";
-import { priceFor, setSpendLedgerEngine } from "../src/core/budget.ts";
+import { brainDaySpendUsd, priceFor, setSpendLedgerEngine } from "../src/core/budget.ts";
 import { bedrockRerank, orderByRelevance, rerankProvider, searchUnits } from "../src/core/search/bedrock-rerank.ts";
 import { rankingSignature } from "../src/core/search/query-cache.ts";
 
@@ -101,14 +101,13 @@ describe("bedrockRerank", () => {
     expect((await ledger()).map((r) => r.operation)).toEqual(["rerank-bedrock"]);
   });
 
-  it("a transport failure after sending books the call's worst case", async () => {
+  it("a transport failure after sending keeps the call's worst case set aside for the day", async () => {
     const client = stub(async () => {
       throw new Error("fetch failed");
     });
     await bedrockRerank("q", hits, { client });
-    const rows = await ledger();
-    expect(rows).toHaveLength(1);
-    expect(rows[0]!.spend_cents).toBeCloseTo(0.1, 6);
+    expect(await ledger()).toMatchObject([{ spend_cents: 0 }]);
+    expect(await brainDaySpendUsd(storage.engine())).toBeCloseTo(0.001, 8);
   });
 
   it("an error the service returned is not billed", async () => {

@@ -33,6 +33,8 @@ export interface SharingSource {
   federated: boolean;
   archived: boolean;
   owner_only: boolean;
+  /** Holds an address book, which only the owner ever reads: owner-only cannot be turned off. */
+  always_owner_only?: boolean;
   holders: string[];
 }
 

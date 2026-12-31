@@ -20,7 +20,7 @@ import {
   type ScopeMode,
 } from "../api-collections.ts";
 import { accessApi } from "../api-access.ts";
-import { accessNames, appNames, appRow, collectionName, listed, nameOf, readerName, readersLine, sourceReaders, sourceSentence, type Names } from "../lib/collections.ts";
+import { accessNames, appName, appNames, appRow, collectionName, grantSaid, listed, nameOf, readerName, readersLine, sourceReaders, sourceSentence, type Names, type Said } from "../lib/collections.ts";
 
 function ChangeLines({ refs, gain, names, label }: { refs: ReaderChangeRef[]; gain: boolean; names: Names; label: string }) {
   if (refs.length === 0) return null;
@@ -48,8 +48,8 @@ export function ChangeDialog({ title, explain, change, names, onClose, onDone, o
   change: CollectionChange;
   names: Names;
   onClose: () => void;
-  /** After a successful apply, with the line the page's toast shows. */
-  onDone: (message: string) => void;
+  /** After a successful apply, with the line the page's toast shows and what the server says it did. */
+  onDone: (message: string, did: AccessDiff) => void;
   /** A revision that moved before the apply: the caller reloads instead of a fresh preview here. */
   onMoved?: () => void;
 }) {
@@ -75,10 +75,10 @@ export function ChangeDialog({ title, explain, change, names, onClose, onDone, o
     setBusy(true);
     setError("");
     try {
-      await withReauth(() => collectionsApi.apply(change, diff.revision));
-      const gained = diff.gain.reduce((n, r) => n + r.sources.length, 0);
-      const lost = diff.lose.reduce((n, r) => n + r.sources.length, 0);
-      onDone(gained + lost === 0 ? `${title.replace(/\?$/, "")}: done. No app gained or lost anything.` : `${title.replace(/\?$/, "")}: done.`);
+      const did = await withReauth(() => collectionsApi.apply(change, diff.revision));
+      const gained = did.gain.reduce((n, r) => n + r.sources.length, 0);
+      const lost = did.lose.reduce((n, r) => n + r.sources.length, 0);
+      onDone(gained + lost === 0 ? `${title.replace(/\?$/, "")}: done. No app gained or lost anything.` : `${title.replace(/\?$/, "")}: done.`, did);
       onClose();
     } catch (e) {
       if (isMoved(e) && onMoved) {
@@ -110,14 +110,14 @@ export function ChangeDialog({ title, explain, change, names, onClose, onDone, o
       {error && <p className="error-text" role="alert">{error}</p>}
       {widens && (
         <p className="muted small">
-          {(diff?.gain.length ?? 0) > 0 ? "This gives more access" : "This gives more access to an app that is turned off now (it counts if it is turned back on)"}, so applying asks for your passkey.
+          {(diff?.gain.length ?? 0) > 0 ? "This gives more access" : "This allows more, even though no app starts reading right now"}, so applying asks for your passkey.
         </p>
       )}
-      <div className="page-actions mt-3">
-        <button type="button" className="btn btn-primary btn-sm" disabled={busy || diff === null || !diff.known} onClick={() => void apply()}>
+      <div className="dialog-actions">
+        <button type="button" className="btn btn-secondary" onClick={onClose}>Cancel</button>
+        <button type="button" className="btn btn-primary" disabled={busy || diff === null || !diff.known} onClick={() => void apply()}>
           {busy ? "Applying…" : "Apply change"}
         </button>
-        <button type="button" className="btn btn-secondary btn-sm" onClick={onClose}>Cancel</button>
       </div>
     </Dialog>
   );
@@ -142,7 +142,9 @@ function useOwnerOnly(version: number) {
   return ownerOnly;
 }
 
-type Pending = { title: string; explain?: string; change: CollectionChange; done: string; moves?: true };
+type Pending = { title: string; explain?: string; change: CollectionChange; done: string | ((did: AccessDiff) => Said); moves?: true };
+
+export const saidBy = (done: Pending["done"], did: AccessDiff): Said => (typeof done === "string" ? { text: done } : done(did));
 
 /** One line of the list of readers: a tick, a name, and what the tick means for them. */
 interface ReaderRow { key: string; name: string; note: string; on: boolean; locked: boolean; pending: Pending | null }
@@ -186,11 +188,11 @@ export function SourceAccessDialog({ sourceId, label, view, onClose, onChanged }
   view: CollectionsOverview;
   onClose: () => void;
   /** After a change, with the line that says what it did: the caller reads the view again and hands it down. */
-  onChanged: (message: string) => void;
+  onChanged: (message: string, link?: Said["link"]) => void;
 }) {
   const selectId = useId();
   const [pending, setPending] = useState<Pending | null>(null);
-  const [said, setSaid] = useState("");
+  const [said, setSaid] = useState<Said | null>(null);
   const names = useMemo(() => accessNames(view), [view]);
   const ownerOnly = useOwnerOnly(view.revision);
   const name = label ?? nameOf(names, "source", sourceId);
@@ -214,11 +216,12 @@ export function SourceAccessDialog({ sourceId, label, view, onClose, onChanged }
   };
   const appRows = here === null || personal ? [] : view.credentials.filter((c) => !c.unscoped).map((c): ReaderRow => {
     const { on, note, locked } = appRow(here, c, names);
+    const app = appName(c, view, names);
     return {
       key: `${c.kind}:${c.id}:${c.member ?? ""}`, name: c.name, note, on, locked,
       pending: {
-        title: on ? `Stop ${c.name} reading ${here.display_name}?` : `Let ${c.name} read ${here.display_name}?`,
-        change: changes.grant(here.id, c.kind, c.id, !on), done: on ? `${c.name} no longer reads ${here.display_name}.` : `${c.name} can read ${here.display_name} now.`,
+        title: on ? `Stop ${app} reading ${here.display_name}?` : `Let ${app} read ${here.display_name}?`,
+        change: changes.grant(here.id, c.kind, c.id, !on), done: on ? `${app} no longer reads ${here.display_name}.` : (did) => grantSaid(here, c, app, did),
       },
     };
   });
@@ -226,7 +229,7 @@ export function SourceAccessDialog({ sourceId, label, view, onClose, onChanged }
     <>
       <Dialog title={`Who can read ${name}`} onClose={onClose} wide>
         <p className="dialog-text" aria-live="polite"><strong>{sourceSentence(name, readers)}</strong></p>
-        {said && <p className="notice" role="status">{said}</p>}
+        {said && <p className="notice" role="status">{said.text}{said.link && <> <a href={said.link.href}>{said.link.label}</a></>}</p>}
         {ownerOnly === "failed" && <p className="notice" role="status">Memrain could not check whether this is marked “Only you”. If it is, no other app reads it, whatever is ticked here.</p>}
         {readers.state === "owner" && <div className="warning-bar" role="status">“Only you” is on for it, {readers.apps.length === 0 ? "so the ticks below count for nothing" : "so of the apps ticked below only the ones named above can read it"} until you turn that off on <a href="#access">Rules</a>.</div>}
         {personal && <p className="dialog-text">This is a private space. It cannot be shared from here.</p>}
@@ -267,14 +270,14 @@ export function SourceAccessDialog({ sourceId, label, view, onClose, onChanged }
             )}
           </details>
         )}
-        <div className="page-actions mt-3">
-          <button type="button" className="btn btn-secondary btn-sm" onClick={onClose}>Close</button>
+        <div className="dialog-actions">
+          <button type="button" className="btn btn-secondary" onClick={onClose}>Close</button>
         </div>
       </Dialog>
       {pending && (
         <ChangeDialog title={pending.title} {...(pending.explain ? { explain: pending.explain } : {})} change={pending.change} names={names}
           onClose={() => setPending(null)}
-          onDone={() => { setSaid(pending.done); onChanged(pending.done); if (pending.moves) onClose(); }} />
+          onDone={(_, did) => { const s = saidBy(pending.done, did); setSaid(s); onChanged(s.text, s.link); if (pending.moves) onClose(); }} />
       )}
     </>
   );
@@ -313,7 +316,7 @@ export function SourceCollection({ sourceId, label, view, onChanged }: {
   sourceId: string;
   label?: string;
   view: CollectionsOverview;
-  onChanged: (message: string) => void;
+  onChanged: (message: string, link?: Said["link"]) => void;
 }) {
   const [open, setOpen] = useState(false);
   const names = useMemo(() => accessNames(view), [view]);
@@ -384,7 +387,7 @@ export function CredentialReads({ kind, id, member, onModel }: {
       <section className="facts-panel" aria-label="What it can see">
         <h3 className="panel-title">What it can see</h3>
         <p className="warning-bar" role="status">
-          Sees nothing through collections on its own.{" "}
+          This app can read nothing by itself.{" "}
           <InfoTip label="why it sees nothing">
             Either it is signed in to with an account of its own, or the person it belongs to is turned off.
           </InfoTip>
@@ -440,7 +443,9 @@ function ReadsEditor({ view, cred, onSaved, onMoved }: {
   const byId = new Map(view.collections.map((c) => [c.id, c]));
   const names = accessNames(view);
   const toggle = (c: string, on: boolean) => setPicked((p) => { const n = new Set(p); if (on) n.add(c); else n.delete(c); return n; });
-  const dirty = mode !== (cred.mode ?? "selected") || [...picked].sort().join() !== [...cred.grants].sort().join();
+  const app = appName(cred, view, names);
+  // Not set up yet: the ticks shown count for nothing until they are saved once.
+  const dirty = cred.mode === null || mode !== cred.mode || [...picked].sort().join() !== [...cred.grants].sort().join();
   const effective = cred.reads.flatMap((r) => (byId.get(r.collection)?.sources ?? []).map((s) => ({ source: s.id, collection: r.collection, via: r.via })));
   const check = (c: (typeof reach)[number], implied: boolean) => (
     <li key={c.id}>
@@ -456,7 +461,7 @@ function ReadsEditor({ view, cred, onSaved, onMoved }: {
     <>
       {effective.length === 0 && <p className="warning-bar reads-nothing" role="status">It sees no collection, so it sees nothing right now.</p>}
       <fieldset className="reads-mode">
-        <legend className="sr-only">What {cred.name} sees</legend>
+        <legend className="sr-only">What {app} sees</legend>
         <span className="label-row">
           <label className="checkbox-label"><input type="radio" name={name} checked={mode === "all_open"} onChange={() => setMode("all_open")} />
             Every Automatic collection, now and in future</label>
@@ -500,13 +505,13 @@ function ReadsEditor({ view, cred, onSaved, onMoved }: {
       </div>
       {confirm && (
         <ChangeDialog
-          title={`Change what ${cred.name} can see?`}
+          title={`Change what ${app} can see?`}
           // Grants outside its reach are not offered here and stay as they are (they read again if the reach returns).
           change={changes.reads(cred.kind, cred.id, mode, [...new Set([...[...picked].filter((c) => cred.ceiling.includes(c)), ...cred.grants.filter((c) => !cred.ceiling.includes(c))])].sort())}
           names={names}
           onClose={() => setConfirm(false)}
           onMoved={onMoved}
-          onDone={() => onSaved(mode === "all_open" ? `${cred.name} now sees every Automatic collection.` : `${cred.name} now sees only the ticked collections.`)}
+          onDone={() => onSaved(mode === "all_open" ? `${app} now sees every Automatic collection.` : `${app} now sees only the ticked collections.`)}
         />
       )}
     </>

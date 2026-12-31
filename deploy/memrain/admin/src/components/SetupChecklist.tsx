@@ -225,6 +225,7 @@ export function SetupChecklist({ force = false }: { force?: boolean }) {
           <ConnectTabs mcpUrl={d.mcp_url} />
         </Step>
       </ol>
+      <p className="muted small mt-2">If you like: one message each morning with your meetings and open promises. <a href="#me">Choose it in My settings</a></p>
       <footer className="setup-foot">
         <span className="muted">To test a connected app, ask it: “Who am I in Memrain?”</span>
         <span className="setup-actions">

@@ -6,10 +6,10 @@ import { PageIntro } from "../components/PageIntro.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
 import { useListFilter } from "../components/ListFilter.tsx";
 import { idFromName, withFreeId, type SharingView } from "../lib/access.ts";
-import { accessNames, collectionName, listed, nameOf, readersLine, sourceReaders, sourceSentence, type Names } from "../lib/collections.ts";
+import { accessNames, appName, collectionName, grantSaid, listed, nameOf, readersLine, sourceReaders, sourceSentence, type Names, type Said } from "../lib/collections.ts";
 import { Dialog } from "../components/Dialog.tsx";
 import { Toast, type ToastSpec } from "../components/Toast.tsx";
-import { ChangeDialog, freeOf, LOCK, SourceAccessDialog, SourceCollection, visibilityChange } from "../components/CollectionChange.tsx";
+import { ChangeDialog, freeOf, LOCK, saidBy, SourceAccessDialog, SourceCollection, visibilityChange } from "../components/CollectionChange.tsx";
 import { withReauth } from "../lib/passkey-ceremony.ts";
 import {
   AUTOMATIC,
@@ -18,6 +18,7 @@ import {
   collectionsApi,
   collectionsErrorText,
   plural,
+  type AccessDiff,
   type CollectionChange,
   type CollectionsOverview,
   type CollectionView,
@@ -25,7 +26,7 @@ import {
   visibilityText,
 } from "../api-collections.ts";
 
-type Pending = { title: string; explain?: string; change: CollectionChange; done: string };
+type Pending = { title: string; explain?: string; change: CollectionChange; done: string | ((did: AccessDiff) => Said) };
 type Ask = (p: Pending) => void;
 
 /**
@@ -33,7 +34,7 @@ type Ask = (p: Pending) => void;
  * way to change it; for a wide screen the whole picture as tables of ticks.
  * Every change goes through the same preview, passkey and revision step.
  */
-export function CollectionsPage() {
+export function CollectionsPage({ start }: { /** The source a link asks about. */ start: string | null }) {
   const overview = useAsync<CollectionsOverview>(() => collectionsApi.overview(), []);
   // Which sources are marked “Only you”: the overview leaves it out.
   const sharing = useAsync<SharingView>(() => accessApi.sharing(), []);
@@ -43,8 +44,8 @@ export function CollectionsPage() {
   const [changing, setChanging] = useState<string | null>(null);
   const [table, setTable] = useState(false);
   const names = useMemo(() => accessNames(overview.data), [overview.data]);
-  const done = useCallback((message: string) => {
-    setToast({ id: Date.now(), message });
+  const done = useCallback((message: string, link?: Said["link"]) => {
+    setToast({ id: Date.now(), message, ...(link ? { actionLabel: link.label, onAction: () => { location.hash = link.href; } } : {}) });
     overview.reload();
     sharing.reload();
   }, [overview.reload, sharing.reload]);
@@ -69,7 +70,7 @@ export function CollectionsPage() {
               <Matrices view={v} names={names} ask={setPending} />
             </>
           ) : (
-            <Readers view={v} names={names} sharing={sharing.data} unread={sharing.status === "error" ? sharing.reload : null}
+            <Readers start={start} view={v} names={names} sharing={sharing.data} unread={sharing.status === "error" ? sharing.reload : null}
               onChange={setChanging} onTable={() => setTable(true)} onCreate={() => setCreating(true)} />
           );
         }}
@@ -80,7 +81,7 @@ export function CollectionsPage() {
       )}
       {pending && (
         <ChangeDialog title={pending.title} {...(pending.explain ? { explain: pending.explain } : {})} change={pending.change} names={names}
-          onClose={() => setPending(null)} onDone={() => done(pending.done)} />
+          onClose={() => setPending(null)} onDone={(_, did) => { const s = saidBy(pending.done, did); done(s.text, s.link); }} />
       )}
       {creating && <NewCollection taken={(overview.data?.collections ?? []).map((c) => c.id)} onClose={() => setCreating(false)} onDone={done} />}
       <Toast toast={toast} onClose={() => setToast(null)} />
@@ -89,7 +90,8 @@ export function CollectionsPage() {
 }
 
 /** One source at a time, then all of them as a list to pick from. */
-function Readers({ view, names, sharing, unread, onChange, onTable, onCreate }: {
+function Readers({ start, view, names, sharing, unread, onChange, onTable, onCreate }: {
+  start: string | null;
   view: CollectionsOverview;
   names: Names;
   /** Null until it answered. */
@@ -107,6 +109,13 @@ function Readers({ view, names, sharing, unread, onChange, onTable, onCreate }: 
   // Picked from the list below: the answer is above, so go to it.
   useEffect(() => { if (opened > 0) { answer.current?.focus(); answer.current?.scrollIntoView({ block: "center" }); } }, [opened]);
   const open = (id: string) => { setPicked(id); setOpened((n) => n + 1); };
+  const gone = start !== null && !view.sources.some((s) => s.id === start);
+  useEffect(() => {
+    if (start === null) return;
+    // Gone: nothing is chosen until the person chooses, not even what the page showed before.
+    if (gone) setPicked("");
+    else open(start);
+  }, [start, gone]);
 
   const ownerOnly = useMemo(() => new Set((sharing?.sources ?? []).filter((s) => s.owner_only).map((s) => s.id)), [sharing]);
   const own = useMemo(() => new Set(view.collections.filter((c) => c.personal_member_id !== null).map((c) => c.id)), [view]);
@@ -119,7 +128,7 @@ function Readers({ view, names, sharing, unread, onChange, onTable, onCreate }: 
   const meant = new Set((quiet.data?.private ?? []).map((s) => s.id));
   const asking = (quiet.data === null && quiet.status !== "error") || (sharing === null && unread === null);
   const waiting = new Set(asking ? [] : loose.filter((s) => !ownerOnly.has(s.id) && !meant.has(s.id)).map((s) => s.id));
-  const source = view.sources.some((s) => s.id === picked) ? picked : (shared[0] ?? spaces[0])?.id ?? "";
+  const source = view.sources.some((s) => s.id === picked) ? picked : gone ? "" : (shared[0] ?? spaces[0])?.id ?? "";
 
   return (
     <>
@@ -135,6 +144,7 @@ function Readers({ view, names, sharing, unread, onChange, onTable, onCreate }: 
           <button type="button" className="btn-link" onClick={quiet.reload}>Retry</button>
         </div>
       )}
+      {gone && <p className="notice" role="status">The source this link was about is not here any more.{view.sources.length > 0 && " Choose another one below."}</p>}
       <section className="panel" aria-label="One at a time">
         {view.sources.length === 0 ? (
           <div className="empty-note">There is nothing to read yet. <a href="#connections">Connect an account</a> first, then come back to choose who can read it.</div>
@@ -144,12 +154,13 @@ function Readers({ view, names, sharing, unread, onChange, onTable, onCreate }: 
               <div className="field">
                 <label htmlFor={field}>Source</label>
                 <select id={field} value={source} onChange={(e) => setPicked(e.target.value)}>
+                  {source === "" && <option value="">Choose…</option>}
                   {shared.map((s) => <option key={s.id} value={s.id}>{nameOf(names, "source", s.id)}</option>)}
                   {spaces.length > 0 && <optgroup label="Private spaces">{spaces.map((s) => <option key={s.id} value={s.id}>{nameOf(names, "source", s.id)}</option>)}</optgroup>}
                 </select>
               </div>
             </div>
-            <SourceAnswer view={view} names={names} source={source} ownerOnly={ownerOnly} answer={answer} onChange={onChange} />
+            {source !== "" && <SourceAnswer view={view} names={names} source={source} unread={waiting.has(source) ? "waits" : meant.has(source) ? "meant" : null} ownerOnly={ownerOnly} answer={answer} onChange={onChange} />}
           </>
         )}
       </section>
@@ -160,8 +171,8 @@ function Readers({ view, names, sharing, unread, onChange, onTable, onCreate }: 
   );
 }
 
-function SourceAnswer({ view, names, source, ownerOnly, answer, onChange }: {
-  view: CollectionsOverview; names: Names; source: string; ownerOnly: ReadonlySet<string>; answer: React.RefObject<HTMLParagraphElement | null>; onChange: (id: string) => void;
+function SourceAnswer({ view, names, source, unread, ownerOnly, answer, onChange }: {
+  view: CollectionsOverview; names: Names; source: string; /** In no collection: nobody decided yet, or on purpose. */ unread: "waits" | "meant" | null; ownerOnly: ReadonlySet<string>; answer: React.RefObject<HTMLParagraphElement | null>; onChange: (id: string) => void;
 }) {
   const r = sourceReaders(view, source, ownerOnly, names);
   const name = nameOf(names, "source", source);
@@ -169,6 +180,8 @@ function SourceAnswer({ view, names, source, ownerOnly, answer, onChange }: {
     <>
       <p className="readers-sentence mt-3" ref={answer} tabIndex={-1} aria-live="polite">{sourceSentence(name, r)}</p>
       {r.state === "shared" && r.apps.length > 0 && <p className="muted small mt-1">You can always read it. Apps: {listed(r.apps)}.</p>}
+      {r.state === "none" && unread === "waits" && <p className="muted small mt-1">Choose who can read it. If nobody should, hide its warning on <a href="#access">Rules</a>.</p>}
+      {r.state === "none" && unread === "meant" && <p className="muted small mt-1">It stays so on purpose: its warning is hidden on <a href="#access">Rules</a>.</p>}
       {r.state === "owner" && <p className="muted small mt-1">It is marked “Only you” on <a href="#access">Rules</a>.</p>}
       {r.state === "private"
         ? <p className="muted small mt-1">A private space cannot be shared from here.</p>
@@ -195,7 +208,7 @@ function AllSources({ view, names, loose, waiting, placed, spaces, ownerOnly, on
       <div className="panel-head">
         <h2 className="panel-title">All sources</h2>
         <span className="label-row">
-          <button type="button" className="btn-link desktop-only" onClick={onTable}>Show as a table</button>
+          <button type="button" className="btn btn-secondary btn-sm desktop-only" onClick={onTable}>Show as a table</button>
           <button type="button" className="btn btn-secondary btn-sm" aria-haspopup="dialog" onClick={onCreate}>New collection</button>
           <InfoTip label="Collections">Sources with the same readers sit together in a collection, like a shared folder. Make one when no collection has the readers you want.</InfoTip>
         </span>
@@ -269,7 +282,7 @@ function CollectionsTable({ view, names, ask, onChanged, onCreate }: { view: Col
                   </InfoTip>
                 </th>
                 <th scope="col">Sources</th>
-                {grouped && <th scope="col">Groups allowed</th>}<th scope="col">Apps that read it</th>
+                {grouped && <th scope="col">Groups allowed</th>}<th scope="col" className="num">Apps that read it</th>
               </tr>
             </thead>
             <tbody>
@@ -349,22 +362,23 @@ interface Cell {
   pending: Pending | null;
 }
 
-function appCell(c: CollectionView, cred: CredentialReadsView, names: Names): Cell {
+function appCell(c: CollectionView, cred: CredentialReadsView, view: CollectionsOverview, names: Names): Cell {
+  const app = appName(cred, view, names);
   const name = collectionName(c, names);
   if (!cred.ceiling.includes(c.id)) {
-    const tip = c.personal_member_id !== null ? "It is a private space" : `${cred.name} may not use ${name}`;
-    return { mark: "Not allowed", state: "outside", label: `Not allowed: ${cred.name} can't read ${name}: ${tip}`, tip, pending: null };
+    const tip = c.personal_member_id !== null ? "It is a private space" : `${app} may not use ${name}`;
+    return { mark: "Not allowed", state: "outside", label: `Not allowed: ${app} can't read ${name}: ${tip}`, tip, pending: null };
   }
-  const stop = { title: `Stop ${cred.name} reading ${name}?`, change: changes.grant(c.id, cred.kind, cred.id, false), done: `${cred.name} no longer reads ${name}.` };
+  const stop = { title: `Stop ${app} reading ${name}?`, change: changes.grant(c.id, cred.kind, cred.id, false), done: `${app} no longer reads ${name}.` };
   if (cred.grants.includes(c.id) && cred.mode === null) {
     // Not set up: the tick is kept but shows nothing until the app's settings are saved.
-    return { mark: "✓ paused", state: "open", label: `Stop ${cred.name} reading ${name} (paused: this app isn't set up yet, so it reads nothing)`, tip: "Paused until you choose what this app reads", pending: stop };
+    return { mark: "✓ paused", state: "open", label: `Stop ${app} reading ${name} (paused: this app isn't set up yet, so it reads nothing)`, tip: "Paused until you choose what this app reads", pending: stop };
   }
   if (cred.mode === "all_open" && c.visibility === "open") {
-    return { mark: "✓ auto", state: "open", label: `${cred.name} reads ${name} by itself (an ${AUTOMATIC} collection)`, tip: `${name} is ${AUTOMATIC} and ${cred.name} reads every ${AUTOMATIC} collection. To stop it, change ${name} to “${PICKED_CHATS}”, or change what ${cred.name} reads on Apps.`, pending: null };
+    return { mark: "✓ auto", state: "open", label: `${app} reads ${name} by itself (an ${AUTOMATIC} collection)`, tip: `${name} is ${AUTOMATIC} and ${app} reads every ${AUTOMATIC} collection. To stop it, change ${name} to “${PICKED_CHATS}”, or change what ${app} reads on Apps.`, pending: null };
   }
-  if (cred.grants.includes(c.id)) return { mark: "✓", state: "granted", label: `Stop ${cred.name} reading ${name}`, pending: stop };
-  return { mark: "—", state: "none", label: `Let ${cred.name} read ${name}`, pending: { title: `Let ${cred.name} read ${name}?`, change: changes.grant(c.id, cred.kind, cred.id, true), done: `${cred.name} can read ${name} now.` } };
+  if (cred.grants.includes(c.id)) return { mark: "✓", state: "granted", label: `Stop ${app} reading ${name}`, pending: stop };
+  return { mark: "—", state: "none", label: `Let ${app} read ${name}`, pending: { title: `Let ${app} read ${name}?`, change: changes.grant(c.id, cred.kind, cred.id, true), done: (did) => grantSaid(c, cred, app, did) } };
 }
 
 function CellButton({ cell, ask, wide }: { cell: Cell; ask: Ask; wide?: boolean }) {
@@ -409,7 +423,7 @@ function Matrices({ view, names, ask }: { view: CollectionsOverview; names: Name
       )}
       {creds.length === 0 ? <div className="empty-note">No app uses collections yet.</div> : (
         <Matrix view={view} names={names} columns={creds.map((c) => ({ key: `${c.kind}:${c.id}`, title: c.name, sub: c.mode === "all_open" ? `reads all ${AUTOMATIC}` : c.mode === "selected" ? "reads only ticked" : "not set up: reads nothing" }))}
-          cell={(c, key) => appCell(c, creds.find((x) => `${x.kind}:${x.id}` === key)!, names)} ask={ask} caption="What each app reads" />
+          cell={(c, key) => appCell(c, creds.find((x) => `${x.kind}:${x.id}` === key)!, view, names)} ask={ask} caption="What each app reads" />
       )}
       {unscoped > 0 && <p className="muted small">{plural(unscoped, "app has", "apps have")} no limits of {unscoped === 1 ? "its" : "their"} own, so collections don't hold {unscoped === 1 ? "it" : "them"} back and {unscoped === 1 ? "it isn't" : "they aren't"} listed here. Set limits on <a href="#agents">Apps</a>.</p>}
       <div className="legend-row">
@@ -522,9 +536,9 @@ function NewCollection({ taken, onClose, onDone }: { taken: string[]; onClose: (
           <label className="checkbox-label"><input type="radio" name="visibility" value="open" /> {AUTOMATIC}: every app set to “Every Automatic collection” reads it without a tick, apps you add later too</label>
         </fieldset>
         {error && <p className="error-text" role="alert">{error}</p>}
-        <div className="page-actions mt-3">
-          <button type="submit" className="btn btn-primary btn-sm" disabled={busy}>Create</button>
-          <button type="button" className="btn btn-secondary btn-sm" onClick={onClose}>Cancel</button>
+        <div className="dialog-actions">
+          <button type="button" className="btn btn-secondary" onClick={onClose}>Cancel</button>
+          <button type="submit" className="btn btn-primary" disabled={busy}>Create</button>
         </div>
       </form>
     </Dialog>

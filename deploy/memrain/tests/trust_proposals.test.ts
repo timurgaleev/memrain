@@ -215,6 +215,26 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect((await fact(owned.id!)).forgotten_at).toBeNull();
   });
 
+  // Value: protects=what the review card is told matches what the decision does;
+  // fails_when=the other copies a forget retires, or the fields two facts differ in, are left out.
+  it("a proposal carries what the decision changes: the other copies a forget retires, and what two facts differ in", async () => {
+    const e = db.storage.engine();
+    const auth = { token: "t", clientId: "bot", scopes: ["read", "write"], isPublic: false, sourceId: "default" };
+    const owned = await addFact(db.storage, { entity_slug: "people/noa", fact: "Noa works here", written_by_principal: "operator", visibility: "world" });
+    const copy = await addFact(db.storage, { entity_slug: "people/noa", fact: "noa works  here", written_by_principal: "client:bot", visibility: "world", source_slug: "notes/noa" });
+    await dispatchTool(db.storage, { name: "forget_fact", arguments: { id: copy.id } }, { authInfo: auth as never });
+    const [f] = (await listTrustProposals(e)).filter((x) => x.entity_slug === "people/noa");
+    expect(f).toMatchObject({ action: "forget", target_id: owned.id, copies: 1, in_use: true });
+    expect((await decideTrustProposal(e, f!.id, "accept", "admin")).status).toBe("accepted");
+    expect((await fact(copy.id!)).forgotten_at).not.toBeNull();
+    expect((await listTrustProposals(e, { status: "all" })).find((x) => x.id === f!.id)).toMatchObject({ copies: null });
+
+    const old = await addFact(db.storage, { entity_slug: "people/noa", fact: "Noa lives in Bern", written_by_principal: "operator" });
+    const fresh = await addFact(db.storage, { entity_slug: "people/noa", fact: "Noa lives in Basel", written_by_principal: "client:bot", confidence: 0.4 });
+    const { proposal_id } = await replaceFact(e, old.id!, fresh.id!, undefined);
+    expect((await listTrustProposals(e)).find((x) => x.id === proposal_id)).toMatchObject({ copies: null, changes: [{ field: "confidence", from: "1", to: "0.4" }] });
+  });
+
   // Last: it marks a source owner-only, which closes lineage for the rest of this database.
   it("a more trusted copy the caller cannot read is neither named nor retired by its forget", async () => {
     const e = db.storage.engine();

@@ -50,7 +50,10 @@ function SwitchPanel({ f, facts, st }: { f: Feature; facts: FeatureFacts; st: Fe
       {main && (
         <div className="feature-head">
           <span className="feature-name">{f.name}</span>
-          <MainControl f={f} row={main} st={st} waiting={facts.waiting} />
+          {/* Its own card below switches it, with the choice of model. */}
+          {f.id === "rerank"
+            ? <span className={`setting-state state-${isOn(main.s) ? "on" : "off"}`}>{isOn(main.s) ? "On" : "Off"}</span>
+            : <MainControl f={f} row={main} st={st} waiting={facts.waiting} />}
         </div>
       )}
       {accounts && <p className="feature-purpose">{accounts}</p>}
@@ -88,6 +91,7 @@ function SettingsPanel({ f, facts, st }: { f: Feature; facts: FeatureFacts; st: 
               {st.failures[row.s.key] && <p className="setting-error" role="alert">{st.failures[row.s.key]}</p>}
               <p className="feature-item-foot">
                 {row.s.paid && row.item.price && <><span className="feature-cost">{row.item.price(facts.caps)}</span> · </>}
+                {row.item.also && <><a href={advancedHref(row.item.also.key)}>{row.item.also.label}</a> · </>}
                 <a href={advancedHref(row.s.key)} aria-label={`Advanced setting: ${name}`}>Advanced</a>
               </p>
             </li>

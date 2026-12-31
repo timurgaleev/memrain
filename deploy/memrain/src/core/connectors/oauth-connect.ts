@@ -35,6 +35,7 @@
  */
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Engine } from "../engine/interface.ts";
+import { deadlockSafeTransaction } from "../retry.ts";
 import { getSource } from "../sources.ts";
 import { readServesPolicy } from "../caller-access.ts";
 import { ownerOnlySource } from "../owner-only.ts";
@@ -165,7 +166,7 @@ const MESSAGES: Record<ConnectErrorCode, string> = {
   member_source: "this source is a member's own; only that member connects accounts to it",
   prior_consent_scopes: "this account already granted the app permissions a member cannot connect with; an administrator must remove the app's extra permissions first",
   not_team_brain: "members connect their own accounts only on a brain that serves several people",
-  account_connected_elsewhere: "This account is already connected by someone else in this brain.",
+  account_connected_elsewhere: "This account is already connected in Memrain under another owner.",
   tenant_mismatch: "Microsoft approved another organization than the one this app is registered for; nothing was recorded",
   placement_changed: "who reads the brain changed after you approved where this source goes; nothing was connected. Preview the collection again and reconnect",
 };
@@ -1036,7 +1037,7 @@ async function persistGrant(
   expiresAt: Date | null,
 ): Promise<{ account: ConnectorAccount; reconnected: boolean }> {
   const providerId = provider.id;
-  return engine.transaction(async (tx) => {
+  return deadlockSafeTransaction(engine, async (tx) => {
     // A queued revoke checks, under this lock, that no live account shares its grant: an account of a grant that can
     // be shared lands either before that check or after the revoke (core/connectors/revocations.ts).
     if (provider.combinedGrants === true || provider.tokenPerIdentity === true) {

@@ -14,7 +14,7 @@ export function SettingSource({ s, value }: { s: SettingView | null | undefined;
   const words = originLabel(s);
   return (
     <span className="setting-meta setting-source">
-      <span className={`setting-state state-${state.tone}`}>{value ?? state.text}</span>
+      <span className={`setting-state state-${value === "Not set" ? "muted" : state.tone}`}>{value ?? state.text}</span>
       <span className={`setting-origin origin-${s.locked ? "locked" : s.origin === "db" ? "db" : "default"}`}>{words}</span>
       {s.pendingRestart && <span className="setting-tag tag-pending">Waiting for a restart</span>}
       <InfoTip label={plainLabel(s.label)}>

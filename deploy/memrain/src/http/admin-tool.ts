@@ -20,11 +20,20 @@ import { readBodyWithCap } from "./body_limit.ts";
 import { RateLimiter } from "../mcp/rate_limit.ts";
 import { extractErrorMessage } from "../mcp/http_transport.ts";
 import type { Storage } from "../core/storage.ts";
-import { MEETING_RECORDERS, PAGE_KINDS } from "../core/meetings.ts";
+import { MEETING_RECORDERS, PAGE_GROUPS, PAGE_KINDS } from "../core/meetings.ts";
 import { PAGE_LIST_CURSOR_MAX } from "../core/page-list-cursor.ts";
+import { bodySlice } from "../core/page-window.ts";
 
 export const ADMIN_TOOL_BODY_CAP = 16_384;
 export const ADMIN_TOOL_RESPONSE_CAP = 1_048_576; // chars of content[0].text
+/** One part of a long page: JSON writes a byte as six characters at most, so a part always fits the response cap. */
+export const PAGE_PART_BYTES = 131_072;
+/** A page up to this many characters comes whole. */
+const PAGE_WHOLE_CHARS = 200_000;
+/** What the page view reads of a page's stored details; the rest can be longer than the page. */
+const PART_TRUTH = ["connector", "voicenotes_id"];
+/** The longest detail a part carries beside the text: a longer title is cut, any other one left out. */
+const PART_DETAIL_CHARS = 2_000;
 export const ADMIN_PANEL_AGENT = "admin-panel";
 
 export interface AdminToolDeps {
@@ -39,27 +48,31 @@ type ArgRule =
   | { kind: "str"; max: number }
   | { kind: "int"; lo: number; hi: number }
   | { kind: "bool" }
-  | { kind: "enum"; values: readonly string[] }
+  | { kind: "enum"; values: readonly string[]; strict?: boolean }
   | { kind: "factId" };
 
 const str = (max: number): ArgRule => ({ kind: "str", max });
 const int = (lo: number, hi: number): ArgRule => ({ kind: "int", lo, hi });
 const bool: ArgRule = { kind: "bool" };
 const oneOf = (...values: string[]): ArgRule => ({ kind: "enum", values });
+/** What narrows a list: an unknown value is refused as for a connected app, since without it the list would be wider than asked. */
+const filterOf = (...values: string[]): ArgRule => ({ kind: "enum", values, strict: true });
 
 // The only keys each tool may receive. Anything else is dropped before
 // dispatch, so `mode`, `expand`, `include_deleted`, `narrative` and friends
 // never reach a handler whatever MEMRAIN_MCP_LENIENT_ARGS says.
 const ARG_RULES = new Map<string, Readonly<Record<string, ArgRule>>>([
-  ["search", { q: str(200), k: int(1, 20), offset: int(0, 100), since: str(40), until: str(40), kind: oneOf(...PAGE_KINDS) }],
+  ["search", { q: str(200), k: int(1, 20), offset: int(0, 100), since: str(40), until: str(40), kind: filterOf(...PAGE_KINDS) }],
   ["resolve_slugs", { query: str(200), limit: int(1, 10) }],
-  ["page_get", { slug: str(512), version: int(1, 2_147_483_647), fuzzy: bool }],
+  // `max_bytes` or `offset` asks for a part of a long page; `expect_hash` names the text the earlier parts are of.
+  ["page_get", { slug: str(512), version: int(1, 2_147_483_647), fuzzy: bool, offset: int(0, 2_147_483_647), max_bytes: int(4, PAGE_PART_BYTES), expect_hash: str(64) }],
   [
     "page_list",
     {
       type: str(64),
-      kind: oneOf(...PAGE_KINDS),
-      recorded_by: oneOf(...MEETING_RECORDERS),
+      kind: filterOf(...PAGE_KINDS),
+      group: filterOf(...PAGE_GROUPS),
+      recorded_by: filterOf(...MEETING_RECORDERS),
       tag: str(100),
       since: str(40),
       sort: oneOf("updated_desc", "updated_asc", "created_desc", "slug"),
@@ -93,7 +106,7 @@ const FACT_ID = /^[1-9]\d{0,15}$/;
 /**
  * Build a fresh argument object holding only the tool's allowlisted keys,
  * with numbers clamped. A value of the wrong type is dropped; an over-long
- * string fails the whole call.
+ * string and an unknown list filter fail the whole call.
  */
 export function sanitizeAdminToolArgs(
   name: string,
@@ -120,6 +133,10 @@ export function sanitizeAdminToolArgs(
         break;
       case "enum":
         if (typeof v === "string" && rule.values.includes(v)) out[key] = v;
+        // Empty means not given, as for a connected app (mcp/operations.ts normalizeOptionalArgs).
+        else if (rule.strict && v !== null && v !== undefined && v !== "" && !(Array.isArray(v) && v.length === 0)) {
+          return { ok: false, error: `\`${key}\` must be one of: ${rule.values.join(", ")}` };
+        }
         break;
       case "factId":
         if (typeof v === "number" && Number.isFinite(v)) {
@@ -147,6 +164,22 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
 function embeds(name: string, args: Record<string, unknown>): boolean {
   if (name === "search") return true;
   return name === "entity_recall" && typeof args["query"] === "string" && args["query"].trim() !== "";
+}
+
+/** The part of a page the panel asked for; null when the page goes as it is. */
+export function pagePart(text: string, args: Record<string, unknown>): Record<string, unknown> | null {
+  const data = JSON.parse(text) as Record<string, unknown>;
+  const page = data["page"];
+  if (!isPlainObject(page) || typeof page["markdown_body"] !== "string") return null;
+  const { markdown_body: body, compiled_truth: truth, ...rest } = page as { markdown_body: string } & Record<string, unknown>;
+  const offset = args["offset"] as number | undefined;
+  if (offset === undefined && body.length <= PAGE_WHOLE_CHARS && text.length <= ADMIN_TOOL_RESPONSE_CAP) return null;
+  const { body_window, ...where } = bodySlice(body, offset ?? 0, (args["max_bytes"] as number | undefined) ?? PAGE_PART_BYTES);
+  const fits = (v: unknown) => typeof v !== "string" || v.length <= PART_DETAIL_CHARS;
+  const details = Object.fromEntries(Object.entries(rest).filter(([k, v]) => k === "title" || fits(v)));
+  if (typeof details["title"] === "string") details["title"] = details["title"].slice(0, PART_DETAIL_CHARS);
+  const kept = isPlainObject(truth) ? Object.fromEntries(PART_TRUTH.filter((k) => typeof truth[k] === "string" && fits(truth[k])).map((k) => [k, truth[k]])) : {};
+  return { ...data, page: { ...details, compiled_truth: kept, body_window }, ...where };
 }
 
 /** Map a tool error result to a 422 that carries validated envelope text only. */
@@ -226,14 +259,18 @@ export async function handleAdminTool(req: Request, deps: AdminToolDeps): Promis
   }
 
   let result: Awaited<ReturnType<typeof dispatchTool>>;
+  let part: Record<string, unknown> | null = null;
   try {
     // A list shows no bodies, and a page of long transcripts would pass the response cap.
-    const sent = name === "page_list" ? { ...args, include_body: false } : args;
+    // The tool itself always answers with the whole page: its parts are cut here, after its access checks.
+    const { offset: _offset, max_bytes: _maxBytes, expect_hash: _hash, ...whole } = args;
+    const sent = name === "page_list" ? { ...args, include_body: false } : name === "page_get" ? whole : args;
     result = await dispatchTool(
       deps.storage,
       { name, arguments: sent },
       { adminPanel: true, sourceLinks: true, signal: req.signal, ...(deps.embedQuery ? { embedQuery: deps.embedQuery } : {}) },
     );
+    if (name === "page_get" && (args["max_bytes"] ?? args["offset"]) !== undefined && !result.isError) part = pagePart(result.content[0]!.text, args);
   } catch (e) {
     if (req.signal.aborted) {
       record(false, "client_aborted");
@@ -248,7 +285,7 @@ export async function handleAdminTool(req: Request, deps: AdminToolDeps): Promis
     return fail(499, "client_aborted");
   }
 
-  const text = result.content?.[0]?.text ?? "";
+  const text = part === null ? result.content?.[0]?.text ?? "" : JSON.stringify(part);
   // Logged once the outcome is known, so a result the route refuses is an error.
   if (text.length > ADMIN_TOOL_RESPONSE_CAP) {
     record(false, "response_too_large");
@@ -265,6 +302,10 @@ export async function handleAdminTool(req: Request, deps: AdminToolDeps): Promis
   } catch {
     record(false, "bad_tool_output");
     return fail(502, "bad_tool_output");
+  }
+  if (args["expect_hash"] !== undefined && (data as { page?: { content_hash?: unknown } }).page?.content_hash !== args["expect_hash"]) {
+    record(false, "page_changed");
+    return fail(409, "page_changed", { message: "This page was changed while you were reading it." });
   }
   record(true);
   return Response.json({ ok: true, data });

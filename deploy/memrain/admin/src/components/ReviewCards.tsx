@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 import { nameOf } from "../lib/collections.ts";
 import { fmtAgo } from "../lib/format.ts";
 import { buildHash } from "../lib/route.ts";
-import { rowHoldText, type LinkConflict, type TrustProposal, type WriteGateHold, type WriteGateRowHold } from "../lib/review.ts";
+import { changeText, NOTHING_STORED, rowHoldText, trustMeans, type LinkConflict, type TrustProposal, type WriteGateHold, type WriteGateRowHold } from "../lib/review.ts";
 
 // What a waiting item shows above its answers, in To review.
 // Held text is outside text: it is rendered as text nodes, never as markup.
@@ -67,34 +67,50 @@ export function RowText({ hold }: { hold: WriteGateRowHold }) {
 }
 
 const DECIDED: Record<NonNullable<WriteGateHold["decision"]>, string> = { approved: "Saved", rejected: "Kept out", superseded: "Replaced by a newer version" };
-const TRUST_DECIDED: Record<TrustProposal["status"], string> = { pending: "", accepted: "The change was accepted", rejected: "The fact stayed as it was", stale: "Out of date: a fact changed since" };
+const TRUST_DECIDED: Record<TrustProposal["status"], string> = { pending: "", accepted: "The change was accepted", rejected: "The current one was kept", stale: "Out of date: it changed since" };
 
 /** What was decided about an item, in a few words. */
 export const documentDecided = (h: WriteGateHold) => (h.decision ? DECIDED[h.decision] : "The document changed since it was held");
-export const rowDecided = (h: WriteGateRowHold) => (h.status === "released" ? "Saved" : "Kept out");
+export const rowDecided = (h: WriteGateRowHold) => (h.status !== "released" ? "Kept out" : h.released_target_id === null ? `${NOTHING_STORED} Decided` : "Saved");
 export const trustDecided = (p: TrustProposal) => TRUST_DECIDED[p.status];
 
 export const proposalName = (p: TrustProposal) => `${p.entity_slug ? plainName(p.entity_slug) : `Fact ${p.target_id}`}${p.dimension ? `: ${p.dimension}` : ""}`;
 
 export function TrustText({ proposal: p }: { proposal: TrustProposal }) {
   const tierWho = (tier: string) => TIER_WHO[tier] ?? tier;
+  const thing = p.fence === "takes" ? "opinion" : "fact";
+  const a = thing === "opinion" ? "an opinion" : "a fact";
+  // The words of a decided row on a page are not kept, so nothing is claimed about them.
+  const kept = p.withheld !== undefined || p.old_fact !== null || p.new_fact !== null;
+  const sameWords = p.old_fact !== null && p.old_fact === p.new_fact;
+  const means = p.status === "pending" ? trustMeans(p) : null;
+  const verb = p.removes ? "remove" : sameWords || !kept ? "change" : "replace";
   return (
     <>
-      <p className="hold-why">
-        {p.action === "forget"
-          ? `${cap(tierWho(p.new_tier))} wants to forget a fact ${tierWho(p.old_tier)} wrote.`
-          : `${cap(tierWho(p.new_tier))} wants to replace a fact ${tierWho(p.old_tier)} wrote.`}
-      </p>
-      <div className="muted small">Now (written by {tierWho(p.old_tier)})</div>
-      <blockquote className="hold-excerpt">{p.old_fact ?? (p.withheld ? WITHHELD : "")}</blockquote>
-      {p.action === "forget" ? (
-        <div className="muted small">Accepting removes this fact.</div>
-      ) : (
+      <p className="hold-why">{cap(tierWho(p.new_tier))} {p.status === "pending" ? "wants" : "wanted"} to {verb} {a} {tierWho(p.old_tier)} wrote.</p>
+      {kept ? (
+        <>
+          <div className="muted small">Now (written by {tierWho(p.old_tier)})</div>
+          <blockquote className="hold-excerpt">{p.old_fact ?? (p.withheld ? WITHHELD : "")}</blockquote>
+        </>
+      ) : <div className="muted small">The text is not kept after the decision.</div>}
+      {kept && !sameWords && (p.new_fact !== null || !p.removes) && (
         <>
           <div className="muted small">Proposed (by {tierWho(p.new_tier)})</div>
           <blockquote className="hold-excerpt">{p.new_fact ?? (p.withheld ? WITHHELD : "")}</blockquote>
         </>
       )}
+      {sameWords && !p.removes && <div className="muted small">The text stays the same.{p.changes.length > 0 && " This changes:"}</div>}
+      {p.changes.length > 0 && (
+        <ul className="hold-changes">
+          {p.changes.map((c) => {
+            const { label, from, to } = changeText(c);
+            return <li key={c.field}><span className="muted">{label}:</span> <del>{from}</del> <span aria-hidden="true">→</span> <ins>{to}</ins></li>;
+          })}
+        </ul>
+      )}
+      {p.withheld && p.action !== "forget" && <div className="muted small">Whether its words or details change too is not shown either.</div>}
+      {means && <div className="muted small trust-means"><div>{means.accept}</div><div>{means.keep}</div></div>}
     </>
   );
 }

@@ -313,6 +313,13 @@ describe("extractText caps", () => {
     expect(r.text.length).toBeLessThanOrEqual(20);
   });
 
+  // Value: protects=a reader that stops right at the cap still says that the text was cut, so it cannot replace a longer
+  // page; fails_when=only text pushed past the cap counts (RTF goes in letter by letter and never passes it).
+  it("says so also when the reader stopped right at the cap", async () => {
+    const r = ok(await extractText(Buffer.from(`{\\rtf1 ${"a".repeat(900)}}`), "long.rtf", { maxChars: 400 }));
+    expect([r.text.length, r.truncated]).toEqual([400, true]);
+  });
+
   it("stops at the part cap", async () => {
     const r = ok(await extractText(fixture("quarterly.pdf"), "q.pdf", { maxParts: 1 }));
     expect([r.parts, r.truncated]).toEqual([1, true]);

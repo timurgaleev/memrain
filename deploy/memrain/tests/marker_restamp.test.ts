@@ -13,6 +13,7 @@ import { deterministicEmbed } from "./det-embed.ts";
 import { getPage, hashBody, putPage } from "../src/core/pages.ts";
 import { compiledTruthHash, indexPageIntoSearch, pageSourcePath, pageTruthSourcePath, reconcilePageMirrors, serializeCompiledTruth } from "../src/core/page-index.ts";
 import { markerRestampDue, NOT_SWEPT, restampMarkers, sweptTables, type RestampResult } from "../src/core/marker-restamp.ts";
+import { capturePlace } from "../src/core/capture-order.ts";
 import { keyedFingerprint, keyMarkers, loadSecretMarkerKey, setSecretMarkerKey } from "../src/core/secret-marker-key.ts";
 import { fingerprintSecret, guardSecrets, scanSecrets } from "../src/core/secret-scan.ts";
 import { contentHash16 } from "../src/core/synthesis/atoms.ts";
@@ -304,12 +305,17 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     // The three page tables are handled by name: a column added there must be judged by hand.
     const byHand = cols.rows.filter(({ t }) => ["pages", "page_versions", "secret_store_occurrences"].includes(t)).map(({ t, c }) => `${t}.${c}`).sort();
     expect(byHand).toEqual([
-      "page_versions.body_snapshot", "page_versions.change_reason", "page_versions.compiled_truth_snapshot", "page_versions.hash_new",
+      "page_versions.body_snapshot", "page_versions.capture_id", "page_versions.change_reason", "page_versions.compiled_truth_snapshot", "page_versions.hash_new",
       "page_versions.hash_prev", "page_versions.slug", "page_versions.source_id", "page_versions.written_by", "page_versions.written_by_principal",
       "pages.compiled_truth", "pages.content_hash", "pages.contextual_retrieval_mode", "pages.markdown_body", "pages.slug", "pages.source_id",
       "pages.title", "pages.trust_tier", "pages.type",
       "secret_store_occurrences.field", "secret_store_occurrences.marker", "secret_store_occurrences.slug",
     ]);
+  });
+
+  it("keeps no plain marker of a credential's name in a capture's place", async () => {
+    // page_versions.capture_id is this id, and the sweep above does not visit it.
+    expect((await capturePlace(engine, `ingest:webhook:pat ${OLD}:k:hash`)).id).toBe(`ingest:webhook:pat ${NEW}:k:hash`);
   });
 
   it("while old markers wait, a guest reads the keyed form and an edit finds its text by either", async () => {

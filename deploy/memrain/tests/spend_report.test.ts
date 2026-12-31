@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Storage } from "../src/core/storage.ts";
 import { spendReport } from "../src/core/spend-report.ts";
+import type { Engine } from "../src/core/engine/interface.ts";
 
 let tmp: string;
 let storage: Storage;
@@ -46,6 +47,49 @@ describe("spendReport", () => {
     expect(r.by_client.map((g) => g.key)).toEqual(["alice", null]);
   });
 
+  // Value: protects=an operator tells money spent from money only set aside, and sees calls no limit can count; fails_when=
+  // open holds are shown as spending, or a call without a price that never came back is not mentioned; why_new=new figures; seam=none
+  it("keeps what is only set aside apart from what was spent, and counts calls without a price that never ended", async () => {
+    const hold = (id: string, model: string, cents: number, ageDays = 0) => storage.engine().query(
+      `INSERT INTO mcp_spend_reservations (reservation_id, client_id, estimated_cents, model, provider, status, created_at, expires_at)
+       VALUES ($1, 'c', $2, $3, 'bedrock', 'pending', now() - ($4 || ' days')::interval, now() + interval '1 day')`, [id, cents, model, String(ageDays)]);
+    const [a, b, c, d] = Array.from({ length: 4 }, () => crypto.randomUUID()) as [string, string, string, string];
+    await row("think", "sonnet", null, 200, 1000);
+    await hold(a, "sonnet", 50);
+    await hold(b, "sonnet", 70, 1);
+    await hold(c, "unlisted-v2", 0);
+    await hold(d, "sonnet", 0);
+    const r = await spendReport(storage.engine(), { days: 7 });
+    expect(r.today).toMatchObject({ brain_usd: 2.5, spent_usd: 2, set_aside_usd: 0.5 });
+    expect(r.coverage).toMatchObject({ unpriced_calls: 1, unpriced_models: ["unlisted-v2"] });
+  });
+
+  // Value: protects=today's figures belong to one moment; fails_when=a call that ends while the report is read is counted
+  // as held in one figure and as spent in the other; why_new=nothing else settles during a report; seam=none
+  it("takes what was spent and what is set aside from one moment", async () => {
+    const e = storage.engine();
+    await e.query(
+      `INSERT INTO mcp_spend_reservations (reservation_id, client_id, estimated_cents, model, provider, status, expires_at)
+       VALUES (gen_random_uuid(), 'c', 2, 'sonnet', 'bedrock', 'pending', now() + interval '1 day')`);
+    let settled = false;
+    const during = new Proxy(e, { get(target, key) {
+      if (key !== "query") return Reflect.get(target, key);
+      return async (sql: string, params?: unknown[]) => {
+        const r = await e.query(sql, params);
+        if (!settled && sql.includes("estimated_cents = 0")) {
+          settled = true;
+          await e.query(`UPDATE mcp_spend_reservations SET status = 'settled'`);
+          await row("think", "sonnet", null, 0.06, 100);
+        }
+        return r;
+      };
+    } }) as Engine;
+    const { today } = await spendReport(during, { days: 1 });
+    expect(settled).toBe(true);
+    expect(today.brain_usd - today.set_aside_usd).toBeCloseTo(0.0006, 9);
+    expect(today).toMatchObject({ spent_usd: expect.closeTo(0.0006, 9), set_aside_usd: 0 });
+  });
+
   it("names what the totals cannot see", async () => {
     await row("think", "unpriced-model", "bob", null, 50);
     await row("think", "sonnet", "bob", 0, null);
@@ -56,17 +100,19 @@ describe("spendReport", () => {
       unpriced_models: ["unpriced-model"],
       no_usage_calls: 1,
       tokens_unrecorded_calls: 1,
+      unknown_calls: 2,
     });
     expect(r.total_usd).toBeCloseTo(0.4, 9);
   });
 
-  it("groups by phase and job, names outcomes, and keeps refusals out of the calls", async () => {
+  it("groups by phase and job, names outcomes, and keeps calls that cost nothing out of the calls: refused here or turned away by the provider", async () => {
     const q = (sql: string) => storage.engine().query(sql);
     await q(`INSERT INTO mcp_spend_log (operation, spend_cents, model, phase, job_id, outcome, latency_ms)
              VALUES ('concepts', 30, 'haiku', 'concepts', NULL, 'ok', 100),
                     ('concepts', 10, 'haiku', 'concepts', NULL, 'ok', 300),
                     ('extract', 50, 'sonnet', NULL, 'job-1', 'error', 1000),
                     ('extract', 0, 'sonnet', NULL, 'job-1', 'refused', NULL),
+                    ('extract', 0, 'sonnet', NULL, 'job-1', 'rejected', 20),
                     ('think', 5, 'haiku', NULL, NULL, NULL, NULL)`);
     const r = await spendReport(storage.engine(), { days: 1 });
     expect(r.calls).toBe(4);
@@ -82,6 +128,7 @@ describe("spendReport", () => {
       ok: 2,
       error: 1,
       refused: 1,
+      rejected: 1,
       null: 1,
     });
     expect(r.coverage.no_usage_calls).toBe(0);

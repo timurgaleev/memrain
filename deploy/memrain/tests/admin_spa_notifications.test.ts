@@ -47,10 +47,13 @@ describe("kindLabel", () => {
 });
 
 describe("actionLink", () => {
-  const link = (kind: string) => actionLink(kind)?.href ?? null;
+  const link = (kind: string) => actionLink(kind, "")?.href ?? null;
 
   it("sends each problem to the page that holds its fix", () => {
-    for (const k of ["needs_reconnect", "deletions_held", "items_held", "access_ending", "connector_stalled", "source_unread"]) expect(link(k)).toBe("#connections");
+    for (const k of ["needs_reconnect", "deletions_held", "items_held", "access_ending", "connector_stalled"]) expect(link(k)).toBe("#connections");
+    // The page that says who reads that very source, and changes it.
+    expect(actionLink("source_unread", "work-drive")).toEqual({ href: "#collections/work-drive", page: "Who can read what" });
+    expect(link("source_unread")).toBe("#collections");
     expect(link("spend_path_paused")).toBe("#autonomy");
     expect(link("daemon_auto_paused")).toBe("#autonomy");
     expect(link("jobs_failing")).toBe("#jobs");
@@ -62,11 +65,11 @@ describe("actionLink", () => {
     expect(link("client_secret_ending")).toBe("#connections/providers");
   });
 
-  it("knows a page, by its name in the menu, for every kind the server can send but a full disk", () => {
-    // A full disk is fixed on the server itself.
-    expect(link("disk_low")).toBeNull();
-    for (const k of NOTIFICATION_KINDS.filter((x) => x !== "disk_low")) {
-      const l = actionLink(k)!;
+  it("knows a page, by its name in the menu, for every kind the server can send but a full disk or a folder", () => {
+    // Both are fixed on the server itself.
+    expect([link("disk_low"), link("folder_stopped")]).toEqual([null, null]);
+    for (const k of NOTIFICATION_KINDS.filter((x) => x !== "disk_low" && x !== "folder_stopped")) {
+      const l = actionLink(k, "")!;
       expect(l.page).toMatch(/^[A-Z]/);
       expect(buildHash(parseHash(l.href))).toBe(l.href);
     }
@@ -90,5 +93,6 @@ describe("refLabel", () => {
       expect(refLabel(kind, ref, null)).toBe("");
     }
     expect(refLabel("disk_low", "/data", null)).toBe("/data");
+    expect([refLabel("folder_stopped", "offline:team-drive", null), refLabel("folder_stopped", "held:team-drive", null)]).toEqual(["Folder team-drive", "Folder team-drive"]);
   });
 });

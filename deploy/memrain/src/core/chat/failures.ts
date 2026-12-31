@@ -4,7 +4,7 @@
  * goes to the server log; the client gets one of these codes.
  */
 import { classifyBedrockError } from "../llm/bedrock-errors.ts";
-import { isBudgetRefusal } from "../budget.ts";
+import { spendStopOf } from "../budget.ts";
 
 export const CHAT_ERROR_CODES = [
   "timeout",
@@ -13,9 +13,12 @@ export const CHAT_ERROR_CODES = [
   "provider_error",
   "budget_exhausted",
   "budget_unset",
+  "spend_stopped",
+  "spend_unchecked",
   "chat_disabled",
   "invalid_params",
   "db_busy",
+  "search_failed",
 ] as const;
 
 export type ChatErrorCode = (typeof CHAT_ERROR_CODES)[number];
@@ -33,7 +36,9 @@ export class ChatError extends Error {
 
 /** Class a thrown model call into the closed vocabulary. */
 export function classifyChatFailure(err: unknown): ChatErrorCode {
-  if (isBudgetRefusal(err)) return "budget_exhausted";
+  // Only a used-up day may promise that tomorrow helps.
+  const stop = spendStopOf(err);
+  if (stop !== null) return stop === "unchecked" ? "spend_unchecked" : stop === "day" ? "budget_exhausted" : "spend_stopped";
   const cls = classifyBedrockError(err);
   if (cls === "throttle" || cls === "quota") return "rate_limited";
   if (cls === "timeout") return "timeout";
@@ -44,6 +49,14 @@ export function classifyChatFailure(err: unknown): ChatErrorCode {
   return "provider_error";
 }
 
+/** What a person is told of a search that lost a part and left nothing to answer from. */
+export function searchFailureCode(reasons: readonly string[] | undefined): ChatErrorCode {
+  const lost = (...codes: string[]): boolean => codes.some((c) => reasons?.includes(c));
+  return lost("spend_limit_reached", "pages_over_budget") ? "budget_exhausted"
+    : lost("spend_unchecked") ? "spend_unchecked"
+      : lost("spend_off", "spend_request_too_large", "spend_stopped") ? "spend_stopped" : "search_failed";
+}
+
 /** What the client reads for each code. */
 export function chatErrorMessage(code: ChatErrorCode): string {
   switch (code) {
@@ -52,9 +65,12 @@ export function chatErrorMessage(code: ChatErrorCode): string {
     case "network": return "The model could not be reached.";
     case "provider_error": return "The model could not produce a usable answer.";
     case "budget_exhausted": return "The chat spending limit for today is reached. It resets at 00:00 UTC.";
-    case "budget_unset": return "No daily spending limit is set on this brain, so paid answers are off.";
-    case "chat_disabled": return "Chat is turned off on this brain.";
+    case "budget_unset": return "No daily spending limit is set in Memrain, so paid answers are off.";
+    case "spend_stopped": return "A spending rule stopped this answer. Waiting until tomorrow does not help.";
+    case "spend_unchecked": return "Memrain could not check spending for the next step. Try again in a minute.";
+    case "chat_disabled": return "Chat is turned off in Memrain.";
     case "invalid_params": return "The request was not valid.";
     case "db_busy": return "The brain's database is busy. Try again.";
+    case "search_failed": return "The search did not finish. Try again.";
   }
 }

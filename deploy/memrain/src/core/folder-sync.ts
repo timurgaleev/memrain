@@ -4,7 +4,10 @@
  * folder: nothing here opens a file for writing.
  *
  *   - unchanged: a file whose size and mtime match its row is not read; one
- *     whose bytes hash to the recorded SHA-256 is not written again.
+ *     whose bytes hash to the recorded SHA-256 is not written again. A file
+ *     only the first part of which is stored is read once more after an
+ *     extraction cap was raised, and one stored by a version that did not say
+ *     whether it was a part is read once more in any case.
  *   - text: plain text is read as written, documents go through extractText
  *     (folder-files.ts). A file over the extraction byte cap is not read.
  *     A file that yields no text gets no page; its row records why, and is
@@ -32,17 +35,19 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { basename, join } from "node:path";
-import type { Storage } from "./storage.ts";
+import { storageWithin, type Storage } from "./storage.ts";
 import type { EmbedFn } from "./indexer.ts";
-import { deletePage, putPage, renamePage } from "./pages.ts";
+import { deletePage, getPageExact, putPage, renamePage } from "./pages.ts";
 import { mirrorPage, removePageFromSearch } from "./page-index.ts";
 import { syncWikilinksForPage } from "./links.ts";
 import { imageFormat, imageOcrEnabled, imagePageText, isImageName, ocrImage } from "./image-ocr.ts";
 import type { LlmFn } from "./llm/haiku.ts";
 import { logIngest } from "./ingest-log.ts";
 import { OperationError } from "./operation-error.ts";
+import { deadlockSafeTransaction } from "./retry.ts";
 import { SecretRejectedError } from "./secret-scan.ts";
-import { extractLimitsFromEnv, refusalIsStale } from "./file-extract.ts";
+import { asStored, assertImportFits, lastImport, PageKeptError, restoreTableMark, staysUnsaid, withCutNote } from "./cut-text.ts";
+import { capsRaised, cutNote, extractLimitsFromEnv, refusalIsStale, WHOLE_NOTE } from "./file-extract.ts";
 import { acquireWorkerLock, heartbeatWorkerLock, releaseWorkerLock } from "./jobs/worker-lock.ts";
 import {
   extractFailureIsFinal,
@@ -58,6 +63,7 @@ import {
   folderFileRows,
   folderRules,
   getFolderSource,
+  maybePartSlugs,
   recordFolderScan,
   upsertFolderFile,
   type FolderFileRow,
@@ -70,6 +76,8 @@ const HEARTBEAT_MS = 60_000;
 const MASS_DELETE_COUNT = 50;
 const MASS_DELETE_SHARE = 0.25;
 const FAILURE_SAMPLE = 20;
+/** The reason code of a file held back because its page was edited. */
+const EDITED = "page_edited";
 /** Marks an unsupported refusal made while image OCR was on: such a file is not an image, and is not read again for OCR. */
 const OCR_CHECKED = "image OCR checked: ";
 
@@ -98,7 +106,7 @@ export interface FolderSyncResult {
   failed: number;
   /** Files whose earlier failure stands: unchanged since, so not tried again. */
   failed_unchanged: number;
-  /** Deletions the mass-delete guard held; nothing was retired. */
+  /** Deletions the mass-delete guard held; nothing was retired. A scan that did not get as far as the deletions keeps the last scan's number. */
   deletions_held: number;
   errors: string[];
   failures: Array<{ path: string; code: string; reason: string }>;
@@ -119,7 +127,7 @@ function emptyResult(source: FolderSourceRow, status: FolderSyncStatus): FolderS
 
 /** Refusals a retry of the same bytes would meet again. */
 function writeFailureIsFinal(e: OperationError): boolean {
-  return e instanceof SecretRejectedError || ["permission_denied", "invalid_params", "unsupported", "page_too_large"].includes(e.code);
+  return e instanceof SecretRejectedError || ["permission_denied", "invalid_params", "unsupported", "page_too_large", "page_shrink_refused"].includes(e.code);
 }
 
 type WriteOutcome = "created" | "updated" | "unchanged" | "mirror_failed";
@@ -159,6 +167,8 @@ class FolderRun {
   private readonly consumed = new Set<string>();
   private readonly changed: Array<{ slug: string; body: string }> = [];
   private readonly maxBytes = extractLimitsFromEnv().maxBytes;
+  /** Pages whose file may hold more than they do. */
+  private maybeParts = new Set<string>();
 
   constructor(
     private readonly storage: Storage,
@@ -166,7 +176,7 @@ class FolderRun {
     private readonly opts: FolderSyncOptions,
     private readonly heartbeat: () => Promise<boolean>,
   ) {
-    this.result = emptyResult(source, "ok");
+    this.result = { ...emptyResult(source, "ok"), deletions_held: Number(source.last_result?.["deletions_held"] ?? 0) };
   }
 
   private get id(): string {
@@ -186,6 +196,7 @@ class FolderRun {
       this.rows.set(row.rel_path, row);
       this.slugs.add(row.slug);
     }
+    this.maybeParts = await maybePartSlugs(engine, this.id);
     if (walk.entries.length === 0 && [...this.rows.values()].some(hasPage)) {
       return this.offline(`${this.source.root_path} is empty; an unmounted share or drive looks like this, so nothing was retired`);
     }
@@ -243,9 +254,9 @@ class FolderRun {
 
   private async syncEntry(entry: FolderEntry, row: FolderFileRow | undefined): Promise<void> {
     const sameStat = row !== undefined && row.size === entry.size && row.mtime_ms === entry.mtimeMs;
-    // An SVG synced before SVGs were read as such holds its raw markup: it is read once more.
-    const svgReread = row?.status === "synced" && /\.svg$/i.test(entry.rel) && await this.pageFormat(row.slug) !== "svg";
-    if (sameStat && row.status === "synced" && !svgReread) {
+    // Its text was cut under lower caps, or nobody knows whether it was: read once more.
+    const readAgain = row !== undefined && this.maybeParts.has(row.slug) && (row.reason === null || capsRaised(row.reason));
+    if (sameStat && row.status === "synced" && !readAgain) {
       this.result.unchanged++;
       return;
     }
@@ -256,13 +267,14 @@ class FolderRun {
       this.result.failed_unchanged++;
       return;
     }
-    if (sameStat && row.status === "failed" && !row.retryable && !refusalIsStale(row.reason_code, row.reason) && !imageNowRead) {
+    if (sameStat && row.status === "failed" && !row.retryable && !refusalIsStale(row.reason_code, row.reason) && !imageNowRead
+      && !(row.reason_code === EDITED && !(await lastImport(this.storage.engine(), row.slug, this.id))?.edited)) {
       this.result.failed_unchanged++;
       return;
     }
     const slug = row?.slug ?? this.newSlug(entry.rel);
     // The hash of what the page holds, while the file has a page.
-    const pageSha = row?.sha256 ?? null;
+    let pageSha = row?.sha256 ?? null;
     if (entry.size > this.maxBytes) {
       await this.fail(entry, slug, pageSha, "oversize", `the file is ${entry.size} bytes, over the ${this.maxBytes}-byte extraction cap`, false);
       return;
@@ -275,7 +287,7 @@ class FolderRun {
       return;
     }
     const sha256 = sha256Hex(bytes);
-    if (row?.status === "synced" && row.sha256 === sha256 && !svgReread) {
+    if (row?.status === "synced" && row.sha256 === sha256 && !readAgain) {
       await upsertFolderFile(this.storage.engine(), this.id, { ...row, size: entry.size, mtime_ms: entry.mtimeMs });
       this.result.unchanged++;
       return;
@@ -299,13 +311,31 @@ class FolderRun {
       await this.fail(entry, slug, pageSha, text.code, checked, !extractFailureIsFinal(text.code));
       return;
     }
-    const move = row === undefined ? await this.moveFrom(sha256, slug) : false;
+    const move = row === undefined ? await this.moveFrom(sha256, slug) : null;
+    // A moved file has no row yet, but it does have its page.
+    if (move === "with its page") pageSha = sha256;
+    const cut = "truncated" in text && text.truncated === true;
     let outcome: WriteOutcome;
     try {
-      outcome = await this.write(slug, entry, sha256, text.text, text.format, row?.status === "synced");
+      outcome = await this.write(slug, entry, sha256, text, row?.status === "synced", readAgain && row.sha256 === sha256, move === "with its page");
     } catch (e) {
       if (!(e instanceof OperationError)) throw e;
-      await this.fail(entry, slug, pageSha, e.code, e.message, !writeFailureIsFinal(e));
+      const kept = e instanceof PageKeptError;
+      if (pageSha !== null && row?.status !== "synced" && !await this.mirrorStored(slug)) {
+        await this.fail(entry, slug, pageSha, "mirror_failed", "the page was kept as it is but its mirror into search failed", true);
+        return;
+      }
+      // The page got all of it before, or holds more of the same bytes: nothing was held back.
+      if (kept ? e.nothingNew : cut && pageSha === sha256 && e.code === "page_shrink_refused") {
+        await upsertFolderFile(this.storage.engine(), this.id, {
+          rel_path: entry.rel, slug, size: entry.size, mtime_ms: entry.mtimeMs, sha256, status: "synced", retryable: false,
+          ...(cut ? { reason_code: "cut_short", reason: cutNote() } : { reason_code: null, reason: WHOLE_NOTE }),
+        });
+        if (move) this.result.renamed++;
+        else this.result.unchanged++;
+        return;
+      }
+      await this.fail(entry, slug, pageSha, kept ? EDITED : e.code, e.message, !writeFailureIsFinal(e));
       return;
     }
     if (outcome === "mirror_failed") {
@@ -334,17 +364,9 @@ class FolderRun {
     }
     await upsertFolderFile(this.storage.engine(), this.id, {
       rel_path: entry.rel, slug, size: entry.size, mtime_ms: entry.mtimeMs, sha256,
-      status: "synced", reason_code: null, reason: null, retryable: false,
+      status: "synced", retryable: false,
+      ...(cut ? { reason_code: "cut_short", reason: cutNote() } : { reason_code: null, reason: null }),
     });
-  }
-
-  /** The extraction format the file's page was written with, or null. */
-  private async pageFormat(slug: string): Promise<string | null> {
-    const r = await this.storage.engine().query<{ format: string | null }>(
-      `SELECT compiled_truth->'source_file'->>'format' AS format FROM pages WHERE slug = $1 AND source_id = $2 AND deleted_at IS NULL`,
-      [slug, this.id],
-    );
-    return r.rows[0]?.format ?? null;
   }
 
   private newSlug(rel: string): string {
@@ -358,26 +380,36 @@ class FolderRun {
    * moved: its page moves to the new slug, keeping its history. When the slug
    * is taken the old page is retired and the caller writes a new one.
    */
-  private async moveFrom(sha256: string, slug: string): Promise<boolean> {
+  private async moveFrom(sha256: string, slug: string): Promise<"with its page" | "alone" | null> {
     const old = (this.goneByHash.get(sha256) ?? []).find(r =>
       !this.consumed.has(r.rel_path) && !existsSync(join(this.source.root_path, r.rel_path)));
-    if (!old) return false;
+    if (!old) return null;
     this.consumed.add(old.rel_path);
-    const r = await renamePage(this.storage, old.slug, slug, { source_id: this.id, written_by: `folder:${this.id}` });
-    if (r.renamed) await removePageFromSearch(this.storage, old.slug, this.id);
-    else await this.retirePage(old.slug);
+    const renamed = await this.leaving(old.slug, async (within) =>
+      (await renamePage(within, old.slug, slug, { source_id: this.id, written_by: `folder:${this.id}` })).renamed);
+    if (!renamed) await this.retirePage(old.slug);
     await deleteFolderFile(this.storage.engine(), this.id, old.rel_path);
-    return true;
+    return renamed ? "with its page" : "alone";
+  }
+
+  /** Put the page as it is into search: at its new address, or after the last run could not. */
+  private async mirrorStored(slug: string): Promise<boolean> {
+    const page = await getPageExact(this.storage, slug, [this.id]);
+    return page === null || mirrorPage(this.storage, page, { remote: true, timingLabel: "folder_sync", ...(this.opts.embedFn ? { embedFn: this.opts.embedFn } : {}) });
   }
 
   private async write(
     slug: string,
     entry: FolderEntry,
     sha256: string,
-    text: string,
-    format: string,
+    file: { text: string; format: string; truncated?: boolean },
     wasSynced: boolean,
+    again: boolean,
+    moved: boolean,
   ): Promise<WriteOutcome> {
+    const cut = file.truncated === true;
+    const unsaid = cut && moved && staysUnsaid(await lastImport(this.storage.engine(), slug, this.id), asStored(slug, file.text));
+    const text = cut && !unsaid ? withCutNote(file.text) : file.text;
     const title = basename(entry.rel);
     const put = await putPage(this.storage, {
       slug,
@@ -391,14 +423,19 @@ class FolderRun {
           mtime: new Date(entry.mtimeMs).toISOString(),
           size: entry.size,
           sha256,
-          format,
+          format: file.format,
         },
+        ...(unsaid ? {} : { truncated: cut }),
       },
       written_by: `folder:${this.id}`,
       source_id: this.id,
       // The original stays in the file; the brain keeps no sealed copy of a redacted credential.
       sealSecrets: false,
       outsideText: true,
+      beforeWrite: async (tx) => {
+        await assertImportFits(tx, slug, { text, cut, ...(moved ? {} : { again }) }, this.id);
+        await restoreTableMark(tx, slug, this.id);
+      },
     });
     if (put.held) throw new OperationError("conflict", `the write was held: ${put.held}`);
     const body = put.outside_body ?? text;
@@ -434,6 +471,7 @@ class FolderRun {
       !present.has(r.rel_path) && !this.consumed.has(r.rel_path) && !existsSync(join(this.source.root_path, r.rel_path)));
     const pages = gone.filter(hasPage);
     const live = [...this.rows.values()].filter(hasPage).length;
+    this.result.deletions_held = 0;
     if (pages.length > 0 && folderMassDelete(pages.length, live) && !this.opts.allowMassDelete) {
       this.result.deletions_held = pages.length;
       this.result.status = "partial";
@@ -453,10 +491,21 @@ class FolderRun {
 
   /** Soft-delete a page the way page_delete does: the page, its fence facts, its search mirror. */
   private async retirePage(slug: string): Promise<void> {
-    const r = await deletePage(this.storage, slug, `folder:${this.id}`, this.id, { changeReason: "the file was removed from the folder" });
-    if (r.held) throw new OperationError("conflict", `retiring ${slug} was held: ${r.held}`);
-    if (r.already_deleted) return;
-    await removePageFromSearch(this.storage, slug, this.id);
+    await this.leaving(slug, async (within) => {
+      const r = await deletePage(within, slug, `folder:${this.id}`, this.id, { changeReason: "the file was removed from the folder" });
+      if (r.held) throw new OperationError("conflict", `retiring ${slug} was held: ${r.held}`);
+      return !r.already_deleted;
+    });
+  }
+
+  /** Take a page and its place in search away together: `leave` holds the page's lock, so a note saved at its address comes after both. */
+  private leaving(slug: string, leave: (within: Storage) => Promise<boolean>): Promise<boolean> {
+    return deadlockSafeTransaction(this.storage.engine(), async (tx) => {
+      const within = storageWithin(tx);
+      const left = await leave(within);
+      if (left) await removePageFromSearch(within, slug, this.id);
+      return left;
+    });
   }
 }
 

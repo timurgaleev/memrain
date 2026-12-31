@@ -920,3 +920,28 @@ describe("think quote check", () => {
     }
   });
 });
+
+describe("the answer of an earlier round keeps its own sources", () => {
+  useStorage();
+
+  it("resolves its markers against the pages that round showed, in the citations and in the saved page", async () => {
+    const hit = (slug: string) => ({ chunkId: `c${slug}`, documentId: `d${slug}`, content: "Red garden in May", sourcePath: `page://${slug}`, score: 1 }) as SearchHit;
+    let search = 0;
+    let calls = 0;
+    const r = await runThink(storage, {
+      question: "garden plants", k: 2, rounds: 2, fenceOwnerOnly: false, embedFn: null,
+      // The second search pushes b/plan out and brings another page of that name in.
+      pagesFn: async () => (++search === 1 ? ["a/main", "b/plan"] : ["c/plan", "a/main"]).map(hit),
+      sonnetFn: async () => ({
+        text: ++calls === 1 ? JSON.stringify({ answer: "In May [plan#1].", citations: [], gaps: ["What day?"] }) : "not an answer",
+        modelId: "eu.anthropic.claude-sonnet-4-6", usage: { inputTokens: 10, outputTokens: 20 },
+      }),
+    });
+    expect(calls).toBe(2);
+    expect(r.synthesis!.citations).toEqual([{ ref: "page://b/plan", kind: "page" }]);
+    // What the model read in any round still decides who may see the answer.
+    expect([...r.evidence!.pages].sort()).toEqual(["page://a/main", "page://b/plan", "page://c/plan"]);
+    await persistThinkSynthesis(storage, { question: "garden plants", result: r, slug: "synthesis/garden" });
+    expect((await getPage(storage, "synthesis/garden"))!.markdown_body).toContain("In May [page://b/plan].");
+  });
+});

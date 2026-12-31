@@ -53,6 +53,8 @@ shares or deletes a file. Every request it sends to Microsoft Graph is a read.
   had a page and turns unreadable for one of the reasons above is held too, and keeps
   its page. A text longer than
   `MEMRAIN_FILE_EXTRACT_MAX_CHARS` is cut there and its page says so.
+  A cut text never replaces a page that is clearly longer (by more than a tenth) or holds a whole text: the file
+  is held (`page_shrink_refused`) and its page stays.
 - **Changes.** Each drive and each library is read with Graph's delta query
   and keeps its own cursor. The first run lists the whole drive; later runs
   read only what changed. A large drive is listed over several runs, and each

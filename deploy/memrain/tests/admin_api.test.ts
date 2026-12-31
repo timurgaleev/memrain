@@ -217,6 +217,22 @@ describe("admin-api credential management (authed)", () => {
     await expect(provider.verifyAccessToken(minted.token)).rejects.toThrow();
     const again = await call("/admin/api/api-keys/revoke", authed({ method: "POST", body: JSON.stringify({ name: "key-1" }) }));
     expect(again?.status).toBe(404);
+    const record = async () => (await storage.engine().query(`SELECT event, via, credential AS name, reason FROM admin_auth_events WHERE event = 'key.revoked' ORDER BY id`)).rows;
+    expect(await record()).toEqual([{ event: "key.revoked", via: "panel", name: "key-1", reason: expect.stringMatching(/^by admin, key \d+$/) }]);
+
+    // Two old keys of one name: the one with the id asked for ends, the other keeps working.
+    const twins = (await storage.engine().query<{ id: string }>(`INSERT INTO access_tokens (name, token_hash) VALUES ('twin', 't1'), ('twin', 't2') RETURNING id::text AS id`)).rows.map((r) => r.id);
+    const revoke = async (body: object) => (await call("/admin/api/api-keys/revoke", authed({ method: "POST", body: JSON.stringify(body) })))!;
+    const vague = await revoke({ name: "twin" });
+    expect([vague.status, ((await vague.json()) as { error: string }).error]).toEqual([409, "name_not_unique"]);
+    expect((await revoke({ name: "twin", id: 7 })).status).toBe(400);
+    expect((await revoke({ name: "other", id: twins[0] })).status).toBe(404);
+    expect((await revoke({ name: "twin", id: twins[0] })).status).toBe(200);
+    // The record says which of the two ended.
+    expect((await record()).at(-1)).toEqual({ event: "key.revoked", via: "panel", name: "twin", reason: `by admin, key ${twins[0]}` });
+    expect((await storage.engine().query(`SELECT id::text AS id FROM access_tokens WHERE name = 'twin' AND revoked_at IS NULL`)).rows).toEqual([{ id: twins[1] }]);
+    expect((await revoke({ name: "twin" })).status).toBe(200);
+    expect((await record()).length).toBe(3);
   });
 
   it("reports spend by model, feature and spender", async () => {
@@ -693,6 +709,8 @@ describe("admin-api observability endpoints", () => {
     await e.query(`INSERT INTO oauth_clients (client_id, client_name, budget_usd_per_day) VALUES ('c1','Client One',1.00)`);
     await e.query(`INSERT INTO mcp_spend_log (client_id, operation, spend_cents) VALUES ('c1', 'think', 50)`);
     await e.query(`INSERT INTO mcp_spend_reservations (reservation_id, client_id, estimated_cents, model, provider, status, expires_at) VALUES ('r1', 'c1', 20, 'm', 'p', 'pending', now() + interval '1 hour')`);
+    // A call of yesterday whose outcome is unknown: its hold outlives the day it counts for.
+    await e.query(`INSERT INTO mcp_spend_reservations (reservation_id, client_id, estimated_cents, model, provider, status, created_at, expires_at) VALUES ('r0', 'c1', 30, 'm', 'p', 'pending', now() - interval '1 day', now() + interval '1 hour')`);
     const r = await call("/admin/api/agents/spend", authed());
     const body = (await r!.json()) as { agents: Record<string, unknown>[] };
     const row = body.agents.find((a) => a.client_id === "c1")!;
@@ -742,6 +760,18 @@ describe("admin-api observability endpoints", () => {
     const log = (await (await call("/admin/api/requests?agent=work%20mac", authed()))!.json()) as { rows: Array<Record<string, unknown>> };
     expect(log.rows).toMatchObject([{ agent_name: "second", app_name: "Work Mac" }]);
     expect((await e.query(`SELECT name, display_name FROM access_tokens WHERE display_name IS NOT NULL`)).rows).toEqual([{ name: "second", display_name: "Work Mac" }]);
+
+    // Two old keys of one name: only the one asked for gets the new name, and the record says which.
+    const twins = (await e.query<{ id: string }>(`INSERT INTO access_tokens (name, token_hash) VALUES ('old', 'o1'), ('old', 'o2') RETURNING id::text AS id`)).rows.map((r) => r.id);
+    const vague = await rename({ name: "old", label: "Desk" });
+    expect([vague.status, ((await vague.json()) as { error: string }).error]).toEqual([409, "name_not_unique"]);
+    expect((await rename({ name: "old", id: 7, label: "Desk" })).status).toBe(400);
+    expect((await rename({ name: "second", id: twins[1], label: "Desk" })).status).toBe(404);
+    expect((await rename({ name: "old", id: twins[1], label: "Desk" })).status).toBe(200);
+    expect((await e.query(`SELECT id::text AS id, display_name FROM access_tokens WHERE name = 'old' ORDER BY token_hash`)).rows)
+      .toEqual([{ id: twins[0], display_name: null }, { id: twins[1], display_name: "Desk" }]);
+    expect((await e.query(`SELECT credential, reason FROM admin_auth_events WHERE event = 'key.renamed' ORDER BY id DESC LIMIT 1`)).rows)
+      .toEqual([{ credential: "old", reason: `key ${twins[1]} -> Desk` }]);
   });
 
   // Value: protects=a key carries the name the person typed, and two keys never share one; fails_when=the label is not kept, a taken one is accepted, or a new key takes over the log name of a renamed one.
@@ -1037,6 +1067,12 @@ describe("admin tool route", () => {
     expect(sanitizeAdminToolArgs("page_list", { sort: "random", limit: 500 })).toEqual({ ok: true, args: { limit: 50 } });
     const meetings = { kind: "meeting", recorded_by: "voicenotes", cursor: "c".repeat(PAGE_LIST_CURSOR_MAX), limit: 50 };
     expect(sanitizeAdminToolArgs("page_list", meetings)).toEqual({ ok: true, args: meetings });
+    expect(["emails", null, "", []].map((group) => sanitizeAdminToolArgs("page_list", { group }))).toEqual([{ ok: true, args: { group: "emails" } }, ...Array(3).fill({ ok: true, args: {} })]);
+    // A filter the server does not know must not widen the list; a connected app is refused the same way.
+    for (const [name, wrong] of [["page_list", { group: "every" }], ["page_list", { group: 42 }], ["page_list", { group: ["emails"] }], ["page_list", { kind: "wrong" }], ["page_list", { recorded_by: "nobody" }], ["search", { q: "a", kind: "wrong" }]] as const) {
+      const said = sanitizeAdminToolArgs(name, wrong);
+      expect([JSON.stringify(wrong), said.ok, said.ok ? "" : said.error]).toEqual([JSON.stringify(wrong), false, expect.stringContaining("must be one of: ")]);
+    }
     expect(sanitizeAdminToolArgs("search", { q: "a", kind: "meeting" })).toEqual({ ok: true, args: { q: "a", kind: "meeting" } });
     expect(sanitizeAdminToolArgs("page_get", { slug: "a", fuzzy: "yes", include_deleted: true })).toEqual({ ok: true, args: { slug: "a" } });
     expect(sanitizeAdminToolArgs("recall", { id: "42" })).toEqual({ ok: true, args: { id: 42 } });

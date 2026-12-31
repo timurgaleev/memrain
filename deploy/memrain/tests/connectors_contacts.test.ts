@@ -154,8 +154,10 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     try {
       const e = db.storage.engine();
       await registerSource(e, { id: SOURCE, kind: "contacts", pathPrefix: "people/" });
-      expect((await rows<{ owner_only: boolean }>(e, `SELECT owner_only FROM sources WHERE id = $1`, [SOURCE]))[0]!.owner_only).toBe(true);
-      expect((await setSourceOwnerOnly(e, SOURCE, false)).owner_only).toBe(true);
+      const ownerOnly = async () => (await rows<{ owner_only: boolean }>(e, `SELECT owner_only FROM sources WHERE id = $1`, [SOURCE]))[0]!.owner_only;
+      expect(await ownerOnly()).toBe(true);
+      await expect(setSourceOwnerOnly(e, SOURCE, false)).rejects.toThrow(/is an address book/);
+      expect(await ownerOnly()).toBe(true);
     } finally {
       await db.close();
     }

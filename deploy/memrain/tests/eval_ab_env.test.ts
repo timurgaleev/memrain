@@ -206,8 +206,8 @@ describe("run fingerprint with env", () => {
     expect(runConfigHash({}, 5, "q")).toBe(on);
   });
 
-  it("covers an override outside the known ranking knobs", () => {
-    expect(runConfigHash({ env: { MEMRAIN_SOMETHING_NEW: "1" } }, 5, "q")).not.toBe(
+  it("covers an override the resolved knobs do not show", () => {
+    expect(runConfigHash({ env: { MEMRAIN_RERANK_PROVIDER: "bedrock" } }, 5, "q")).not.toBe(
       runConfigHash({}, 5, "q"),
     );
   });
@@ -219,5 +219,16 @@ describe("parseEvalConfig env", () => {
     expect(() => parseEvalConfig(`{"env":{"AWS_PROFILE":"x"}}`)).toThrow(/MEMRAIN_/);
     expect(() => parseEvalConfig(`{"env":{"${FLAG}":1}}`)).toThrow(/string value/);
     expect(() => parseEvalConfig(`{"env":["x"]}`)).toThrow(/object/);
+  });
+
+  // Value: protects=an experiment file cannot lift a spending limit or change a price, a secret or a guard;
+  // fails_when=any MEMRAIN_ name is accepted; why_new=only non-MEMRAIN names were refused; seam=none
+  it("refuses a setting that is not a search setting, read from a file or run directly", async () => {
+    for (const key of ["MEMRAIN_DAILY_BUDGET_USD", "MEMRAIN_PRICING_OVERRIDES", "MEMRAIN_RELATIONAL_LLM_BUDGET_USD", "MEMRAIN_NO_DB_CONFIG", "MEMRAIN_PUBLIC_AUTH", "MEMRAIN_SOMETHING_NEW"]) {
+      expect(() => parseEvalConfig(JSON.stringify({ env: { [key]: "" } }))).toThrow(key);
+      let asked = 0;
+      await expect(run({ config: { env: { [key]: "" } }, searchFn: async () => { asked++; return []; } })).rejects.toThrow(key);
+      expect(asked).toBe(0);
+    }
   });
 });

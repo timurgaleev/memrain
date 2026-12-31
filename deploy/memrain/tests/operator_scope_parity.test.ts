@@ -81,12 +81,13 @@ let factIdB = 0;
 
 // Wall-clock values differ between runs, and recency decay moves scores in the
 // ninth decimal as the clock ticks; everything else must be identical.
-// The spend ledger binds latency_ms positionally, which the keyed scrub misses.
-function scrubLatencyParam(text: string, params: unknown): unknown {
-  const cols = /^INSERT INTO mcp_spend_log \(([^)]*)\)/.exec(text)?.[1];
-  if (!cols || !Array.isArray(params)) return params;
-  const i = cols.split(",").map((c) => c.trim()).indexOf("latency_ms");
-  return i < 0 ? params : params.map((p, j) => (j === i && typeof p === "number" ? 0 : p));
+// The spend ledger binds latency_ms positionally, which the keyed scrub misses, and names each hold by a random id.
+function scrubSpendParams(text: string, params: unknown): unknown {
+  if (!Array.isArray(params) || !text.includes("mcp_spend_")) return params;
+  const cols = /INSERT INTO mcp_spend_log \(([^)]*)\)/.exec(text)?.[1] ?? "";
+  const latency = cols.split(",").map((c) => c.trim()).indexOf("latency_ms");
+  return params.map((p, j) => (j === latency && typeof p === "number" ? 0
+    : typeof p === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(p) ? "<hold>" : p));
 }
 
 function scrub(value: unknown): unknown {
@@ -108,7 +109,7 @@ async function record(): Promise<Recorded[]> {
   let current: Recorded | undefined;
   (engine as { query: typeof engine.query }).query = async (text, params) => {
     const flat = text.replace(/\s+/g, " ").trim();
-    current?.sql.push({ text: flat, params: scrub(scrubLatencyParam(flat, params)) });
+    current?.sql.push({ text: flat, params: scrub(scrubSpendParams(flat, params)) });
     return original(text, params);
   };
   try {

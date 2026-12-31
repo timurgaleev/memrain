@@ -2,20 +2,21 @@
  * A connector run's page write racing what takes the account from it, on a
  * real Postgres where the two transactions do run at once (PGLite serializes
  * them). The run passed its check for the item; the write itself checks again
- * right before it commits (core/connectors/sync-engine.ts Run.fenced), after
- * its page locks, so it waits for an open save of the account's settings, and
- * a run that waited for the page itself sees that another one took over.
+ * first of all in its own transaction (core/connectors/sync-engine.ts
+ * Run.fenced), so it waits for an open save of the account's settings, sees
+ * that another run took over, and takes the account before the source, as
+ * every change of a source does.
  * Skipped unless MEMRAIN_TEST_POSTGRES_URL points at a scratch database.
  */
 import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import type { PostgresEngine } from "../src/core/engine/postgres.ts";
 import { pgTestEngine } from "./helpers/pg-test-engine.ts";
+import { hookStorageBefore, lockWaiter } from "./helpers/hook-before.ts";
 import { waitFor } from "./helpers/wait-for.ts";
 import { deterministicEmbed } from "./det-embed.ts";
-import { registerSource } from "../src/core/sources.ts";
+import { registerSource, updateSource } from "../src/core/sources.ts";
 import { getPage, putPage } from "../src/core/pages.ts";
 import { Storage } from "../src/core/storage.ts";
-import { acquireWorkerLock } from "../src/core/jobs/worker-lock.ts";
 import { setAccountConfig } from "../src/core/connectors/accounts.ts";
 import { ConnectorClient } from "../src/core/connectors/client.ts";
 import { answerHeld } from "./helpers/held-deletes.ts";
@@ -158,25 +159,47 @@ describe.skipIf(!URL_)("connector run against what takes its account (postgres)"
   });
 
   // Value: protects=a run that waited for the page while the next run took its lock not writing over that run's newer
-  // text, and the two ending without a deadlock; fails_when=the write checks before it has the page's lock, or not at
-  // all; why_new=as above, one connection cannot wait for another.
+  // text, and the two ending without a deadlock; fails_when=the write does not check again in its own transaction;
+  // why_new=as above, one connection cannot wait for another.
   it("leaves the newer text of the run that took over while it waited for the page", async () => {
     const db = await fresh();
     try {
       const g = gate();
       let newer: Promise<unknown> = Promise.resolve();
       const { done, waits } = run(db, async () => {
-        newer = putPage(db.b, { slug: SLUG, title: "A", markdown_body: "The newer text.", source_id: SOURCE, withinWrite: () => g.hold() });
+        newer = putPage(db.b, {
+          slug: SLUG, title: "A", markdown_body: "The newer text.", source_id: SOURCE,
+          beforeWrite: async (tx) => void await tx.query(`UPDATE worker_lock SET holder = 'next-run' WHERE id = $1`, [LOCK_ID]),
+          withinWrite: () => g.hold(),
+        });
         await g.entered();
       });
       await g.entered();
       await waits();
-      await db.eb.query(`UPDATE worker_lock SET heartbeat_at = NOW() - INTERVAL '1 day' WHERE id = $1`, [LOCK_ID]);
-      expect(await acquireWorkerLock(db.eb, LOCK_ID, "next-run", 900)).toBe(true);
       g.open();
       await newer;
       expect((await done).stop_reason).toBe("lock_lost");
       expect((await getPage(db.a, SLUG))!.markdown_body).toContain("The newer text.");
     } finally { await db.close(); }
+  });
+
+  // Value: protects=a sync writing a page while its source is changed: both finish, neither with a database error;
+  // fails_when=the page write takes the source before the account; why_new=no other case changes the source while a sync runs; seam=none
+  it("writes its page while the kind of its source is changed", async () => {
+    const db = await fresh();
+    const waiter = lockWaiter(URL_!, String((await db.eb.query<{ db: string }>(`SELECT current_database() AS db`)).rows[0]!.db));
+    try {
+      let other: Promise<string> | undefined;
+      let waited = false;
+      const a = hookStorageBefore(db.a, /INSERT INTO page_versions/, async () => {
+        other = updateSource(db.eb, { id: SOURCE, kind: "vault" }).then(() => "done", (e: { code?: string }) => e.code ?? String(e));
+        waited = await waiter.sees("%", other);
+      });
+      const { done } = run({ ...db, a }, async () => {});
+      expect([(await done).counts.pages_written, await other, waited]).toEqual([1, "done", true]);
+    } finally {
+      await waiter.end();
+      await db.close();
+    }
   });
 });

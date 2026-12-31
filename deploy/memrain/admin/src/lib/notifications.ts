@@ -27,6 +27,7 @@ const LABELS: Record<string, string> = {
   disk_low: "Server disk almost full",
   source_unread: "Saved content that no app can read",
   client_secret_ending: "App secret ends soon",
+  folder_stopped: "Folder on the server needs attention",
 };
 
 export function kindLabel(kind: string): string {
@@ -53,7 +54,6 @@ const PAGES: Record<string, Route> = {
   connector_stalled: { name: "connections", param: null },
   telegram_webhook_lost: { name: "services", param: null },
   jobs_failing: { name: "jobs", param: null },
-  source_unread: { name: "connections", param: null },
 };
 
 const NO_NAMES = new Map<string, string>();
@@ -72,15 +72,16 @@ export function refLabel(kind: string, ref: string, label: string | null): strin
     }
     case "write_gate_hold": case "source_unread": return nameOf(NO_NAMES, "source", ref);
     case "oauth_client_rejected": case "client_secret_ending": return providerLabel(ref);
+    case "folder_stopped": return `Folder ${ref.slice(ref.indexOf(":") + 1)}`;
     case "email_bouncing": case "webhook_failing": case "telegram_webhook_lost": case "jobs_failing": return "";
     default: return ref;
   }
 }
 
 /** The page that holds the fix for a problem, or null when it is fixed on the server itself or the kind is not known. */
-export function actionLink(kind: string): ActionLink | null {
-  if (!Object.hasOwn(PAGES, kind)) return null;
-  const route = PAGES[kind]!;
+export function actionLink(kind: string, ref: string): ActionLink | null {
+  const route: Route | null = kind === "source_unread" ? { name: "collections", param: ref || null } : Object.hasOwn(PAGES, kind) ? PAGES[kind]! : null;
+  if (route === null) return null;
   return { href: buildHash(route), page: navPlace(route.name)?.tab.label ?? route.name };
 }
 

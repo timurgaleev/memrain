@@ -368,7 +368,7 @@ export async function patternsPhase(
   let drafts: PatternDraft[];
   const spentBefore = budget.totalSpent();
   try {
-    const call = await budget.track(() => callWithTruncationRetry(
+    const call = await budget.track(hold, () => callWithTruncationRetry(
       "patterns",
       maxTokens,
       (cap) =>

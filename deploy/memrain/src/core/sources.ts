@@ -19,6 +19,7 @@
 import { readFileSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import type { Engine } from "./engine/interface.ts";
+import { deadlockSafeTransaction } from "./retry.ts";
 import { bumpDocumentClock } from "./generation.ts";
 import { isNoSourceSentinel } from "./auth-info.ts";
 import { privateOrigin } from "./member-isolation.ts";
@@ -213,7 +214,7 @@ export interface UpdateSourceOptions {
  */
 async function changingKind<T>(engine: Engine, id: string, kind: string, write: (tx: Engine) => Promise<T>): Promise<T> {
   for (;;) {
-    const done = await engine.transaction(async (tx) => {
+    const done = await deadlockSafeTransaction(engine, async (tx) => {
       // scope: operator-only the accounts of the one source being changed
       const accounts = (lock: string) => tx.query<{ id: string }>(`SELECT id::text AS id FROM connector_accounts WHERE source_id = $1 ORDER BY id ${lock}`, [id]);
       const locked = (await accounts("FOR UPDATE")).rows.length;

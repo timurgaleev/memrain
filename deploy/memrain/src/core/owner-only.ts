@@ -99,6 +99,34 @@ export async function ownerOnlySource(engine: Pick<Engine, "query">, sourceId: s
   return r.rows[0]?.owner_only === true;
 }
 
+/** The setting naming the source pages about people are saved in (core/synthesis/people.ts). */
+export const PEOPLE_SOURCE_KEY = "MEMRAIN_PEOPLE_SYNTH_SOURCE";
+
+/** The live owner-only sources. `only` asks about one source; `lock` as in ownerOnlySource. */
+export async function ownersPrivateSources(engine: Pick<Engine, "query">, only?: string, lock = false): Promise<string[]> {
+  // scope: operator-only which sources are owner-only, never what they hold
+  const r = await engine.query<{ id: string }>(
+    `SELECT id FROM sources WHERE owner_only AND archived IS NOT TRUE AND ($1::text IS NULL OR id = $1) ORDER BY id${lock ? " FOR UPDATE" : ""}`, [only ?? null]);
+  return r.rows.map((s) => s.id);
+}
+
+/** Why pages about people cannot be saved in this source and what to do, or null. `lock` as in ownerOnlySource. */
+export async function peopleSourceProblem(engine: Pick<Engine, "query">, sourceId: string, lock = false): Promise<string | null> {
+  const id = sourceId.trim();
+  if (id === "" || (await ownersPrivateSources(engine, id, lock)).length > 0) return null;
+  // scope: operator-only why the operator's own choice of a source does not work, never what it holds
+  const row = (await engine.query<{ archived: boolean }>(`SELECT archived IS TRUE AS archived FROM sources WHERE id = $1`, [id])).rows[0];
+  if (row === undefined) return `there is no source "${id}": choose another one`;
+  if (row.archived) return `the source "${id}" is archived: choose another one`;
+  return `the source "${id}" is not marked "Only the owner": mark it under Rules, or choose another one`;
+}
+
+/** Why `value` cannot be stored for a setting that names a source, or null. Every other key passes. */
+export async function sourceSettingProblem(engine: Pick<Engine, "query">, key: string, value: string, lock = false): Promise<string | null> {
+  const problem = key === PEOPLE_SOURCE_KEY ? await peopleSourceProblem(engine, value, lock) : null;
+  return problem === null ? null : `${key}: ${problem}`;
+}
+
 /** Of these page slugs, the ones a non-owner remote caller may not see by lineage. */
 export async function ownerOnlyPageSlugs(engine: Pick<Engine, "query">, slugs: readonly string[]): Promise<Set<string>> {
   const unique = [...new Set(slugs.filter((s) => typeof s === "string" && s.length > 0))];
@@ -150,11 +178,21 @@ export async function lockSourceRow(tx: Pick<Engine, "query">, sourceId: string)
   await tx.query(`SELECT id FROM sources WHERE id = $1 FOR UPDATE`, [sourceId]);
 }
 
+export const ALWAYS_OWNER_ONLY_KIND = "contacts";
+/** Why owner-only cannot be turned off for the source whoever asks, or null: the database keeps an address book closed (migration 234). */
+export async function alwaysOwnerOnly(engine: Pick<Engine, "query">, sourceId: string): Promise<string | null> {
+  // scope: operator-only the kind of one source, never what it holds
+  const r = await engine.query<{ kind: string }>(`SELECT kind FROM sources WHERE id = $1`, [sourceId]);
+  return r.rows[0]?.kind === ALWAYS_OWNER_ONLY_KIND ? `source "${sourceId}" is an address book: only the owner ever reads it, so "Only the owner" stays on` : null;
+}
+
 export async function setSourceOwnerOnly(engine: Pick<Engine, "transaction">, sourceId: string, on: boolean): Promise<{ source_id: string; owner_only: boolean }> {
   return engine.transaction(async (tx) => {
     // Either way, under the lock a group share and a connect of the owner's own chats take, so neither acts on the old setting.
     await lockSourceRow(tx, sourceId);
     if (!on) {
+      const always = await alwaysOwnerOnly(tx, sourceId);
+      if (always !== null) throw new Error(always);
       const held = await ownChatsHold(tx, sourceId);
       if (held !== null) throw new Error(`${held}; it stays owner-only until then`);
     }
@@ -163,7 +201,8 @@ export async function setSourceOwnerOnly(engine: Pick<Engine, "transaction">, so
       [sourceId, on],
     );
     if (!r.rows[0]) throw new Error(`unknown source "${sourceId}"`);
-    return { source_id: r.rows[0].id, owner_only: r.rows[0].owner_only === true };
+    if (r.rows[0].owner_only !== on) throw new Error(`source "${sourceId}" kept owner-only ${on ? "off" : "on"}; nothing was changed`);
+    return { source_id: r.rows[0].id, owner_only: on };
   });
 }
 

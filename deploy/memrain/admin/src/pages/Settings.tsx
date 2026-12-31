@@ -7,6 +7,7 @@ import { InfoTip } from "../components/InfoTip.tsx";
 import { SettingRow, type SettingRowActions } from "../components/SettingRow.tsx";
 import { RestartBanner } from "../components/RestartBanner.tsx";
 import { SystemBlock } from "../components/SystemBlock.tsx";
+import { Tabs } from "../components/Tabs.tsx";
 import { Toast, type ToastSpec } from "../components/Toast.tsx";
 import { fmtTime } from "../lib/format.ts";
 import { buildHash } from "../lib/route.ts";
@@ -19,7 +20,7 @@ import {
   type SettingsAuditEntry,
   type SettingsFilter,
   type SettingsReport,
-  type SettingView, plainLabel } from "../lib/settings.ts";
+  type SettingView, plainLabel, wholeKey } from "../lib/settings.ts";
 
 let toastSeq = 0;
 
@@ -30,7 +31,8 @@ const FILTERS: { id: SettingsFilter; label: string }[] = [
   { id: "pending", label: "Waits for a restart" },
 ];
 
-type View = "settings" | "history";
+const VIEWS = ["settings", "history"] as const;
+type View = (typeof VIEWS)[number];
 
 
 /**
@@ -65,17 +67,11 @@ export function SettingsPage({ param = null }: { param?: string | null }) {
         </div>
       </div>
       {report.data && <SystemBlock report={report.data} />}
-      <div className="tabs" role="tablist" aria-label="Settings views">
-        <button type="button" role="tab" className={`tab${view === "settings" ? " active" : ""}`} aria-selected={view === "settings"} onClick={() => setView("settings")}>
-          Settings
-        </button>
-        <button type="button" role="tab" className={`tab${view === "history" ? " active" : ""}`} aria-selected={view === "history"} onClick={() => setView("history")}>
-          Change history
-        </button>
-      </div>
-      {view === "settings"
-        ? <Section state={report}>{(r) => <SettingsBody report={r} actions={actions} initialQuery={find ?? ""} />}</Section>
-        : <SettingsHistory keyFilter={historyKey} onKeyFilter={setHistoryKey} settings={report.data?.settings ?? []} />}
+      <Tabs label="Settings views" titles={["Settings", "Change history"]} selected={VIEWS.indexOf(view)} onSelect={(i) => setView(VIEWS[i]!)}>
+        {view === "settings"
+          ? <Section state={report}>{(r) => <SettingsBody report={r} actions={actions} initialQuery={find ?? ""} />}</Section>
+          : <SettingsHistory keyFilter={historyKey} onKeyFilter={setHistoryKey} settings={report.data?.settings ?? []} />}
+      </Tabs>
       <Toast toast={toast} onClose={closeToast} />
     </>
   );
@@ -86,10 +82,13 @@ function SettingsBody({ report, actions, initialQuery }: { report: SettingsRepor
   const [filter, setFilter] = useState<SettingsFilter>("all");
   const searchId = useId();
   const all = report.settings;
-  const shown = useMemo(() => filterSettings(all, filter, query), [all, filter, query]);
+  const shown = useMemo(() => filterSettings(all, filter, query, initialQuery), [all, filter, query, initialQuery]);
   const groups = useMemo(() => groupSettings(shown), [shown]);
   const related = relatedHits(query);
   const narrowed = query.trim() !== "" || filter !== "all";
+  // A link names one setting: go to its row, or say that there is none.
+  const linked = wholeKey(initialQuery);
+  useEffect(() => { if (linked !== null) document.getElementById(`setting-${linked}`)?.focus(); }, []);
   const filterCount = (f: SettingsFilter) => filterSettings(all, f, "").length;
 
   return (
@@ -147,7 +146,7 @@ function SettingsBody({ report, actions, initialQuery }: { report: SettingsRepor
 
       {groups.length === 0 ? (
         <div className="empty-note">
-          {query.trim() !== "" ? <>No settings match “{query.trim()}”. </> : "No settings in this view. "}
+          {linked !== null && query === initialQuery && filter === "all" ? "This setting is unavailable. " : query.trim() !== "" ? <>No settings match “{query.trim()}”. </> : "No settings in this view. "}
           <button type="button" className="btn-link" onClick={() => { setQuery(""); setFilter("all"); }}>Show all settings</button>
         </div>
       ) : (
@@ -213,6 +212,9 @@ function SettingsHistory({ keyFilter, onKeyFilter, settings }: { keyFilter: stri
 
   useEffect(() => {
     const c = new AbortController();
+    // The rows and the place to continue from belong to the setting asked about before.
+    setEntries([]);
+    setCursor(null);
     void load(null, c.signal);
     return () => c.abort();
   }, [load]);

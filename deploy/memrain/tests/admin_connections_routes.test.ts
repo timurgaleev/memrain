@@ -151,8 +151,15 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(body.accounts[0]).toMatchObject({
         id: account.id, account_label: OWNER, held_items: 1, held_deletes: 2,
         notices: [{ kind: "mass_delete_held", detail: "run deletes 2 of 3 items" }],
-        credential: { scopes: ["mail.read"] },
+        credential: { scopes: ["mail.read"] }, held_ask: null,
       });
+      // The reason of a held item is not shown, only what a person has to do about one.
+      const ask = "Another page is saved at “docs/plan/part-002”, where a part of this document belongs. Copy what you need from that page to another one and delete it, then try this document again.";
+      await e.query(`UPDATE connector_items SET last_error = 'upstream said 503' WHERE external_id = 'a'`);
+      await e.query(`INSERT INTO connector_items (account_id, external_id, page_slug, fail_count, held_reason, last_error) VALUES ($1, 'z', 'mail/z', 3, 'item_error', $2)`, [account.id, ask]);
+      const again = await (await call(get("/admin/api/connectors"), deps(db.storage))).json() as { accounts: Array<{ held_items: number; held_ask: string | null }> };
+      expect(again.accounts[0]).toMatchObject({ held_items: 2, held_ask: ask });
+      expect(JSON.stringify(again)).not.toContain("upstream said");
     } finally { await db.close(); }
   });
 

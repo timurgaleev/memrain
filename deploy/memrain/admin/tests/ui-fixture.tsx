@@ -87,7 +87,7 @@ const VIEWS: Record<string, () => React.ReactElement> = {
   features: () => <FeaturesFixture />,
   me: () => <MySettingsPage />,
   notifications: () => <NotificationsPage param={null} onChange={() => {}} />,
-  collections: () => <CollectionsPage />,
+  collections: () => <CollectionsPage start={null} />,
   overview: () => <OverviewPage />,
   status: () => <StatusPage />,
   agents: () => <AgentsPage />,
@@ -95,7 +95,7 @@ const VIEWS: Record<string, () => React.ReactElement> = {
   app: () => <App />,
   change: () => <ChangeFixture />,
   publications: () => <PublicationsCard />,
-  ranking: () => <SearchRankingCard />,
+  ranking: () => <SearchRankingCard version="" onSaved={() => {}} />,
   batchlane: () => <BatchLaneCard />,
   reads: () => <CredentialReads kind="token" id={new URLSearchParams(location.search).get("id") ?? ""} />,
 };

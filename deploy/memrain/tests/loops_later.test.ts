@@ -84,6 +84,22 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
   beforeEach(async () => { await e.query(`DELETE FROM open_loops`); await e.query(`DELETE FROM digest_deliveries`); });
   afterAll(async () => { await db.close(); });
 
+  // Value: protects=a promise with no person and no date being told of; fails_when=the digest leaves it out without a
+  // word, counts one its person may not see or put off, or still says nothing waits; why_new=they were left out silently; seam=none
+  it("counts the promises it leaves out because they name nobody and no date", async () => {
+    const named = await loop({ days: 1 });
+    await loop({ days: 1, who: null });
+    await loop({ days: 2, who: null });
+    await loop({ days: 1, who: null, source: "person-alice" });
+    await loop({ days: 1, who: null, type: "commitment_owed_to_me" });
+    const later = await loop({ days: 1, who: null });
+    await snoozeLoop(e, ["person-ora"], later, ahead(14));
+    const data = await digest();
+    expect(data.promises.map((l) => l.id)).toEqual([named]);
+    expect(data).toMatchObject({ promisesTotal: 1, unnamed: 2 });
+    expect((await digest("member:alice", "alice")).unnamed).toBe(1);
+  });
+
   it("hides a postponed loop until its day or a newer message, and nothing closes it meanwhile", async () => {
     const id = await loop({ days: 20 });
     const other = await loop({ days: 1 });

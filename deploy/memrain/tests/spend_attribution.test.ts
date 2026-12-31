@@ -11,7 +11,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ValidationException, type BedrockRuntimeClient } from "@aws-sdk/client-bedrock-runtime";
 import { Storage } from "../src/core/storage.ts";
-import type { Engine } from "../src/core/engine/interface.ts";
 import {
   BudgetExhausted,
   BudgetTracker,
@@ -31,6 +30,7 @@ import { callHaiku } from "../src/core/llm/haiku.ts";
 import { callSonnet } from "../src/core/llm/sonnet.ts";
 import { cacheRefusalCount } from "../src/core/llm/gateway.ts";
 import { CONTEXTUAL_LLM_LABEL, generateChunkContext } from "../src/core/search/contextual-llm.ts";
+import { stubLedger } from "./helpers/stub-ledger.ts";
 
 /** A tiny worst case: holds a fraction of a cent against a capped client. */
 const SMALL = { input: "x", maxOutputTokens: 0 };
@@ -46,11 +46,12 @@ interface LedgerRow {
   spend_cents: number;
   model: string | null;
   provider: string | null;
+  outcome: string | null;
 }
 
 async function ledger(): Promise<LedgerRow[]> {
   const r = await storage.engine().query<LedgerRow>(
-    `SELECT operation, spend_cents::float8 AS spend_cents, model, provider
+    `SELECT operation, spend_cents::float8 AS spend_cents, model, provider, outcome
        FROM mcp_spend_log ORDER BY id`,
   );
   return r.rows;
@@ -102,6 +103,7 @@ describe("trackedInvoke", () => {
       spend_cents: 200,
       model: HAIKU,
       provider: "bedrock",
+      outcome: "ok",
     });
   });
 
@@ -165,14 +167,8 @@ describe("trackedInvoke", () => {
     );
   });
 
-  it("swallows a ledger failure rather than breaking the paid path", async () => {
-    const broken = {
-      kind: "pglite",
-      query: async () => {
-        throw new Error("ledger table is gone");
-      },
-    } as unknown as Engine;
-    setSpendLedgerEngine(broken);
+  it("keeps the answer when the call cannot be booked afterwards", async () => {
+    setSpendLedgerEngine(stubLedger({ failing: true }));
     const out = await trackedInvoke({ operation: "think", model: HAIKU, worstCase: SMALL }, async (meter) => {
       meter.report({ inputTokens: 10, outputTokens: 1 });
       return "still answered";
@@ -180,25 +176,12 @@ describe("trackedInvoke", () => {
     expect(out).toBe("still answered");
   });
 
-  it("is a SILENT passthrough before any engine is wired", async () => {
-    // Silence is the point: a CLI process that never opens the DB would
-    // otherwise log a bogus "ledger write failed" line on every paid call.
+  it("sends nothing before any engine is wired", async () => {
     setSpendLedgerEngine(null);
-    const warnings: string[] = [];
-    const realWarn = console.warn;
-    console.warn = (...args: unknown[]) => void warnings.push(args.join(" "));
-    let out: number;
-    try {
-      out = await trackedInvoke({ operation: "think", model: HAIKU, worstCase: SMALL }, async (meter) => {
-        meter.report({ inputTokens: 10, outputTokens: 1 });
-        return 42;
-      });
-    } finally {
-      console.warn = realWarn;
-    }
-    expect(out).toBe(42);
-    expect(warnings).toEqual([]);
-    expect(await ledger()).toHaveLength(0);
+    let sent = false;
+    await expect(trackedInvoke({ operation: "think", model: HAIKU, worstCase: SMALL }, async () => { sent = true; }))
+      .rejects.toThrow(/no database is open to count its cost/);
+    expect(sent).toBe(false);
   });
 
   it("books an unpriced model's call at an unknown cost and says so out loud", async () => {
@@ -437,10 +420,10 @@ describe("every invoke site carries a label", () => {
     expect((await ledger()).map((r) => r.operation)).toEqual(["utility-llm", "graph-rerank"]);
   });
 
-  it("the utility tier books ONE row when the cachePoint retry fires", async () => {
+  it("the utility tier charges once when the cachePoint retry fires", async () => {
     // A model/region that can't cache rejects the cachePoint and callHaiku
-    // retries uncached. That is one logical call and must cost one row —
-    // wrapping each attempt separately would double-book it.
+    // retries uncached. The refused attempt cost nothing and says so; the retry
+    // is approved anew, so it cannot run on an approval the day no longer covers.
     let attempt = 0;
     const client = {
       send: mock(async () => {
@@ -462,8 +445,9 @@ describe("every invoke site carries a label", () => {
     expect(attempt).toBe(2);
     expect(cacheRefusalCount(HAIKU)).toBe(refusedBefore + 1);
     const rows = await ledger();
-    expect(rows).toHaveLength(1);
-    expect(rows[0]!.spend_cents).toBeCloseTo(0.2, 6);
+    expect(rows.map((r) => r.outcome)).toEqual(["rejected", "ok"]);
+    expect(rows[0]!.spend_cents).toBe(0);
+    expect(rows[1]!.spend_cents).toBeCloseTo(0.2, 6);
   });
 
   it("the reasoning tier — a caller that names itself vs one that doesn't", async () => {
@@ -502,7 +486,7 @@ describe("every invoke site carries a label", () => {
     expect((await ledger())[0]!.spend_cents).toBeCloseTo(1.65, 6);
   });
 
-  it("the reasoning tier retries once uncached when the model rejects the cachePoint, booking ONE row", async () => {
+  it("the reasoning tier retries once uncached when the model rejects the cachePoint, charged once", async () => {
     const sent: Array<{ system?: unknown }> = [];
     const client = {
       send: mock(async (cmd: { input: { system?: unknown } }) => {
@@ -515,8 +499,9 @@ describe("every invoke site carries a label", () => {
     expect(res.text).toBe("ok");
     expect(sent.map((i) => i.system)).toEqual([[{ text: "s" }, { cachePoint: { type: "default" } }], [{ text: "s" }]]);
     const rows = await ledger();
-    expect(rows).toHaveLength(1);
-    expect(rows[0]!.spend_cents).toBeCloseTo(0.6, 6);
+    expect(rows.map((r) => r.outcome)).toEqual(["rejected", "ok"]);
+    expect(rows[0]!.spend_cents).toBe(0);
+    expect(rows[1]!.spend_cents).toBeCloseTo(0.6, 6);
   });
 
   it("a refused cachePoint is counted and warned once per model, never silent", async () => {

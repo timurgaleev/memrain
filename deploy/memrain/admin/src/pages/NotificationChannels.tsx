@@ -1,7 +1,7 @@
 import { useId, useState } from "react";
 import { api } from "../api.ts";
 import { useAsync } from "../hooks.ts";
-import { sendError } from "../lib/error-text.ts";
+import { errorSentence, sendError } from "../lib/error-text.ts";
 import { withReauth } from "../lib/passkey-ceremony.ts";
 import type { NotificationChannel, NotificationChannelList } from "../admin-types.ts";
 import { InfoTip } from "../components/InfoTip.tsx";
@@ -56,7 +56,7 @@ export function ChannelsCard() {
     try {
       setMessage(await fn());
     } catch (e) {
-      setError(e instanceof Error ? e.message : "The request failed.");
+      setError(errorSentence(e));
     }
     setBusy(false);
     setConfirmRemove(null);
@@ -145,8 +145,8 @@ export function ChannelsCard() {
       {!adding && (
         <button type="button" className="btn btn-secondary btn-sm mt-3" onClick={() => setAdding(true)}>Add a channel</button>
       )}
-      {adding && <form className="connect-form" onSubmit={(e) => { e.preventDefault(); void add(); }}>
-        <div className="field">
+      {adding && <form className="connect-form mt-3" onSubmit={(e) => { e.preventDefault(); void add(); }}>
+        <div className="field connect-key">
           <label htmlFor={`${fieldId}-type`}>Channel type</label>
           <select id={`${fieldId}-type`} value={type} disabled={busy}
             onChange={(e) => setType(e.target.value === "teams" ? "teams" : e.target.value === "google_chat" ? "google_chat" : "slack")}>

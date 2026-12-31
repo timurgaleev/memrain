@@ -175,6 +175,12 @@ export interface AddFactInput {
    * write stores nothing and returns `stale`.
    */
   publish_if?: { slug: string; source_id: string; content_hash: string };
+  /**
+   * The fact this one is about to replace: write only while that fact is on
+   * the same entity, judged under the page's write lock. A rename at the same
+   * moment moves both or neither. Else nothing is stored and `stale` returned.
+   */
+  beside_fact?: number;
 }
 
 /** Allowed `kind` values — mirrors the migration 037 CHECK constraint. */
@@ -568,7 +574,7 @@ export interface AddFactResult {
   held?: RowHeld;
   /** Set when the fact would have replaced a more trusted one: that fact stays, and a trust proposal asks the owner. */
   contested?: Contested;
-  /** Set when `publish_if` no longer matched: the page moved on and nothing was written. */
+  /** Set when `publish_if` or `beside_fact` no longer matched: the page moved on and nothing was written. */
   stale?: true;
 }
 
@@ -713,13 +719,17 @@ export async function addFact(
   // A guarded publication refreshes or adopts a claim on file under the page's
   // write lock and only while the page still holds the body it was read from,
   // like the insert below.
+  const { publish_if: page, beside_fact: beside } = input;
+  const stillHolds = async (tx: Engine): Promise<boolean> => {
+    await lockPageSlugs(tx, ...(page ? [page.slug] : []), ...(beside !== undefined ? [input.entity_slug] : []));
+    if (page && !(await pageStillAt(tx, page))) return false;
+    if (beside === undefined) return true;
+    // scope: upstream the one fact the caller is replacing
+    return (await tx.query(`SELECT 1 FROM entity_facts WHERE id = $1 AND entity_slug = $2`, [beside, input.entity_slug])).rows.length > 0;
+  };
   const guarded = <T>(fn: (q: Queryable) => Promise<T>): Promise<T | "stale"> => {
-    const p = input.publish_if;
-    if (!p) return fn(storage.engine());
-    return deadlockSafeTransaction(storage.engine(), async (tx) => {
-      await lockPageSlugs(tx, p.slug);
-      return (await pageStillAt(tx, p)) ? fn(tx) : "stale" as const;
-    });
+    if (!page && beside === undefined) return fn(storage.engine());
+    return deadlockSafeTransaction(storage.engine(), async (tx) => (await stillHolds(tx)) ? fn(tx) : "stale" as const);
   };
   if (onFile !== null) {
     const done = await guarded(async (q) => {
@@ -917,10 +927,7 @@ export async function addFact(
   const landed = await deadlockSafeTransaction(storage.engine(), async (tx) => {
     // The page lock first, then the withdraw lock: the order a fence reconcile,
     // a rename and a merge take them in.
-    if (input.publish_if) {
-      await lockPageSlugs(tx, input.publish_if.slug);
-      if (!(await pageStillAt(tx, input.publish_if))) return "stale" as const;
-    }
+    if (!(await stillHolds(tx))) return "stale" as const;
     await tx.query("SELECT pg_advisory_xact_lock_shared(hashtext($1))", [
       withdrawLockKey(effectiveSource),
     ]);

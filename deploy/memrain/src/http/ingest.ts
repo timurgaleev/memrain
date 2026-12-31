@@ -14,7 +14,8 @@
  *     before anything is queued; any other binary is 415
  *   - idempotency: same content from the same credential into the same
  *     source is the SAME durable job (job id embeds the SHA-256 content hash)
- *   - response: 202 + job_id — capture is queued, not synchronous
+ *   - response: 202 + job_id — capture is queued, not synchronous. For a
+ *     text sent before: the same job_id, `queued: false` and that job's status
  *
  * The heavy lifting happens in the `ingest_capture` job: the worker lands
  * the payload as a page (default slug `inbox/YYYY-MM-DD-<hash6>`) through
@@ -39,15 +40,18 @@ import { ownerOnlyWriteClosed, resolveCallerAccess } from "../core/caller-access
 import { InvalidTokenError, OAuthProvider, type PrincipalGrant } from "../core/oauth-provider.ts";
 import { LEGACY_HEADER_PREFIX } from "../core/brand.ts";
 import { hasScope } from "../core/scope.ts";
-import { validateSlug } from "../core/pages.ts";
-import { Queue } from "../core/jobs/queue.ts";
+import { getPageExact, seedFirstVersion, validateSlug } from "../core/pages.ts";
+import { assertCaptureInOrder, captureAddress, capturePlace, defaultSlugForEvent, markCapture, pastEarlierCaptures } from "../core/capture-order.ts";
+import { assertImportFits, assertImportUnedited, importAnswer, PageKeptError, saidCut, withCutNote } from "../core/cut-text.ts";
+import { OperationError } from "../core/operation-error.ts";
+import { holdClaim, Queue } from "../core/jobs/queue.ts";
 import { registerHandler } from "../core/jobs/handlers.ts";
 import { dispatchTool, slugUnderPrefixes } from "../mcp/dispatch.ts";
 import { readBodyWithCap } from "./body_limit.ts";
 import { logIngest } from "../core/ingest-log.ts";
 import { runWithSpendClient } from "../core/budget.ts";
 
-import { UnrecoverableJobError } from "../core/jobs/types.ts";
+import { DeferJobError, UnrecoverableJobError, type JobRow } from "../core/jobs/types.ts";
 import { INGEST_CAPTURE_JOB_KIND, TRANSCRIPTS_INGEST_JOB_KIND } from "../core/jobs/kinds.ts";
 import { parseTranscriptJsonl } from "../core/transcripts/detect.ts";
 import { ingestSessions, openQueuedOriginals, prepareSession, sealQueuedOriginals, type PreparedSession } from "../core/transcripts/ingest.ts";
@@ -60,7 +64,7 @@ import {
 } from "../core/transcripts/push.ts";
 import { PUSH_TRANSCRIPT_FORMATS } from "../core/transcripts/types.ts";
 
-export { INGEST_CAPTURE_JOB_KIND, TRANSCRIPTS_INGEST_JOB_KIND };
+export { defaultSlugForEvent, INGEST_CAPTURE_JOB_KIND, TRANSCRIPTS_INGEST_JOB_KIND };
 
 const OWNER_ONLY_WRITE = "this credential's write source is only for the brain owner; bind the credential to the owner, or give it another source";
 
@@ -141,19 +145,6 @@ export function validateIngestionEvent(event: unknown): string | null {
     return "metadata must be a plain object when present";
   }
   return null;
-}
-
-/** Default capture slug: `inbox/YYYY-MM-DD-<hash6>` — stable for the same
- *  content from the same source on the day it arrived, and the triage
- *  convention a downstream review skill can promote from. The hash covers the
- *  source: a slug has one owner, so two sources sending the same bytes must
- *  not aim at the same page. The day is the arrival's, not the worker's. */
-export function defaultSlugForEvent(
-  event: Pick<IngestionEvent, "content_hash" | "source_id" | "received_at">,
-): string {
-  const day = new Date(event.received_at).toISOString().slice(0, 10);
-  const hash = createHash("sha256").update(`${event.source_id}\n${event.content_hash}`).digest("hex");
-  return `inbox/${day}-${hash.slice(0, 6)}`;
 }
 
 /** Document types converted to text on arrival, by the extension the extractor expects. */
@@ -329,9 +320,11 @@ export async function handleIngestRoute(
       transcriptPushesInFlight.delete(auth.clientId);
     }
   }
+  // Folder push asks about a page before it sends a file for it once more: answered below, nothing is stored.
+  const asking = req.headers.get("x-memrain-check");
   const read = await readBodyWithCap(req, ingestMaxBytes());
   if (!read.ok) return read.response;
-  if (read.buf.byteLength === 0) {
+  if (read.buf.byteLength === 0 && asking === null) {
     return err(400, "empty_body", "POST /ingest requires a non-empty body");
   }
 
@@ -420,10 +413,21 @@ export async function handleIngestRoute(
     }
   }
 
+  if (asking !== null) {
+    if (callerSlug === undefined) return err(400, "invalid_slug", "x-memrain-check asks about the page named in x-memrain-slug");
+    const open = await openToWrites(deps.storage, auth, callerSlug);
+    if (!open) return Response.json({ stored_in_part: false, edited: false, text_hash: null });
+    const job = await new Queue(deps.storage.engine()).get(captureJobId(auth, writeSourceRaw ?? "default", asking, callerSlug));
+    return Response.json({ ...await importAnswer(deps.storage.engine(), callerSlug, writeSourceRaw ?? "default"), ...(job ? sentAnswer(job) : {}) });
+  }
+
   // Converted only after the tenancy gates, so a client with no grant cannot
   // spend the server's time parsing documents. The text then takes the same
   // secret scan as any capture.
   let documentFormat: string | undefined;
+  // A client that reads the files itself (folder push) says when it sends only the first part of one.
+  const said = req.headers.get("x-memrain-truncated");
+  let truncated = said === null ? undefined : said === "1";
   if (documentExtension) {
     if (extractionClients.has(auth.clientId)) {
       return Response.json(
@@ -455,7 +459,8 @@ export async function handleIngestRoute(
           { status: 422 },
         );
     }
-    text = extracted.text;
+    truncated = extracted.truncated;
+    text = truncated ? withCutNote(extracted.text) : extracted.text;
     documentFormat = extracted.format;
   }
 
@@ -480,6 +485,19 @@ export async function handleIngestRoute(
     }
     return err(400, "secret_in_content", e instanceof Error ? e.message : "credential in content");
   }
+  // Said now, while the sender can still act on it; the job checks again.
+  const cut = saidCut(truncated, sourceUri, documentFormat);
+  const again = req.headers.get("x-memrain-again");
+  if (callerSlug) {
+    try {
+      await assertImportFits(deps.storage.engine(), callerSlug, { text: content, cut, ...(again === null ? {} : { again: again === "1" }) }, writeSourceRaw ?? "default");
+    } catch (e) {
+      if (!(e instanceof OperationError)) throw e;
+      if (await openToWrites(deps.storage, auth, callerSlug)) {
+        return Response.json({ error: e.code, message: e.message, ...(e instanceof PageKeptError && e.nothingNew ? { nothing_new: true } : {}) }, { status: 409 });
+      }
+    }
+  }
   const contentHash = createHash("sha256").update(content, "utf8").digest("hex");
   const event: IngestionEvent = {
     source_id: writeSourceRaw ?? "default",
@@ -499,6 +517,7 @@ export async function handleIngestRoute(
         ? { bound_slug_prefixes: boundPrefixes }
         : {}),
       ...(documentFormat ? { document_format: documentFormat } : {}),
+      ...(truncated === undefined ? {} : { truncated }),
     },
   };
   const invalid = validateIngestionEvent(event);
@@ -506,21 +525,29 @@ export async function handleIngestRoute(
 
   try {
     const queue = new Queue(deps.storage.engine());
+    const address = callerSlug ?? defaultSlugForEvent(event);
     // Idempotency: same content from the same credential into the same source
     // (and the same requested slug) is a single durable job — retries and
     // double-submits collapse, while the same bytes sent to a second slug are
     // a second capture.
-    const slugKey = callerSlug ? `:${createHash("sha256").update(callerSlug).digest("hex").slice(0, 16)}` : "";
-    const job = await queue.enqueue({
+    const capture = {
       kind: INGEST_CAPTURE_JOB_KIND,
-      id: `ingest:webhook:${auth.clientId}:${ingestSubmitterKey(event.source_id, auth)}:${contentHash}${slugKey}`,
+      id: captureJobId(auth, event.source_id, contentHash, callerSlug),
       payload: {
         event,
         ...(callerSlug ? { slug: callerSlug } : {}),
+        // Always here: a job without it was accepted before captures had an order (core/capture-order.ts).
+        address,
+        // A version made between now and the first run by anybody but an earlier capture refuses the write.
+        replaces: await standingAt(deps.storage, address, event.source_id),
         // Which credential queued this, so the worker can re-check it live.
         ...(auth.principal ? { principal: auth.principal } : {}),
       },
-    });
+    };
+    // A file is sent again once what refused it is gone: its page is no longer edited.
+    const { job, queued } = cut === undefined
+      ? await queue.enqueueIfAbsent(capture).then((r) => ({ job: r.job, queued: r.created }))
+      : await queue.enqueueOrRevive(capture).then((r) => ({ job: r.job, queued: r.outcome !== "existing" }));
 
     // Ingestion audit trail (mig 087): one ingest_log row per ACCEPTED event,
     // so webhook capture runs are inspectable via get_ingest_log alongside
@@ -562,7 +589,13 @@ export async function handleIngestRoute(
         job_id: job.id,
         content_hash: contentHash,
         source_id: event.source_id,
-        message: "Accepted. Event queued for ingestion.",
+        // 202 also for a text sent before: folder push of earlier releases takes only that for an answer.
+        queued,
+        status: job.status,
+        ...(truncated ? { truncated: true } : {}),
+        message: !queued ? sentBefore(job.status) : truncated
+          ? "Accepted. The file is longer than the limit: only its first part was read and queued."
+          : "Accepted. Event queued for ingestion.",
       },
       { status: 202 },
     );
@@ -573,6 +606,20 @@ export async function handleIngestRoute(
     );
     return err(500, "queue_submission_failed", "could not queue the event");
   }
+}
+
+/** What the sender of a text that already has a job is told. */
+function sentBefore(status: JobRow["status"]): string {
+  if (status === "succeeded") return "This text was sent and stored before. Nothing new was written: a text saved on the page since then stays.";
+  if (status === "pending" || status === "running") return "This text was sent before and still waits. Nothing new was queued.";
+  return "This text was sent before and was not stored. Nothing new was queued. Whoever runs the server can retry the job.";
+}
+
+/** The version of the page a text is accepted for, 0 when there is none, and which page of that address it is. */
+async function standingAt(storage: Storage, slug: string, sourceId: string): Promise<{ version: number; page?: string }> {
+  const stored = await getPageExact(storage, slug, [sourceId], { withVersion: true, includeDeleted: true });
+  return stored === null ? { version: 0 }
+    : { version: Number(stored.version) || await seedFirstVersion(storage, slug, sourceId), page: stored.created_at };
 }
 
 /**
@@ -586,6 +633,12 @@ function ingestSubmitterKey(sourceId: string, auth: AuthInfo): string {
   const p = auth.principal;
   const identity = JSON.stringify([sourceId, p?.kind ?? null, p?.id ?? null, p && p.kind !== "pat" ? p.client_id : null]);
   return createHash("sha256").update(identity, "utf8").digest("hex").slice(0, 32);
+}
+
+/** The id a capture is queued under, which also finds what became of it. */
+function captureJobId(auth: AuthInfo, sourceId: string, contentHash: string, slug?: string): string {
+  const slugKey = slug ? `:${createHash("sha256").update(slug).digest("hex").slice(0, 16)}` : "";
+  return `ingest:webhook:${auth.clientId}:${ingestSubmitterKey(sourceId, auth)}:${contentHash}${slugKey}`;
 }
 
 /** True when every part of a session at `base` (`<base>-p<n>`) falls under
@@ -711,6 +764,41 @@ async function handleTranscriptPush(deps: IngestRouteDeps, auth: AuthInfo, buf: 
   }
 }
 
+/**
+ * Whether this slug is open to the caller's writes, asked of the write path
+ * itself with a version no page has, so nothing is written. About a page closed
+ * to the caller the route says nothing; the queued job is refused.
+ */
+async function openToWrites(storage: Storage, authInfo: AuthInfo, slug: string): Promise<boolean> {
+  const probe = await dispatchTool(
+    storage,
+    { name: "page_put", arguments: { slug, markdown_body: "", expected_version: Number.MAX_SAFE_INTEGER } },
+    { isPublic: false, authInfo },
+  );
+  return probe.isError === true && (JSON.parse(probe.content[0]!.text) as { error?: unknown }).error === "version_conflict";
+}
+
+const CAPTURE_REFUSED = "refused: ingest_capture: ";
+/** What became of the text a client sent last, in the words of a refusal at the door. */
+function sentAnswer(job: JobRow): { sent: "waiting" | "stored" } | { sent: "refused"; error: string; message: string } {
+  if (job.status === "succeeded") return { sent: "stored" };
+  if (job.status === "pending" || job.status === "running") return { sent: "waiting" };
+  const said = job.lastError?.startsWith(CAPTURE_REFUSED) ? job.lastError.slice(CAPTURE_REFUSED.length) : "";
+  const put = /^page_put (\w+)(?:: |$)/.exec(said);
+  return {
+    sent: "refused",
+    error: put?.[1] ?? "not_stored",
+    message: said.slice(put?.[0].length ?? 0) || "The text was accepted but could not be stored on its page. Save the file again to send it once more.",
+  };
+}
+
+const errorCodeOf = (result: { content?: Array<{ text?: string }> }): unknown => {
+  try { return (JSON.parse(result.content?.[0]?.text ?? "{}") as { error?: unknown })?.error; } catch { return undefined; /* Unknown failures remain retryable. */ }
+};
+
+const NEWER_TEXT_KEPT = "refused: ingest_capture: page_put version_conflict: the page changed after this capture was accepted, or a capture sent later is already on it, so its text was not written over the newer one";
+const SENT_BEFORE_UPDATE = "refused: ingest_capture: This text was sent before the update and its page exists. It was not written; it may already be on the page. Look at the page, then retry the job to write it anyway.";
+
 const INGEST_TERMINAL_CODES: ReadonlySet<string> = new Set([
   "permission_denied", "insufficient_scope", "invalid_params", "secret_detected", "secret_rejected",
   "quarantined", "page_quarantined", "page_shrink_refused", "page_too_large",
@@ -765,12 +853,7 @@ export function registerIngestCaptureHandler(storage: Storage): void {
     const invalid = validateIngestionEvent(event);
     if (invalid) throw new UnrecoverableJobError(`refused: ingest_capture: invalid event: ${invalid}`);
 
-    const metaSlug =
-      typeof event.metadata?.slug === "string" ? (event.metadata.slug as string) : undefined;
-    const slug =
-      typeof payload.slug === "string" && payload.slug.length > 0
-        ? payload.slug
-        : metaSlug ?? defaultSlugForEvent(event);
+    const slug = captureAddress(payload);
 
     // The live grant, not the prefixes or client recorded at admission, fences
     // the write: dispatch confines it to the credential's current prefixes.
@@ -780,25 +863,85 @@ export function registerIngestCaptureHandler(storage: Storage): void {
     }
     // An abandoned attempt must not write: the one that re-claimed the row will.
     ctx.signal?.throwIfAborted();
-    const result = await dispatchTool(
+    const place = await capturePlace(storage.engine(), ctx.job.id ?? "");
+    const writtenBy = `webhook:${auth.clientId}`;
+    const saved = (put: Record<string, unknown>) => ({
+      slug,
+      ...put,
+      untrusted_payload: event.untrusted_payload === true,
+      source_kind: event.source_kind,
+      source_uri: event.source_uri,
+    });
+    // A capture under a slug already used is that page's next text. The version it replaces is the one it was accepted
+    // for, kept with the job, also after a conflict: a later run must not take a newer text for that one. Only an
+    // operator's retry reads it anew (Queue.retry).
+    let progress = ctx.job.progress ?? {};
+    const beforeOrder = payload.address === undefined && progress["accepted_at"] === undefined;
+    const pin = async (version: number, page?: string): Promise<number> => {
+      progress = { ...progress, replaces_version: version, ...(page === undefined ? {} : { replaces_page: page }) };
+      if (ctx.updateProgress && !(await ctx.updateProgress(progress))) throw new Error("ingest_capture: this run lost its claim on the job");
+      return version;
+    };
+    let replaces = beforeOrder ? 0 : progress["replaces_version"] as number;
+    if (typeof replaces !== "number") {
+      const accepted = progress["accepted_at"] === undefined ? payload.replaces as { version: number; page?: string } | undefined : undefined;
+      const { version, page } = accepted ?? await standingAt(storage, slug, event.source_id);
+      replaces = await pin(version, page);
+    }
+    const cut = saidCut(event.metadata?.truncated, event.source_uri, event.metadata?.document_format);
+    const write = () => dispatchTool(
       storage,
       {
         name: "page_put",
         arguments: {
           slug,
           markdown_body: event.content,
-          written_by: `webhook:${auth.clientId}`,
+          written_by: writtenBy,
+          ...(typeof cut === "boolean" ? { compiled_truth: { truncated: cut } } : {}),
+          // The version is judged under the page's lock (assertCaptureInOrder). Here it would change the arguments the
+          // receipt is found by.
+          force: true,
+          // The same id on every run: a write that was saved is answered from its receipt. The same text sent again
+          // after its job was removed is a job of the same id, and a new write.
+          ...(ctx.job.id ? { request_id: `ingest:${createHash("sha256").update(`${ctx.job.id} ${place.queued}`).digest("hex")}` } : {}),
         },
       },
-      { isPublic: false, authInfo: auth },
+      { isPublic: false, authInfo: auth, wholeText: true, beforeWrite: async (tx) => {
+        const page = progress["replaces_page"];
+        await assertCaptureInOrder(tx, place, { slug, sourceId: event.source_id, version: replaces, page: !beforeOrder && typeof page === "string" ? page : null })
+          .catch(async (e: unknown) => {
+            // A file held for an edit is sent again once the edit is gone; its sender knows it by this answer.
+            if (cut !== undefined && e instanceof OperationError && e.code === "version_conflict") await assertImportUnedited(tx, slug, event.source_id);
+            throw e;
+          });
+        await holdClaim(tx, ctx.job);
+        // Under the page's lock, and only for a write that has no receipt yet: an earlier capture this one steps over
+        // may hold the complete text.
+        await assertImportFits(tx, slug, { text: event.content, cut }, event.source_id);
+      }, withinWrite: (tx, written) => markCapture(tx, place, written) },
     );
+    let result = await write();
+    while (result.isError && errorCodeOf(result) === "version_conflict") {
+      const past = beforeOrder ? replaces : await pastEarlierCaptures(storage.engine(), slug, place, replaces);
+      if (past === replaces) break;
+      replaces = await pin(past);
+      result = await write();
+    }
     const text = result.content?.[0]?.text ?? "{}";
     if (result.isError) {
-      let code: unknown;
-      try { code = (JSON.parse(text) as { error?: unknown })?.error; } catch { /* Unknown failures remain retryable. */ }
-      if (typeof code === "string" && INGEST_TERMINAL_CODES.has(code)) {
-        throw new UnrecoverableJobError(`refused: ingest_capture: page_put ${code}`);
+      const code = errorCodeOf(result);
+      if (code === "version_conflict") {
+        const there = await getPageExact(storage, slug, [event.source_id], { withVersion: true });
+        if (there?.markdown_body === event.content) return saved({ version_n: Number(there.version), replayed: true });
+        throw new UnrecoverableJobError(beforeOrder ? SENT_BEFORE_UPDATE : NEWER_TEXT_KEPT);
       }
+      if (typeof code === "string" && INGEST_TERMINAL_CODES.has(code)) {
+        // A cut text names the limit it was cut at, so the sender knows what to raise.
+        const why = code === "page_shrink_refused" ? `: ${(JSON.parse(text) as { message?: string }).message ?? ""}` : "";
+        throw new UnrecoverableJobError(`refused: ingest_capture: page_put ${code}${why}`);
+      }
+      // The stopped run's claim on the write; it lapses after 15 minutes.
+      if (code === "request_in_progress") throw new DeferJobError(new Date(Date.now() + 5 * 60_000), "ingest_capture: an earlier run of this capture may still be writing");
       throw new Error(`ingest_capture: page_put failed: ${text.slice(0, 300)}`);
     }
     let put: Record<string, unknown> = {};
@@ -807,13 +950,7 @@ export function registerIngestCaptureHandler(storage: Storage): void {
     } catch {
       /* non-JSON tool output — keep the audit fields below */
     }
-    return {
-      slug,
-      ...put,
-      untrusted_payload: event.untrusted_payload === true,
-      source_kind: event.source_kind,
-      source_uri: event.source_uri,
-    };
+    return saved(put);
   });
 
   // A pushed session log: the ingress already parsed, fenced and scanned it;
@@ -839,10 +976,11 @@ export function registerIngestCaptureHandler(storage: Storage): void {
       throw new UnrecoverableJobError("refused: transcripts_ingest: a session falls outside the credential's bound prefixes");
     }
     const ref = typeof payload.ref === "string" ? payload.ref : "push";
+    const place = await capturePlace(storage.engine(), ctx.job.id ?? "");
     const secretOriginals = openQueuedOriginals(payload.sealed_originals, sourceId, typeof payload.client_id === "string" ? payload.client_id : "");
     const run = () =>
       ingestSessions(storage, sessions, {
-        sourceId, ref, remote: true, secretOriginals, pushedBy: auth.memberId ? { memberId: auth.memberId } : {},
+        sourceId, ref, remote: true, secretOriginals, place, beforeWrite: (tx) => holdClaim(tx, ctx.job), pushedBy: auth.memberId ? { memberId: auth.memberId } : {},
         ...(ctx.signal ? { signal: ctx.signal } : {}),
       });
     // Paid calls book under who the credential spends as now; the cap is looked

@@ -55,6 +55,7 @@ import { readServesPolicy } from "../caller-access.ts";
 import { asks, LANGUAGE_PROMPT } from "./language.ts";
 import { LEFT_OUT_KEPT } from "../connectors/sync-store.ts";
 import { notSynthesizedPageSql } from "../page-index.ts";
+import { voicenotesFirstSql, voicenotesPageSql } from "../webhooks/voicenotes-map.ts";
 
 /** `voice`: meetings VoiceNotes recorded; `meeting`: Teams transcripts; `fireflies`: Fireflies transcripts; `telegram`: notes sent to the bot. */
 export type ExtractKind = "mail" | "meeting" | "fireflies" | "voice" | "telegram" | "chat" | "note" | "file";
@@ -110,7 +111,7 @@ const isNote = (p: string) => `lower(btrim(COALESCE(${p}.type, ''))) = 'note'`;
 const NOTE_TYPES = ["note", "task", "project", "decision", "meeting"] as const;
 /** SQL: `p` is a note somebody keeps here: not a recording or bot note, not an answer saved from the chat (a model's words), not generated, not copied in from another brain (`origin`). */
 const ownNoteSql = (p: string): string =>
-  `(lower(btrim(COALESCE(${p}.type, ''))) IN (${NOTE_TYPES.map((t) => `'${t}'`).join(", ")}) AND ${p}.slug NOT LIKE 'voicenotes/%' AND ${p}.slug NOT LIKE 'telegram/%'
+  `(lower(btrim(COALESCE(${p}.type, ''))) IN (${NOTE_TYPES.map((t) => `'${t}'`).join(", ")}) AND NOT ${voicenotesPageSql(p)} AND ${p}.slug NOT LIKE 'telegram/%'
       AND ${p}.slug NOT LIKE 'life/%' AND ${p}.slug NOT LIKE 'chats/%' AND ${notSynthesizedPageSql(p)} AND jsonb_typeof(${p}.compiled_truth->'origin') IS DISTINCT FROM 'object')`;
 /** SQL: `p` is an imported chat with an AI assistant a person typed. */
 const assistantChatSql = (p: string): string =>
@@ -139,14 +140,14 @@ export function conversationKindSql(p: string, k: Exclude<ExtractKind, "mail">):
   if (k === "chat") return `(${p}.type = 'connector-chat' AND ${connectorItem(p)})`;
   if (k === "note") return `(${ownNoteSql(p)} OR ${assistantChatSql(p)})`;
   if (k === "file") return documentSql(p);
-  return `(${isNote(p)} AND ${p}.slug LIKE '${k === "voice" ? "voicenotes" : "telegram"}/%')`;
+  return `(${isNote(p)} AND ${k === "voice" ? voicenotesPageSql(p) : `${p}.slug LIKE 'telegram/%'`})`;
 }
 
 /** SQL: the page kind of conversation page `p`. */
 export const pageKindSql = (p: string): string =>
   `CASE WHEN ${p}.type = 'connector-meeting' THEN 'meeting' WHEN ${p}.type = 'connector-chat' THEN 'chat'
         WHEN ${p}.type = 'connector-file' THEN 'file' WHEN ${p}.slug LIKE 'transcripts/%' THEN 'assistant'
-        WHEN ${p}.slug LIKE 'voicenotes/%' THEN 'voicenote' WHEN ${p}.slug LIKE 'telegram/%' THEN 'telegram' ELSE 'note' END`;
+        WHEN ${voicenotesPageSql(p)} THEN 'voicenote' WHEN ${p}.slug LIKE 'telegram/%' THEN 'telegram' ELSE 'note' END`;
 
 /** SQL: when note `p` was last written to; null for every other page. */
 const noteWrittenSql = (p: string): string => `CASE WHEN ${ownNoteSql(p)} THEN ${p}.updated_at END`;
@@ -157,11 +158,16 @@ export const conversationActivitySql = (p: string): string =>
 
 /** SQL: the day the conversation happened, which "by Friday" counts from. */
 export const conversationDateSql = (p: string): string =>
-  `to_char(COALESCE(${truthTs(p, "occurred_at")}, ${truthTs(p, "voicenotes_event_at")}, ${noteWrittenSql(p)}, ${p}.created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD')`;
+  `to_char(COALESCE(${truthTs(p, "occurred_at")}, CASE WHEN ${voicenotesPageSql(p)} THEN (${voicenotesFirstSql(p)})::timestamptz END, ${noteWrittenSql(p)}, ${p}.created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD')`;
 
 /** A conversation page's loop reference: the page itself (a chat channel spans many day pages, each read on its own). */
 export function pageThreadRef(sourceId: string, slug: string): string {
   return createHash("sha256").update(`page:${sourceId}:${slug}`).digest("hex").slice(0, 16);
+}
+
+/** Mutes of a source change one at a time, until the transaction ends: a mute, its undo, and a rename or purge of a page whose name one is made from. Taken before the row of a live page. */
+export async function lockLoopMutes(tx: Pick<Engine, "query">, sourceId: string): Promise<void> {
+  await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`memrain:loop-mutes:${sourceId}`]);
 }
 
 /** The same reference in SQL. */
@@ -307,18 +313,29 @@ function legacyPrincipalOk(p: string | null): boolean {
 }
 
 /**
- * SQL: voice-note page `p`'s live version is the brain owner's own VoiceNotes
- * import: the webhook under its own principal, or the same account's earlier
- * n8n import. `written_by` alone is something any writer can claim, so the
- * principal (taken from the credential, never an argument) must match too.
+ * SQL: page version `v` is the brain owner's own VoiceNotes import: the webhook
+ * under its own principal, or the same account's earlier n8n import.
+ * `written_by` alone is something any writer can claim, so the principal
+ * (taken from the credential, never an argument) must match too.
  */
+export const voiceImportVersionSql = (v: string, src: string): string =>
+  `((${v}.written_by = 'webhook:voicenotes' AND ${v}.written_by_principal = 'client:webhook:voicenotes')
+         OR (${v}.written_by = '${VOICENOTES_LEGACY_WRITER}' AND ${LEGACY_PRINCIPAL_SQL(`${v}.written_by_principal`)}
+             AND ${v}.written_at < ${LEGACY_CUTOFF_SQL(src)}))`;
+
+/** SQL: page version `v` holds a body: the versions a rename, a deletion and a restore leave behind say nothing about who wrote the text. */
+const bodyVersionSql = (v: string): string =>
+  `NOT (${v}.body_snapshot = '' AND ${v}.compiled_truth_snapshot ?| array['renamed_from', 'deleted_at', 'restored_at'])`;
+
+/** SQL: page version `v` is a VoiceNotes text with a person's own below it, so it is not the importer's alone. */
+const addedToSql = (v: string): string => `COALESCE(${v}.compiled_truth_snapshot ? 'voicenotes_added_chars', false)`;
+
+/** SQL: the live version of voice-note page `p` is the brain owner's own VoiceNotes import, and nobody's words but that. */
 export const ownVoiceImportSql = (p: string, src: string): string =>
-  `(${p}.slug LIKE 'voicenotes/%' AND EXISTS (
-     SELECT 1 FROM (SELECT pv.written_by, pv.written_by_principal, pv.written_at FROM page_versions pv
-                     WHERE pv.slug = ${p}.slug AND pv.source_id = ${p}.source_id ORDER BY pv.version_n DESC LIMIT 1) v
-      WHERE (v.written_by = 'webhook:voicenotes' AND v.written_by_principal = 'client:webhook:voicenotes')
-         OR (v.written_by = '${VOICENOTES_LEGACY_WRITER}' AND ${LEGACY_PRINCIPAL_SQL("v.written_by_principal")}
-             AND v.written_at < ${LEGACY_CUTOFF_SQL(src)})))`;
+  `(${voicenotesPageSql(p)} AND EXISTS (
+     SELECT 1 FROM (SELECT pv.written_by, pv.written_by_principal, pv.written_at, pv.compiled_truth_snapshot FROM page_versions pv
+                     WHERE pv.slug = ${p}.slug AND pv.source_id = ${p}.source_id AND ${bodyVersionSql("pv")} ORDER BY pv.version_n DESC LIMIT 1) v
+      WHERE NOT ${addedToSql("v")} AND ${voiceImportVersionSql("v", src)}))`;
 
 function cleanName(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
@@ -475,14 +492,14 @@ export async function pageOwner(
  */
 async function ownImport(engine: Engine, slug: string, sourceId: string, kind: "voicenote" | "telegram"): Promise<boolean> {
   // scope: upstream the caller already read this page in its own source
-  const r = await engine.query<{ written_by: string | null; principal: string | null; before_webhook: boolean | null }>(
-    `SELECT pv.written_by, pv.written_by_principal AS principal, pv.written_at < ${LEGACY_CUTOFF_SQL("$2")} AS before_webhook FROM page_versions pv
+  const r = await engine.query<{ written_by: string | null; principal: string | null; before_webhook: boolean | null; added: boolean }>(
+    `SELECT pv.written_by, pv.written_by_principal AS principal, pv.written_at < ${LEGACY_CUTOFF_SQL("$2")} AS before_webhook, ${addedToSql("pv")} AS added FROM page_versions pv
        JOIN pages p ON p.slug = pv.slug AND p.source_id = $2 AND p.deleted_at IS NULL
-      WHERE pv.slug = $1 AND pv.source_id = $2 ORDER BY pv.version_n DESC LIMIT 1`,
+      WHERE pv.slug = $1 AND pv.source_id = $2 AND ${bodyVersionSql("pv")} ORDER BY pv.version_n DESC LIMIT 1`,
     [slug, sourceId],
   );
   const v = r.rows[0];
-  if (!v) return false;
+  if (!v || v.added) return false;
   if (kind === "voicenote") {
     return (v.written_by === "webhook:voicenotes" && v.principal === "client:webhook:voicenotes")
       || (v.written_by === VOICENOTES_LEGACY_WRITER && legacyPrincipalOk(v.principal) && v.before_webhook === true);

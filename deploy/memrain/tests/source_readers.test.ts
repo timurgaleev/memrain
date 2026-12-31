@@ -166,6 +166,8 @@ describe("two members, the second reading only their own source", () => {
 
   it.each(RUNS)("%s: an answer that rests on nothing does not replace the page that stands", async (_name, prefix, run) => {
     const before = (await pagesOfRuns()).find((p) => p.slug.startsWith(prefix))!;
+    // A search that works and finds nothing: one that failed asks no model, and there would be no answer to keep out.
+    process.env["MEMRAIN_KEYWORD_ONLY"] = "1";
     await e0("UPDATE entity_facts SET entity_slug = 'people/hidden'");
     await e0("UPDATE documents SET deleted_at = NOW()");
     await e0("UPDATE pages SET deleted_at = NOW() WHERE slug = 'people/carol'");
@@ -176,6 +178,7 @@ describe("two members, the second reading only their own source", () => {
       await run(storage, "Who waters the plants?", async () => reply("The evidence does not say."));
       expect((await pagesOfRuns()).filter((p) => p.slug.startsWith(prefix))).toHaveLength(2);
     } finally {
+      delete process.env["MEMRAIN_KEYWORD_ONLY"];
       await e0("UPDATE entity_facts SET entity_slug = 'people/carol'");
       await e0("UPDATE documents SET deleted_at = NULL");
       await e0("UPDATE pages SET deleted_at = NULL WHERE slug = 'people/carol'");

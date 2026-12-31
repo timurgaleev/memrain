@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import { deletePage, putPage, restorePage } from "../src/core/pages.ts";
 import { purgeDeletedPages } from "../src/core/pages-purge.ts";
-import { mirrorPage } from "../src/core/page-index.ts";
+import { mirrorPage, pageSourcePath } from "../src/core/page-index.ts";
 import { registerSource } from "../src/core/sources.ts";
 import { addFact } from "../src/core/facts.ts";
 import { addTimelineEvent } from "../src/core/timeline.ts";
@@ -802,20 +802,57 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(await live([page.slug])).toEqual([{ slug: page.slug, deleted: true }]);
   });
 
-  it("soft-deletes the parts a shrunk item no longer has, whatever a person wrote on them", async () => {
+  it("soft-deletes the parts a shrunk item no longer has, but not one a person wrote on", async () => {
     const e = db.storage.engine();
     const page = await ingest(mailPage("s3", "shrinkcanary"));
     const parts = [];
-    for (const n of [1, 2]) {
+    for (const n of [1, 2, 3]) {
       parts.push(await ingest({ ...page, slug: `${page.slug}/part-00${n}`, body: `Part ${n}.\n`, truth: { ...page.truth, part_of: page.slug, part: n } }));
     }
     await editByHand(parts[1]!, "Annotated.", { written_by: "mcp", written_by_principal: "member:alice" });
     const r = await deleteStaleParts(db.storage, scope, page.slug, [parts[0]!.slug]);
     expect(r.parts).toBe(1);
-    expect(await live(parts.map(p => p.slug))).toEqual([{ slug: parts[0]!.slug, deleted: false }, { slug: parts[1]!.slug, deleted: true }]);
+    expect(await live(parts.map(p => p.slug))).toEqual([{ slug: parts[0]!.slug, deleted: false }, { slug: parts[1]!.slug, deleted: false }, { slug: parts[2]!.slug, deleted: true }]);
     // Already gone: a later write of the item finds nothing stale.
     expect((await deleteStaleParts(db.storage, scope, page.slug, [parts[0]!.slug])).parts).toBe(0);
     expect((await e.query("SELECT 1 FROM ingest_log WHERE source_type = 'connector-delete'")).rows).toHaveLength(1);
+  });
+
+  // Value: protects=a person's page that names an item or one of its parts in its header; fails_when=the header alone makes it a part;
+  // why_new=every page with such a header in a test was the connector's.
+  it("leaves a person's page that names a part or an item, however the connector's pages go", async () => {
+    const e = db.storage.engine();
+    const pageWith = async (id: string) => {
+      const page = await ingest(mailPage(id, `canary${id}`));
+      const parts = [];
+      for (const n of [1, 2]) parts.push(await ingest({ ...page, slug: `${page.slug}/part-00${n}`, body: `Part ${n}.\n`, truth: { ...page.truth, part_of: page.slug, part: n } }));
+      const note = async (name: string, part_of: string) => {
+        const slug = `handouts/${id}-${name}`;
+        const put = await putPage(db.storage, { slug, markdown_body: "my annotation", compiled_truth: { ...page.truth, part_of }, written_by: "mcp", written_by_principal: "member:alice", source_id: "inbox" });
+        expect(await mirrorPage(db.storage, { slug, title: null, markdown_body: "my annotation", content_hash: put.content_hash, source_id: "inbox" }, { remote: false, embedFn })).toBe(true);
+        return slug;
+      };
+      return { page, parts, notes: [await note("part", parts[1]!.slug), await note("item", page.slug)] };
+    };
+    const kept = async (notes: string[]) => {
+      expect(await live(notes)).toEqual([...notes].sort().map((slug) => ({ slug, deleted: false })));
+      const found = await e.query("SELECT DISTINCT source_path FROM documents WHERE source_path = ANY($1::text[])", [notes.map((s) => pageSourcePath(s, "inbox"))]);
+      expect(found.rows).toHaveLength(notes.length);
+    };
+    const shrunk = await pageWith("n1");
+    expect((await deleteStaleParts(db.storage, scope, shrunk.page.slug, [shrunk.parts[0]!.slug])).parts).toBe(1);
+    expect(await live([shrunk.parts[1]!.slug])).toEqual([{ slug: shrunk.parts[1]!.slug, deleted: true }]);
+    await kept(shrunk.notes);
+
+    const upstream = await pageWith("n2");
+    expect(await softDeleteUpstreamPage(db.storage, scope, { slug: upstream.page.slug })).toEqual({ deleted: true, pages: 3 });
+    await kept(upstream.notes);
+
+    // Disconnecting takes every page the connector wrote, also the part that is in the trash.
+    const preview = await previewConnectorData(db.storage, scope);
+    expect(await deleteAllConnectorData(db.storage, scope, { expectedPlanHash: preview.plan_hash })).toMatchObject({ changed: [] });
+    expect(await live([...shrunk.parts, ...upstream.parts, shrunk.page, upstream.page].map((p) => p.slug))).toEqual([]);
+    await kept([...shrunk.notes, ...upstream.notes]);
   });
 
   it("ages out a page only the brain's own writers touched since the connector", async () => {

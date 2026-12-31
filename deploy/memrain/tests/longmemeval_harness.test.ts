@@ -24,7 +24,9 @@ import {
   UnsafeConfig,
   type LmeBedrock,
 } from "../src/eval/longmemeval/harness.ts";
+import { setSpendLedgerEngine, trackedInvoke } from "../src/core/budget.ts";
 import { deterministicEmbed } from "./det-embed.ts";
+import { stubLedger } from "./helpers/stub-ledger.ts";
 
 setDefaultTimeout(60000);
 
@@ -160,6 +162,38 @@ describe("runLongMemEval", () => {
     const lines = ledgerLines(out);
     const settledIds = new Set(lines.filter((l) => l.t === "settle").map((l) => l.id));
     expect(lines.filter((l) => l.t === "reserve").every((l) => settledIds.has(l.id))).toBe(true);
+  });
+
+  // Value: protects=a call the owner's limit refused before sending costs nothing and its question runs later;
+  // fails_when=every failure is charged as sent; why_new=the stubs never went through the paid-call wrapper; seam=stub ledger
+  it("charges nothing for a call the owner's limit refused, and asks the question once there is room", async () => {
+    const limit = process.env.MEMRAIN_DAILY_BUDGET_USD;
+    setSpendLedgerEngine(stubLedger());
+    const base = stubBedrock(calls);
+    const bedrock: LmeBedrock = {
+      ...base,
+      embed: (text, model) => trackedInvoke({ operation: "longmemeval", model, worstCase: { input: text, maxOutputTokens: 0 } }, async (meter) => {
+        const r = await base.embed(text, model);
+        meter.report({ inputTokens: r.inputTokens, outputTokens: 0 });
+        return r;
+      }),
+    };
+    const go = () => runLongMemEval({ questions: [QUESTIONS[0]!], dataset: DATASET, outDir: out, maxUsd: 5, bedrock });
+    try {
+      process.env.MEMRAIN_DAILY_BUDGET_USD = "not money";
+      const first = await go();
+      expect(first.outcome).toBe("refused");
+      expect(first.summary.spent_usd).toBe(0);
+      expect(calls.embeds).toEqual([]);
+      delete process.env.MEMRAIN_DAILY_BUDGET_USD;
+      const second = await go();
+      expect(second.outcome).toBe("complete");
+      expect(second.summary.scored).toBe(1);
+    } finally {
+      setSpendLedgerEngine(null);
+      if (limit === undefined) delete process.env.MEMRAIN_DAILY_BUDGET_USD;
+      else process.env.MEMRAIN_DAILY_BUDGET_USD = limit;
+    }
   });
 
   it("does not let a search retry a query embedding that already failed", async () => {

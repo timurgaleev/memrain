@@ -44,27 +44,31 @@ export function locateQuote(texts: readonly string[], quote: string, blockStarts
   const needle = foldQuote(quote);
   if (needle === "") return null;
   const breaks = new Set(blockStarts);
+  // The last character is kept beside `hay`: looking at its end every time made Chrome copy a long page once per character.
   let hay = "";
-  const at: Array<[number, number]> = [];
+  let last = "";
+  const nodeAt: number[] = [];
+  const offsetAt: number[] = [];
+  const add = (ch: string, i: number, j: number) => {
+    hay += ch;
+    last = ch;
+    nodeAt.push(i);
+    offsetAt.push(j);
+  };
   texts.forEach((text, i) => {
-    if (breaks.has(i) && hay !== "" && !hay.endsWith(" ")) {
-      hay += " ";
-      at.push([i, 0]);
-    }
+    if (breaks.has(i) && last !== "" && last !== " ") add(" ", i, 0);
     for (let j = 0; j < text.length; j++) {
       const ch = text[j]!;
       if (SKIP.has(ch)) continue;
       if (/\s/.test(ch)) {
-        if (hay.endsWith(" ")) continue;
-        hay += " ";
+        if (last !== " ") add(" ", i, j);
       } else {
-        hay += foldChar(ch);
+        add(foldChar(ch), i, j);
       }
-      at.push([i, j]);
     }
   });
   const found = hay.indexOf(needle);
   if (found === -1) return null;
-  const [lastNode, lastOffset] = at[found + needle.length - 1]!;
-  return { start: at[found]!, end: [lastNode, lastOffset + 1] };
+  const end = found + needle.length - 1;
+  return { start: [nodeAt[found]!, offsetAt[found]!], end: [nodeAt[end]!, offsetAt[end]! + 1] };
 }

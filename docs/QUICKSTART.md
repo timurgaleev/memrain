@@ -115,7 +115,8 @@ and [clients/](./clients/).
 
 ## Try it locally without AWS
 
-You need Docker and nothing else: no AWS account, no Bun.
+You need Git, Make, Bash, and Docker with Compose; for the chat example, Claude
+Code too. You do not need AWS or Bun.
 
 ```bash
 git clone https://github.com/<your-github-username>/memrain.git && cd memrain

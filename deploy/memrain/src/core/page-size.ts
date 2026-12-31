@@ -109,7 +109,8 @@ export function splitLargeDocument(input: PageDraft & { maxPartBytes?: number })
     throw new Error(`maxPartBytes must be a whole number of at least ${MIN_PART_BYTES} bytes`);
   }
   const { slug, title, body } = input;
-  if (utf8Bytes(body) <= max) return { parent: { slug, title, body }, parts: [] };
+  // A blank document stays one page, so the write guard sees that it is blank; a contents page would hide it.
+  if (body.trim() === "" || utf8Bytes(body) <= max) return { parent: { slug, title, body }, parts: [] };
 
   const bodies: string[] = [];
   let current = "";

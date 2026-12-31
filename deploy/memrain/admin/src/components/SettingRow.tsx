@@ -86,7 +86,7 @@ export function SettingRow({ s, actions }: { s: SettingView; actions: SettingRow
   const tighter = s.guardAllowed?.slice(1) ?? [];
 
   return (
-    <li className={`setting-row${editing ? " is-editing" : ""}`} aria-busy={busy || undefined}>
+    <li id={`setting-${s.key}`} tabIndex={-1} className={`setting-row${editing ? " is-editing" : ""}`} aria-busy={busy || undefined}>
       <div className="setting-main">
         <div className="setting-name">
           <span className="setting-label">{plainLabel(s.label)}</span>

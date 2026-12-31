@@ -32,7 +32,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
   let e: Engine;
   let n = 0;
   /** A closed loop on its own page, closed `minutesAgo` minutes ago. */
-  const closed = async (source: string, closedBy: string, minutesAgo: number, opts: { slug?: string; reason?: string; label?: string } = {}) => {
+  const closed = async (source: string, closedBy: string, minutesAgo: number, opts: { slug?: string; reason?: string; label?: string; status?: string } = {}) => {
     const slug = opts.slug ?? `mail/m${n}`;
     await putPage(db.storage, { slug, markdown_body: "x", title: "x", source_id: source, written_by: "connector-mail" });
     const label = opts.label ?? `Cora Lind <cora${n}@example.test>`;
@@ -41,7 +41,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
                                status, closed_at, closed_by, reply_check, reply_check_reason)
        VALUES ($1, $2, 'unanswered_inbound', 'deterministic', 'mail', $3, $4, $5, now() - interval '3 days', now() - interval '3 days',
                $6, now() - make_interval(mins => $7), $8, $9, $10) RETURNING id`,
-      [source, `k${n}`, slug, `Reply owed: ${label}: "Subject ${n}"`, label, closedBy === "owner_done" ? "done" : "dropped", minutesAgo, closedBy,
+      [source, `k${n}`, slug, `Reply owed: ${label}: "Subject ${n}"`, label, opts.status ?? (closedBy === "owner_done" ? "done" : "dropped"), minutesAgo, closedBy,
         closedBy === "not_reply_needed" ? "not_needed" : null, opts.reason ?? null],
     );
     n++;
@@ -88,6 +88,8 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(ids(await (await admin("/admin/api/loops/set-aside?kind=done")).json() as Page)).toEqual([oraDone]);
     expect((await admin("/admin/api/loops/set-aside?kind=everything")).status).toBe(400);
     expect((await admin("/admin/api/loops/set-aside?cursor=1;DROP")).status).toBe(400);
+    // A day no calendar has: Postgres would refuse it.
+    expect((await admin("/admin/api/loops/set-aside?cursor=2026-02-31T12:00:00.000000Z_1")).status).toBe(400);
   });
 
   // Value: protects=keyset paging over many rows; fails_when=a page repeats or skips a row, or the last page offers more.
@@ -118,6 +120,50 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(again.status).toBe(409);
     expect((await admin("/admin/api/loops/set-aside/bring-back", { id: "1" })).status).toBe(400);
     expect((await admin("/admin/api/loops/set-aside/bring-back", { id: 99999999 })).status).toBe(404);
+  });
+
+  // Value: protects=every item put off being reachable; fails_when=the list ends at 200, items put off to the same
+  // moment repeat or are lost between pages.
+  it("pages what was put off, equal times included", async () => {
+    // One statement, so one moment: only the id tells them apart.
+    const r = await e.query<{ id: number }>(
+      `WITH p AS (INSERT INTO pages (slug, type, title, markdown_body, content_hash, compiled_truth, source_id)
+                  SELECT 'mail/later-' || i, 'note', 'x', 'x', 'h', '{}'::jsonb, 'person-ora' FROM generate_series(1, 205) i RETURNING slug)
+       INSERT INTO open_loops (source_id, dedup_key, loop_type, detector, kind, page_slug, summary, opened_at, last_activity_at, kept_at, snoozed_until)
+       SELECT 'person-ora', slug, 'commitment_owed_by_me', 'llm_extract', 'mail', slug, slug, now() - interval '9 days', now() - interval '9 days', now(),
+              date_trunc('second', now()) + interval '6 days 0.000123 seconds' FROM p RETURNING id`);
+    const visible = r.rows.map((x) => Number(x.id));
+    const all = async () => {
+      const seen: number[] = [];
+      let cursor: string | null = null;
+      do {
+        const page = await (await admin(`/admin/api/loops/set-aside?kind=later${cursor === null ? "" : `&cursor=${encodeURIComponent(cursor)}`}`)).json() as Page;
+        expect(page.items.length).toBeGreaterThan(0);
+        seen.push(...ids(page));
+        cursor = page.next_cursor;
+      } while (cursor !== null && seen.length < 1000);
+      return seen;
+    };
+    expect(await all()).toEqual(visible.sort((a, b) => a - b));
+    // The last one, past the old end of the list, is brought back like any other.
+    const last = visible.at(-1)!;
+    expect((await admin("/admin/api/loops/set-aside/bring-back", { id: last })).status).toBe(200);
+    expect(await all()).toEqual(visible.slice(0, -1));
+    await e.query(`DELETE FROM open_loops WHERE page_slug LIKE 'mail/later-%'`);
+  });
+
+  // Value: protects=what an app closed before the reason was stored; fails_when=it is in no tab, in the wrong one, or
+  // Bring back refuses it.
+  it("lists a close stored as `owner` by its status and brings it back", async () => {
+    const done = await closed("person-ora", "owner", 1, { status: "done" });
+    const dropped = await closed("person-ora", "owner", 1, { status: "dropped" });
+    for (const [kind, id] of [["done", done], ["not_needed", dropped]] as const) {
+      const list = async () => (await (await admin(`/admin/api/loops/set-aside?kind=${kind}`)).json() as Page).items;
+      expect((await list()).find((x) => x.id === id)).toMatchObject({ kind, closed_by: "you", reason: null });
+      expect((await row(id)).closed_by).toBe("owner");
+      expect((await admin("/admin/api/loops/set-aside/bring-back", { id })).status).toBe(200);
+      expect([(await row(id)).status, (await list()).some((x) => x.id === id)]).toEqual(["open", false]);
+    }
   });
 
   // Value: protects=the owner's scope; fails_when=the admin lists or reopens a loop in a source someone else holds,

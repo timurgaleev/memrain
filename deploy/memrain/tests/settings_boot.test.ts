@@ -18,6 +18,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Storage } from "../src/core/storage.ts";
 import type { Engine } from "../src/core/engine/interface.ts";
+// The store first: read on its own, health.ts is asked for its kinds before it has them.
+import "../src/core/notifications/store.ts";
+import { alertConfig } from "../src/core/notifications/health.ts";
 import { applyRuntimeEnvOverlay } from "../src/core/runtime-config.ts";
 import { writeSettings } from "../src/core/settings-write.ts";
 import {
@@ -95,6 +98,26 @@ describe("the overlay and invalid rows", () => {
     } finally {
       err.mockRestore();
       delete process.env.MEMRAIN_ALERT_DISK_LOW_PERCENT;
+      delete process.env.MEMEX_ALERT_DISK_LOW_PERCENT;
+    }
+  });
+
+  // Value: protects=a disk warning saved as 100 before the bound existed going on as 99; fails_when=an update falls back to 15;
+  // why_new=the bound came with the panel's 1 to 99, stored rows were never rewritten; seam=none
+  it("keeps a percentage saved above the present bound, which the alert reads as 99, and still refuses a new one", async () => {
+    const LOW = "MEMRAIN_ALERT_DISK_LOW_PERCENT";
+    const saved = process.env[LOW];
+    delete process.env[LOW];
+    try {
+      const applied = await applyRuntimeEnvOverlay(engine, { rows: [{ key: LOW, value: "100" }] });
+      expect(applied).toEqual([LOW]);
+      expect(alertConfig(process.env).diskLowPercent).toBe(99);
+      delete process.env[LOW];
+      expect(await applyRuntimeEnvOverlay(engine, { rows: [{ key: LOW, value: "0" }] })).toEqual([]);
+      const refused = await writeSettings(engine, [{ key: LOW, value: "100" }], { via: "admin", who: "op" }, { env: {} });
+      expect(refused.ok).toBe(false);
+    } finally {
+      if (saved === undefined) delete process.env[LOW]; else process.env[LOW] = saved;
       delete process.env.MEMEX_ALERT_DISK_LOW_PERCENT;
     }
   });

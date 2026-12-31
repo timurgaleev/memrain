@@ -74,13 +74,17 @@ function WaitingQueues({ view }: { view: (typeof VIEWS)[number] }) {
     const r = await automationApi.rowHolds(view === "open" ? "held" : "all", { q, limit, cursor });
     return { items: r.holds, next: r.next_cursor, meta: r.total };
   }, [view, q], { intervalMs: 60_000 });
-  const proposals = useAsync<{ proposals: TrustProposal[] }>(
-    () => automationApi.trustProposals(view === "open" ? "pending" : "all"), [view], { intervalMs: 60_000 });
+  const [proposalSearch, setProposalSearch] = useState("");
+  const pq = useDebounced(proposalSearch.trim(), 300);
+  const proposals = usePagedList<TrustProposal>(async (cursor, limit) => {
+    const r = await automationApi.trustProposals(view === "open" ? "pending" : "all", { q: pq, limit, cursor });
+    return { items: r.proposals, next: r.next_cursor };
+  }, [view, pq], { intervalMs: 60_000 });
 
   const rowSearch = (h: WriteGateRowHold) => { const t = rowHoldText(h); return `${h.slug} ${h.source_id} ${KIND_LABEL[h.kind]} ${t.text} ${t.detail}`; };
   const decideRow = (decision: "release" | "drop") => async (h: WriteGateRowHold) => {
-    const status = await automationApi.decideRowHold(h.id, decision);
-    return { ok: status === "released" || status === "dropped", message: rowDecisionMessage(status) };
+    const { status, target_id } = await automationApi.decideRowHold(h.id, decision);
+    return { ok: (status === "released" && target_id !== null) || status === "dropped", message: rowDecisionMessage(status, target_id) };
   };
   const decideHold = (decision: "approve" | "reject") => async (h: WriteGateHold) => {
     const status = await automationApi.decideHold(h.id, decision);
@@ -144,19 +148,19 @@ function WaitingQueues({ view }: { view: (typeof VIEWS)[number] }) {
         key={`proposals-${view}`}
         title={<>
           Changes to facts you trust{" "}
-          <InfoTip label="Changes to facts you trust">A less trusted writer (an agent or an outside source) tried to replace a fact you or a more trusted writer recorded. The current fact stays until you choose.</InfoTip>
+          <InfoTip label="Changes to facts you trust">A less trusted writer (an agent or an outside source) tried to replace, change or remove a fact or opinion you or a more trusted writer recorded. The current one stays until you choose.</InfoTip>
         </>}
         noun="changes"
-        first="oldest"
         state={proposals}
-        items={proposals.data?.proposals ?? []}
+        items={proposals.data?.items ?? []}
+        paged={{ list: proposals, search: proposalSearch, onSearch: setProposalSearch, order: "Oldest first.", tall: true }}
         empty={view === "open"
-          ? "Nothing is waiting. When an agent or an outside source wants to replace a fact you recorded, the old fact stays and the change waits here."
-          : "Nothing has tried to replace a more trusted fact yet."}
+          ? "Nothing is waiting. When an agent or an outside source wants to replace, change or remove a fact you recorded, the old fact stays and the change waits here."
+          : "Nothing has tried to change a more trusted fact yet."}
         name={proposalName}
         searchText={(p) => `${p.entity_slug ?? ""} ${p.dimension ?? ""} ${p.source_id} ${p.old_fact ?? ""} ${p.new_fact ?? ""}`}
         waiting={(p) => p.status === "pending"}
-        safe={{ label: "Keep the current fact", aria: (p) => `Keep the current fact, trust proposal ${p.id}`, send: decideProposal("reject") }}
+        safe={{ label: "Keep the current one", aria: (p) => `Keep the current one, trust proposal ${p.id}`, send: decideProposal("reject") }}
         other={{ label: "Accept the change", aria: (p) => `Accept the change, trust proposal ${p.id}`, send: decideProposal("accept") }}
         decided={(p) => `${trustDecided(p)}${by(p, now)}`}
       >

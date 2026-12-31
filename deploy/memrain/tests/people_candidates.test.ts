@@ -232,6 +232,22 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(await getPage(storage, "people/dana-fox")).toBeNull();
     });
 
+    it("offers only live owner-only sources, and writes nothing into an archived one", async () => {
+      const e = storage.engine();
+      await registerSource(e, { id: "old-people", kind: "vault", pathPrefix: "/old-people" });
+      await e.query(`UPDATE sources SET owner_only = true, archived = true WHERE id = 'old-people'`);
+      const url = new URL("http://brain/admin/api/review/people/sources");
+      expect(await (await handleAdminApprovals(new Request(url.href), url, storage))!.json()).toEqual({ sources: ["private-people"], problem: null });
+      // Asked about the stored one, it says what is wrong with it.
+      const now = new URL(`${url.href}?now=old-people`);
+      expect(await (await handleAdminApprovals(new Request(now.href), now, storage))!.json())
+        .toEqual({ sources: ["private-people"], problem: 'the source "old-people" is archived: choose another one' });
+      await approvePeopleCandidates(e, ["people/dana-fox"]);
+      const r = await runPeopleSynthPhase(storage, { sonnetFn: sonnet, env: { MEMRAIN_PEOPLE_SYNTH_SOURCE: "old-people" } });
+      expect(r.reason).toContain("owner-only");
+      expect(calls).toBe(0);
+    });
+
     it("writes an approved person's page into the owner-only source, closed to a member", async () => {
       await approvePeopleCandidates(storage.engine(), ["people/dana-fox"]);
       const r = await runPeopleSynthPhase(storage, { sonnetFn: sonnet, env: ENV });

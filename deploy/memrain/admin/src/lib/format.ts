@@ -11,11 +11,21 @@ export function fmtInt(n: unknown): string {
   return v === null ? "—" : INT.format(v);
 }
 
+/** A size in bytes: "640 KB", "2.1 MB". */
+export const fmtSize = (bytes: number): string =>
+  bytes < 1024 * 1024 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${Number((bytes / 1024 / 1024).toFixed(1))} MB`;
+
 export function fmtUsd(n: unknown): string {
   const v = num(n);
   if (v === null) return "—";
   if (v > 0 && v < 0.01) return "<$0.01";
   return USD.format(v);
+}
+
+/** What `calls` calls cost when `unknown` of them have no known cost: never a bare amount that leaves them out. */
+export function fmtKnownUsd(usd: number, calls: number, unknown: number | undefined): string {
+  if (!unknown) return fmtUsd(usd);
+  return usd === 0 && unknown >= calls ? "Cost unknown" : `${fmtUsd(usd)} known`;
 }
 
 export function fmtAgo(iso: string | null, now: number): string {
@@ -46,6 +56,9 @@ export function fmtDate(iso: string, now = new Date(), timeZone?: "UTC"): string
   return d.toLocaleDateString("en-GB", { day: "numeric", month: "short", ...year, timeZone });
 }
 
+/** The day of a meeting: a day without a time ("2026-11-05") is that day for every reader. */
+export const fmtHeld = (at: string, now = new Date()): string => fmtDate(at, now, at.length === 10 ? "UTC" : undefined);
+
 /** What an account is and what it brings in; a provider with one service of the same name is said once. */
 export function accountKind(provider: string, services: readonly string[]): string {
   const brings = services.join(", ");
@@ -75,4 +88,13 @@ export function lastSegment(slug: string, max = 18): string {
   const parts = slug.split("/").filter((p) => p !== "");
   const seg = parts[parts.length - 1] ?? slug;
   return seg.length > max ? `${seg.slice(0, Math.max(1, max - 1))}…` : seg;
+}
+
+/** `lastSegment` for the dots of one graph: two pages with one name are told apart by their folder. */
+export function dotLabel(slug: string, among: readonly string[], max = 18): string {
+  const name = slug.split("/").at(-1);
+  const folder = slug.split("/").at(-2);
+  return folder && among.some((s) => s !== slug && s.split("/").at(-1) === name)
+    ? `${lastSegment(folder, max)}/${lastSegment(slug, max)}`
+    : lastSegment(slug, max);
 }

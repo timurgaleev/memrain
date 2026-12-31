@@ -23,16 +23,15 @@
  * bench that truncated the real brain would be a data-loss bug wearing a
  * benchmark's clothes.
  *
- * ZERO MODEL SPEND, MEASURED. Every paid call in the tree routes through
- * `trackedInvoke`, which books a row into `mcp_spend_log` against whichever
- * engine `Storage.init` last wired up — this command's own temp database. So
- * the ledger is read before and after, and the delta is what the scoreboard
- * prints. Not a comment claiming the run is free: a number that would move if
- * it were not. See `spendLedgerSnapshot` for why the row COUNT is read too.
+ * ZERO MODEL SPEND. Every paid call in the tree routes through `trackedInvoke`,
+ * which refuses a call unsent while no spend ledger is open, and this command
+ * opens none for a stub run. The scoreboard prints the delta of the temp
+ * database's own ledger. See `spendLedgerSnapshot` for why the row COUNT is
+ * read too.
  *
  * THE ONE PAID MODE: `--live --family fidelity` replays the fidelity corpus
  * against the real extraction model (`runFidelityCorpusLive`), under a hard
- * BudgetTracker cap of $0.50. It is opt-in by flag, prints its own report with
+ * BudgetTracker cap of $0.50 and the owner's daily limit. It is opt-in by flag, prints its own report with
  * Wilson intervals instead of the stub scoreboard, and is never run by tests.
  * `--live` with any other family is refused before anything bills.
  */
@@ -41,7 +40,7 @@ import { mkdtempSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Storage } from "../core/storage.ts";
-import { withStorage } from "./with-storage.ts";
+import { withSpendLedger, withStorage } from "./with-storage.ts";
 import type { Engine } from "../core/engine/interface.ts";
 import { loadCorpus } from "../core/bench/fixtures.ts";
 import { runCorpus } from "../core/bench/harness.ts";
@@ -283,7 +282,8 @@ export async function runBenchCli(opts: BenchOptions = {}): Promise<number> {
         const root = opts.corpus ?? SHIPPED_CORPUS_ROOT;
         const dir = corpusDirFor(root, "fidelity");
         clearPaidEnvKnobs();
-        const run = await runFidelityCorpusLive(storage, loadFidelityCorpus(dir));
+        // The one paid mode counts against the owner's daily limit, in the owner's brain.
+        const run = await withSpendLedger(() => runFidelityCorpusLive(storage, loadFidelityCorpus(dir)));
         process.stdout.write(
           opts.json
             ? `${JSON.stringify(
@@ -311,7 +311,7 @@ export async function runBenchCli(opts: BenchOptions = {}): Promise<number> {
           : `${formatScoreboard(report)}\n`,
       );
       return 0;
-    });
+    }, { scratch: true });
   } finally {
     // Outside withStorage so the scratch directory goes even when the database
     // never opened — it is this command's, not the engine's.

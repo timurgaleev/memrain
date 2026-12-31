@@ -34,7 +34,7 @@ import { dropOptedOutHits, modelReadablePageSql } from "../model-read-opt-out.ts
 import { isBudgetRefusal } from "../budget.ts";
 import { resolveSonnetFn, type SonnetFn } from "../llm/sonnet.ts";
 import { parseModelJson } from "../llm/json-output.ts";
-import { fenceAsData } from "../llm/sanitize.ts";
+import { fenceAsData, sanitizeForPrompt } from "../llm/sanitize.ts";
 import { detectInstructionLike } from "../write-gate.ts";
 import { Storage } from "../storage.ts";
 import { hybridSearch, type SearchHit } from "../search/hybrid.ts";
@@ -101,7 +101,7 @@ async function readLoops(engine: Engine, actor: Actor, memberId: string | null, 
         AND ((l.loop_type = ANY($1::text[]) AND ((l.status = 'open' AND NOT ${postponedSql("l.")}) OR ${adviceReopensSql("l.")}))
              OR (l.loop_type = 'commitment_owed_to_me' AND l.status = 'open')
              OR (l.loop_type IN ('commitment_owed_by_me', 'decision_pending') AND ${ended} AND l.closed_at >= $3::date))
-        AND ${readable("p")} AND ${ownSourceSql("l.source_id", reader, params)}${andSourceScope("l.source_id", actor.writeScope, params)}${loopFolderSql("l")}${andNotRepeatedSql("l", "p", actor.writeScope, params, actor.access.remote, (page) => ` AND ${readable(page)}`)}
+        AND ${readable("p")} AND ${ownSourceSql("l.source_id", reader, params)}${andSourceScope("l.source_id", actor.writeScope, params)}${loopFolderSql("l")}${andNotRepeatedSql("l", actor.writeScope, params, actor.access.remote, (page) => ` AND ${readable(page)}`)}
       ORDER BY l.last_activity_at DESC, l.id DESC
       LIMIT ${ROWS}`,
     params,
@@ -253,15 +253,32 @@ export async function chooseAdvice(engine: Engine, memberId: string | null, acto
     const event = (e: DayEvent) => `${e.allDay ? "all day" : localDateTime(new Date(e.at), tz).clock} ${flat(e.title).slice(0, 120)}${e.organizer ? `, by ${flat(e.organizer).slice(0, 80)}` : ""}`;
     const { language } = await advicePrefs(engine, recipient);
 
+    // Cleaned before they are measured: the fence cleans too, and what it puts in can be longer than what it takes out.
+    const clean = (line: string) => sanitizeForPrompt(line, Infinity).text;
+    const lines = {
+      today: today.map((e, i) => clean(`E${i + 1} ${event(e)}`)),
+      later: later.map(e => clean(`${e.day} ${event(e)}`)),
+      ended: ended.map(l => clean(`${l.ended}: ${flat(l.summary).slice(0, 120)}`)),
+      owed: owed.map(l => clean(lineOf(l, 0))),
+      mine: mine.map(l => clean(lineOf(l, memory.days.get(l.id) ?? 0))),
+    };
+    const listed = () => [
+      "Meetings of the day:", ...(today.length === 0 ? ["none"] : lines.today),
+      "", "Calendar after it:", ...(later.length === 0 ? ["nothing"] : lines.later),
+      "", "Ended lately, never bring up:", ...(ended.length === 0 ? ["nothing"] : lines.ended),
+      "", "What others promised them (only for a meeting):", ...(owed.length === 0 ? ["nothing"] : lines.owed),
+      "", "What they promised, have to decide or answer:", ...lines.mine,
+    ].join("\n");
+    // The fence cuts from the end, where the promises are: over the limit, whole lines of the least important part go first.
+    const tooLong = () => listed().length > LIST_CHARS || clean(listed()).length > LIST_CHARS;
+    for (const part of [lines.later, lines.ended, lines.owed, lines.mine]) while (part.length > 0 && tooLong()) part.pop();
+    // What was left out was not read: no advice may name it, and it does not count.
+    owed.length = lines.owed.length;
+    mine.length = lines.mine.length;
+
     const picked = await sonnet({
       system: PICK_SYSTEM, maxTokens: 2500,
-      user: `The day: ${weekday(day)}, ${day}. The person's time zone: ${tz}.\n${fenceAsData([
-        "Meetings of the day:", ...(today.length === 0 ? ["none"] : today.map((e, i) => `E${i + 1} ${event(e)}`)),
-        "", "Calendar after it:", ...(later.length === 0 ? ["nothing"] : later.map(e => `${e.day} ${event(e)}`)),
-        "", "Ended lately, never bring up:", ...(ended.length === 0 ? ["nothing"] : ended.map(l => `${l.ended}: ${flat(l.summary).slice(0, 120)}`)),
-        "", "What others promised them (only for a meeting):", ...(owed.length === 0 ? ["nothing"] : owed.map(l => lineOf(l, 0))),
-        "", "What they promised, have to decide or answer:", ...mine.map(l => lineOf(l, memory.days.get(l.id) ?? 0)),
-      ].join("\n"), { maxChars: LIST_CHARS })}`,
+      user: `The day: ${weekday(day)}, ${day}. The person's time zone: ${tz}.\n${fenceAsData(listed(), { maxChars: LIST_CHARS })}`,
     });
     const answer = readAnswer(picked.text);
     if (answer === null) return null;

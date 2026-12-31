@@ -6,8 +6,9 @@
  * say "off" while a digest is sent.
  */
 import type { Engine } from "../engine/interface.ts";
-import { envSwitches, readControlsFor, resolveControl, type DaemonControlRow } from "../daemons/controls.ts";
+import { DAEMON_LOCK_ID, envSwitches, readControlsFor, resolveControl, type DaemonControlRow } from "../daemons/controls.ts";
 import { nextFire, parseCron } from "../daemons/cron.ts";
+import { inspectLock, isLockHolderLive } from "../db-lock.ts";
 import { brainDailyCapUsd } from "../budget.ts";
 import { adviceFeatureOn, DIGEST_ADVICE_DAEMON, DIGEST_DAEMON, digestCron, digestFeatureOn, digestTimeZone, digestWanted, recipientKey } from "./daemon.ts";
 import { emailTransportConfigured } from "./email-transport.ts";
@@ -90,12 +91,14 @@ export async function digestState(
     `SELECT max(sent_at) AS at FROM digest_deliveries WHERE recipient = $1 AND state = 'sent'`, [recipientKey(memberId)]);
   const blocker = await digestBlocker(engine, memberId, env);
   const tz = digestTimeZone(env);
+  // Without a scheduler that answers, no time is promised.
+  const leader = blocker === null ? await inspectLock(engine, DAEMON_LOCK_ID) : null;
   return {
     on: blocker === null,
     blocker,
     to: await reach(engine, memberId, env),
     last_sent_at: iso(sent.rows[0]?.at),
-    next_at: blocker === null ? nextFire(parseCron(digestCron(env)), now, tz)?.at.toISOString() ?? null : null,
+    next_at: leader !== null && isLockHolderLive(leader, 5) ? nextFire(parseCron(digestCron(env)), now, tz)?.at.toISOString() ?? null : null,
   };
 }
 

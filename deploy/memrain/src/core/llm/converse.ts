@@ -24,7 +24,6 @@ import {
   chatTimeoutMs,
   generationFields,
   reasoningTimeoutMs,
-  withInflightCap,
 } from "./gateway.ts";
 import { trackedInvoke, type ReportedUsage } from "../budget.ts";
 
@@ -107,23 +106,22 @@ export async function converseTurn(input: ConverseTurnInput): Promise<ConverseTu
         input: JSON.stringify({ system: input.system, messages, tools }),
         maxOutputTokens: input.maxTokens,
       },
+      slot: true,
       ...(input.signal ? { signal: input.signal } : {}),
     },
     async (meter) => {
-      const resp = await withInflightCap(() =>
-        c.send(
-          new ConverseCommand({
-            modelId,
-            system: [{ text: input.system }],
-            messages,
-            ...(tools.length > 0 ? { toolConfig: { tools } } : {}),
-            ...generationFields(modelId, input.maxTokens, 0),
-          }),
-          {
-            requestTimeout: chatTimeoutMs(reasoningTimeoutMs(), input.maxTokens),
-            ...(input.signal ? { abortSignal: input.signal } : {}),
-          },
-        ),
+      const resp = await c.send(
+        new ConverseCommand({
+          modelId,
+          system: [{ text: input.system }],
+          messages,
+          ...(tools.length > 0 ? { toolConfig: { tools } } : {}),
+          ...generationFields(modelId, input.maxTokens, 0),
+        }),
+        {
+          requestTimeout: chatTimeoutMs(reasoningTimeoutMs(), input.maxTokens),
+          ...(input.signal ? { abortSignal: input.signal } : {}),
+        },
       );
       const usage: ReportedUsage = {
         inputTokens: resp.usage?.inputTokens ?? 0,
@@ -135,7 +133,7 @@ export async function converseTurn(input: ConverseTurnInput): Promise<ConverseTu
           ? { cacheWriteInputTokens: resp.usage.cacheWriteInputTokens }
           : {}),
       };
-      meter.report(usage);
+      meter.report(resp.usage);
       const message: Message = resp.output?.message ?? { role: "assistant", content: [] };
       return { message, stopReason: resp.stopReason ?? "end_turn", usage, modelId };
     },

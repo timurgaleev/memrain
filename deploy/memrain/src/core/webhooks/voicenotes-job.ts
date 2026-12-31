@@ -21,11 +21,18 @@
  * gets a short hash of the raw id appended. A slug is pinned to one recording
  * at most (unique in webhook_recordings), so two recordings never share a page.
  *
- * In what order: the page itself records the newest event applied to it
- * (`voicenotes_event_at` and `voicenotes_event_rank` in its compiled_truth),
- * written in the same transaction as the body. An event reads that marker and
- * the page version in one statement, is skipped when the marker is newer, and
- * otherwise writes with that version as `expected_version`, so a write lands
+ * What a person wrote: text below the transcript stays below the new one, and
+ * a transcript a person changed is left alone (addedText). Renaming the page
+ * moves its pin (pages.ts renamePage), so its updates follow it. A page a
+ * person deleted stays deleted: its events are held until it is restored.
+ *
+ * In what order: each write here records the event it applied
+ * (`voicenotes_event_at` and `voicenotes_event_rank` in the compiled_truth) in
+ * the same transaction as the body. The order is read from the newest version
+ * this webhook wrote, never from the live page, whose header anyone who may
+ * edit it can drop or change. An event reads that marker and the page version
+ * in one statement, is skipped when the marker is newer, and otherwise writes
+ * with that version as `expected_version`, so a write lands
  * only on the page it judged; a conflict re-reads. A write that fails leaves
  * the marker alone, so a failed newer event never blocks an older one, and
  * when it is retried it still wins by its time. Re-delivering the same event
@@ -42,10 +49,13 @@ import { VOICENOTES_WEBHOOK_JOB_KIND } from "../jobs/kinds.ts";
 import { UnrecoverableJobError } from "../jobs/types.ts";
 import { dispatchTool } from "../../mcp/dispatch.ts";
 import { runAsMember } from "../member-write-guard.ts";
+import { voiceImportVersionSql } from "../loops/conversations.ts";
 import { webhookTargetRefusal } from "./tokens.ts";
 import { createHash } from "node:crypto";
 import {
+  dateTextSql,
   frontmatterVoicenotesId,
+  voicenotesFirstSql,
   VOICENOTES_SLUG_PREFIX,
   VOICENOTES_TAGS,
   voicenotesSafeId,
@@ -175,7 +185,8 @@ async function slugFreeFor(storage: Storage, p: VoicenotesJobPayload, slug: stri
   );
   if (pinned.rows.length > 0) return false;
   const page = await engine.query<{ markdown_body: string; stored_id: string | null }>(
-    `SELECT markdown_body, compiled_truth->>'voicenotes_id' AS stored_id FROM pages WHERE slug = $1 AND source_id = $2 AND deleted_at IS NULL`,
+    // Deleted ones too: writing there would bring back another recording's page.
+    `SELECT markdown_body, compiled_truth->>'voicenotes_id' AS stored_id FROM pages WHERE slug = $1 AND source_id = $2`,
     [slug, p.source_id],
   );
   const row = page.rows[0];
@@ -187,15 +198,34 @@ function collisionSlug(p: VoicenotesJobPayload): string {
   return `${p.slug}-${createHash("sha256").update(p.recording_id, "utf8").digest("hex").slice(0, 8)}`;
 }
 
+/** Where the pinned page went when it was renamed before renames moved the pin: the page its old name leads to, live or deleted, when it is this recording's. */
+async function followRename(storage: Storage, p: VoicenotesJobPayload, pinned: string): Promise<string> {
+  const r = await storage.engine().query<{ slug: string; markdown_body: string; stored_id: string | null }>(
+    `SELECT p.slug, p.markdown_body, p.compiled_truth->>'voicenotes_id' AS stored_id
+       FROM slug_aliases a JOIN pages p ON p.slug = a.canonical_slug AND p.source_id = a.source_id
+      WHERE a.source_id = $1 AND a.alias_slug = $2 AND NOT EXISTS (SELECT 1 FROM pages live WHERE live.slug = $2 AND live.deleted_at IS NULL)`,
+    [p.source_id, pinned],
+  );
+  const to = r.rows[0];
+  if (to === undefined || !ownsPage(to, p.recording_id)) return pinned;
+  await storage.engine().query(
+    `UPDATE webhook_recordings SET slug = $1 WHERE integration = $2 AND source_id = $3 AND external_id = $4 AND slug = $5`,
+    [to.slug, INTEGRATION, p.source_id, p.recording_id, pinned],
+  );
+  return to.slug;
+}
+
 /** The page this recording lives on, by the order in the module docblock, pinned to it. */
 async function resolveSlug(storage: Storage, p: VoicenotesJobPayload): Promise<string> {
   const pinned = await pinnedSlug(storage, p);
-  if (pinned !== null) return pinned;
+  if (pinned !== null) return followRename(storage, p, pinned);
   const filed = await storage.engine().query<{ slug: string; markdown_body: string; stored_id: string | null }>(
-    `SELECT slug, markdown_body, compiled_truth->>'voicenotes_id' AS stored_id FROM pages
-      WHERE source_id = $1 AND deleted_at IS NULL AND slug LIKE 'voicenotes/%'
-        AND slug ~ ('^voicenotes/[0-9]{4}-[0-9]{2}-[0-9]{2}-' || $2 || '(-[0-9a-f]{8})?$')
-      ORDER BY created_at ASC, slug ASC`,
+    `WITH names AS (SELECT '^voicenotes/[0-9]{4}-[0-9]{2}-[0-9]{2}-' || $2 || '(-[0-9a-f]{8})?$' AS re)
+     SELECT slug, markdown_body, compiled_truth->>'voicenotes_id' AS stored_id FROM pages
+      WHERE source_id = $1 AND slug IN (
+        SELECT slug FROM pages, names WHERE source_id = $1 AND slug LIKE 'voicenotes/%' AND slug ~ re
+        UNION SELECT canonical_slug FROM slug_aliases, names WHERE source_id = $1 AND alias_slug LIKE 'voicenotes/%' AND alias_slug ~ re)
+      ORDER BY deleted_at IS NOT NULL, created_at ASC, slug ASC`,
     [p.source_id, p.id_key],
   );
   const candidates = [
@@ -217,17 +247,88 @@ async function resolveSlug(storage: Storage, p: VoicenotesJobPayload): Promise<s
   throw new Error("webhook_voicenotes: no_free_slug");
 }
 
-/** The page version and the newest event it holds, read in one statement so they agree. */
-async function pageState(storage: Storage, slug: string, sourceId: string): Promise<{ version: number; at: number | null; rank: number }> {
-  const r = await storage.engine().query<{ version: number; at: string | null; rank: string | null }>(
+interface LivePage {
+  title: string | null;
+  body: string;
+  truth: Record<string, unknown>;
+  /** When the recording was first seen: a time, or a day. */
+  first: string;
+  /** The body of the newest version VoiceNotes wrote, and how many characters at its end are a person's; null when none is proven its own. */
+  written: string | null;
+  added: number;
+}
+
+/** The page version, the newest event it holds and the page, read in one statement so they agree; `deleted`: a person deleted it. */
+async function pageState(storage: Storage, slug: string, p: VoicenotesJobPayload): Promise<{ version: number; at: number | null; rank: number; deleted: boolean; live: LivePage | null }> {
+  const importer = p.member_id === undefined ? voiceImportVersionSql("v", "$2") : `(v.written_by = '${VOICENOTES_WRITTEN_BY}' AND v.written_by_principal = 'member:' || $4)`;
+  const r = await storage.engine().query<Omit<LivePage, "body" | "truth"> & { version: number; deleted: boolean; body: string | null; truth: Record<string, unknown> | null; at: string | null; rank: string | null }>(
     `SELECT (SELECT COALESCE(MAX(version_n), 0)::int FROM page_versions WHERE slug = $1) AS version,
-            p.compiled_truth->>'voicenotes_event_at' AS at, p.compiled_truth->>'voicenotes_event_rank' AS rank
-       FROM (SELECT 1) one LEFT JOIN pages p ON p.slug = $1 AND p.source_id = $2 AND p.deleted_at IS NULL`,
-    [slug, sourceId],
+            o.truth->>'voicenotes_event_at' AS at, o.truth->>'voicenotes_event_rank' AS rank, p.deleted_at IS NOT NULL AS deleted,
+            p.title, p.markdown_body AS body, p.compiled_truth AS truth, COALESCE(${dateTextSql("o.truth->>'voicenotes_first_at'")}, ${voicenotesFirstSql("p")}) AS first,
+            o.body_snapshot AS written, COALESCE((o.truth->>'voicenotes_added_chars')::int, 0) AS added
+       FROM (SELECT $4::text) one LEFT JOIN pages p ON p.slug = $1 AND p.source_id = $2
+       LEFT JOIN LATERAL (
+         SELECT v.body_snapshot, v.compiled_truth_snapshot AS truth FROM page_versions v
+          WHERE v.slug = $1 AND v.source_id = $2 AND COALESCE(v.compiled_truth_snapshot->>'voicenotes_id', $3) = $3 AND ${importer}
+          ORDER BY v.version_n DESC LIMIT 1) o ON true`,
+    [slug, p.source_id, p.recording_id, p.member_id ?? null],
   );
-  const row = r.rows[0];
-  const at = row?.at ? Date.parse(row.at) : Number.NaN;
-  return { version: Number(row?.version ?? 0), at: Number.isNaN(at) ? null : at, rank: row?.rank === "1" ? 1 : 0 };
+  const row = r.rows[0]!;
+  const at = row.at ? Date.parse(row.at) : Number.NaN;
+  return {
+    version: Number(row.version), at: Number.isNaN(at) ? null : at, rank: row.rank === "1" ? 1 : 0, deleted: row.deleted,
+    live: row.body === null ? null : { title: row.title, body: row.body, truth: row.truth ?? {}, first: row.first, written: row.written, added: Number(row.added) },
+  };
+}
+
+/** VoiceNotes's own part of the version it wrote, without what a person had written below it. */
+const ownPart = (page: LivePage): string => page.written!.slice(0, page.written!.length - page.added).trimEnd();
+
+/**
+ * What a person wrote below the transcript: "" for nothing, null when the text
+ * is not VoiceNotes's with something below it, so a person changed the
+ * transcript itself or nothing proves who wrote it.
+ */
+function addedText(page: LivePage): string | null {
+  if (page.written === null) return null;
+  const own = ownPart(page);
+  if (!page.body.startsWith(own)) return null;
+  const rest = page.body.slice(own.length);
+  if (rest.trim() === "") return "";
+  return /^[^\S\n]*\n/.test(rest) ? rest : null;
+}
+
+const lines = (text: string): string[] => text.split("\n").map((l) => l.trim()).filter(Boolean);
+/** How many of the first lines a person added `text` ends in. */
+function sharedEnd(text: string, added: string): number {
+  const end = lines(text);
+  const first = lines(added);
+  for (let n = Math.min(end.length, first.length); n > 0; n--) if (first.slice(0, n).every((l, i) => l === end[end.length - n + i])) return n;
+  return 0;
+}
+
+/** The UTC day of a time or a day as Postgres or the event wrote it. */
+const utcDay = (at: string): string => (at.length === 10 ? at : new Date(at).toISOString().slice(0, 10));
+
+/** The page the event makes of the live one: the new transcript, with what a person added, renamed or put in its header kept. */
+function updated(p: VoicenotesJobPayload, page: LivePage, added: string): { title: string; markdown_body: string; compiled_truth: Record<string, unknown> } {
+  const own = ownPart(page);
+  const eventAt = new Date(p.event_at).toISOString();
+  // A page from before the first day was kept can hold a later one: compared by day, it is not older than its own event.
+  const first = page.first.slice(0, 10) <= eventAt.slice(0, 10) ? page.first : eventAt;
+  // The text it already holds keeps its date line: a change there alone would have the page read again.
+  const markdown = own === p.markdown.trimEnd() ? p.markdown : p.markdown.replace(/^---\ndate: \d{4}-\d{2}-\d{2}\n/, `---\ndate: ${utcDay(first)}\n`);
+  const { voicenotes_added_chars: _, tags, ...header } = page.truth;
+  return {
+    title: page.title !== null && page.title !== /^# (.*)$/m.exec(own)?.[1] ? page.title : p.title,
+    markdown_body: added === "" ? markdown : markdown.trimEnd() + added,
+    compiled_truth: {
+      ...header,
+      tags: [...new Set([...(Array.isArray(tags) ? tags : []), ...VOICENOTES_TAGS])],
+      voicenotes_first_at: first,
+      ...(added === "" ? {} : { voicenotes_added_chars: added.length }),
+    },
+  };
 }
 
 /** page_put refusals no retry changes. */
@@ -279,12 +380,24 @@ async function writeRecording(storage: Storage, p: VoicenotesJobPayload, auth: A
 
   for (let attempt = 1; attempt <= WRITE_ATTEMPTS; attempt++) {
     const slug = await resolveSlug(storage, p);
-    const state = await pageState(storage, slug, p.source_id);
+    const state = await pageState(storage, slug, p);
     const mine = Date.parse(p.event_at);
+    const held = async (held_reason: "page_deleted" | "authored_edit") => {
+      await logOutcome(storage, p, slug, `${p.event} -> ${slug} (held)`);
+      return { slug, event: p.event, outcome: "held", held_reason };
+    };
+    // Before anything else: what an old event says is no newer text the page misses, deleted or not.
     if (state.at !== null && (state.at > mine || (state.at === mine && state.rank > p.event_rank))) {
       await logOutcome(storage, p, slug, `${p.event} skipped: ${slug} already holds a newer event`);
       return { slug, skipped: "stale_event", event: p.event };
     }
+    if (state.deleted) return held("page_deleted");
+    const added = state.live === null ? "" : addedText(state.live);
+    // VoiceNotes now ends in what the person had written below: kept, it would stand there twice.
+    if (added === null || (state.live !== null && added !== "" && sharedEnd(p.markdown, added) > sharedEnd(ownPart(state.live), added))) return held("authored_edit");
+    const page = state.live === null
+      ? { type: "note", title: p.title, markdown_body: p.markdown, compiled_truth: { tags: [...VOICENOTES_TAGS], voicenotes_first_at: new Date(mine).toISOString() } }
+      : updated(p, state.live, added);
     signal?.throwIfAborted();
     const result = await dispatchTool(
       storage,
@@ -292,23 +405,23 @@ async function writeRecording(storage: Storage, p: VoicenotesJobPayload, auth: A
         name: "page_put",
         arguments: {
           slug,
-          type: "note",
-          title: p.title,
+          ...page,
           compiled_truth: {
-            tags: [...VOICENOTES_TAGS],
+            ...page.compiled_truth,
             voicenotes_id: p.recording_id,
             voicenotes_event_at: new Date(mine).toISOString(),
             voicenotes_event_rank: p.event_rank,
           },
-          markdown_body: p.markdown,
           written_by: VOICENOTES_WRITTEN_BY,
           expected_version: state.version,
         },
       },
       {
         isPublic: false,
-        authInfo: auth,
+        // Only this recording's page, which a rename may have taken out of voicenotes/.
+        authInfo: { ...auth, boundSlugPrefixes: [slug] },
         trustCeiling: "external",
+        wholeText: true,
         // The owner's own recordings feed his chronicle; a member's never do.
         ...(memberId !== null ? { memberPrincipal: `member:${memberId}` as const } : { ownerWebhook: true }),
       },
@@ -317,6 +430,8 @@ async function writeRecording(storage: Storage, p: VoicenotesJobPayload, auth: A
     if (result.isError) {
       const code = errorCode(text);
       if (code === "version_conflict") continue;
+      // The old name of a page renamed since it was read takes no write; the recording is looked up again.
+      if (code === "invalid_params" && (await resolveSlug(storage, p)) !== slug) continue;
       if (code !== null && TERMINAL_CODES.has(code)) {
         throw new UnrecoverableJobError(`refused: webhook_voicenotes: page_put ${code}`);
       }

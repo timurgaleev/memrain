@@ -303,6 +303,7 @@ describe("the accepted vocabulary is per command (CLI-4)", () => {
     expect(() =>
       parseArgs(["auth", "register-client", "cc", "--scopes", "read", "--source", "s"]),
     ).not.toThrow();
+    expect(() => parseArgs(["auth", "revoke", "laptop", "--id", "7"])).not.toThrow();
     expect(() => parseArgs(["auth", "test", "https://x", "--token", "t"])).not.toThrow();
   });
 

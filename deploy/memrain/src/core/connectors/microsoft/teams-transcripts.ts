@@ -120,8 +120,10 @@ const GRAPH_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 /** A turn longer than this starts a new line: the renderer keeps 4000 characters per line. */
 const MAX_TURN_CHARS = 3_000;
 const MAX_PARTICIPANTS = 200;
-/** A transcript may start this long before its occurrence's scheduled start (a meeting opened early). */
+/** A transcript may start this long before its occurrence's scheduled start (a meeting opened early), or after its end (one that ran over). */
 const OCCURRENCE_SLACK_MS = 15 * 60_000;
+/** An event listed without an end may have run this long. */
+const OPEN_END_MS = 4 * 3_600_000;
 const TEAMS_JOIN_RE = /^https:\/\/teams\.(?:microsoft|live)\.com\/(?:l\/meetup-join|meet)\//i;
 const CALENDAR_SELECT = "id,iCalUId,subject,start,end,isAllDay,isCancelled,isOnlineMeeting,onlineMeeting,organizer,attendees,type,seriesMasterId";
 
@@ -194,6 +196,8 @@ interface OnlineEvent {
   subject: string;
   start: number;
   end: number | null;
+  /** What Graph gives every copy of the event, on whichever calendar; each occurrence of a series has its own. */
+  uid: string | null;
   /** The event's own iCalUID, or null when it is an occurrence (its series' is looked up). */
   iCalUID: string | null;
   seriesMasterId: string | null;
@@ -221,6 +225,7 @@ function onlineEvent(ev: Json): OnlineEvent | null {
     subject: str(ev.subject) ?? "",
     start,
     end: Number.isFinite(end) ? end : null,
+    uid: str(ev.iCalUId) ?? str(ev.id),
     iCalUID: occurrence ? null : str(ev.iCalUId),
     seriesMasterId: occurrence ? str(ev.seriesMasterId) : null,
     people: people.filter((p): p is Person => p !== null),
@@ -598,9 +603,9 @@ class TranscriptsAdapter implements SyncAdapter {
 
   /**
    * The Teams meetings of every selected calendar that start in [from, to),
-   * by start; a meeting on two of them is listed once. A selected calendar
-   * that is gone (404) is the Outlook calendar adapter's to report, so the
-   * others are still read.
+   * by start; one event on two of them is listed once, two events that share
+   * a link and a start are both listed. A selected calendar that is gone (404)
+   * is the Outlook calendar adapter's to report, so the others are still read.
    */
   private async onlineEvents(client: ConnectorClient, from: number, to: number): Promise<OnlineEvent[] | { response: ConnectorResponse }> {
     const out: OnlineEvent[] = [];
@@ -612,7 +617,7 @@ class TranscriptsAdapter implements SyncAdapter {
         return listed;
       }
       for (const ev of listed) {
-        const key = `${ev.start}|${ev.joinUrl}`;
+        const key = `${ev.uid}|${ev.start}|${ev.end}|${ev.joinUrl}`;
         if (seen.has(key)) continue;
         seen.add(key);
         out.push(ev);
@@ -827,15 +832,37 @@ interface Transcript {
 }
 
 /**
- * The occurrence a transcript was made in: the latest one of `occurrences`
- * (sorted by start, never empty) that had begun, give or take
- * OCCURRENCE_SLACK_MS, when the transcript started; else the first.
+ * The occurrence a transcript was made in, of `occurrences` (sorted by start, never empty): the one that holds all of
+ * it, else the one that certainly shares the most time with it, else the one that ended shortly before it or began
+ * shortly after, else any of them. Where more than one fits, what they do not agree on is left out (unsureOccurrence):
+ * a page must not name a meeting or people on a guess.
  */
 function occurrenceOf(t: Transcript, occurrences: readonly OnlineEvent[]): OnlineEvent {
-  for (let i = occurrences.length - 1; i >= 0; i--) {
-    if (occurrences[i]!.start - OCCURRENCE_SLACK_MS <= t.created) return occurrences[i]!;
-  }
-  return occurrences[0]!;
+  // At least a millisecond long, so that one that ended as it started still lies in its meeting.
+  const length = Math.max(t.end - t.created, 1);
+  const shared = (ev: OnlineEvent, end: number) => Math.min(t.created + length, end) - Math.max(t.created, ev.start);
+  const sure = (ev: OnlineEvent) => (ev.end === null ? 0 : shared(ev, ev.end));
+  const most = Math.max(...occurrences.map(sure));
+  let fits = occurrences.filter((ev) => {
+    const may = shared(ev, ev.end ?? ev.start + OPEN_END_MS);
+    return most === length ? sure(ev) === length : may > 0 && may >= most;
+  });
+  if (fits.length === 0) fits = occurrences.filter((ev) => ev.start - OCCURRENCE_SLACK_MS <= t.created && t.created - (ev.end ?? ev.start) <= OCCURRENCE_SLACK_MS);
+  if (fits.length === 0) fits = [...occurrences];
+  return fits.length > 1 ? unsureOccurrence(t, fits) : fits[0]!;
+}
+
+/** A call at the transcript's own time with only what every one of `fits` says: a title, people or calendar page they differ on is nobody's. */
+function unsureOccurrence(t: Transcript, fits: readonly OnlineEvent[]): OnlineEvent {
+  const first = fits[0]!;
+  const agreed = (of: (ev: OnlineEvent) => string | null) => fits.every((ev) => of(ev) === of(first));
+  return {
+    ...first, start: t.created, end: t.end,
+    subject: agreed((ev) => ev.subject) ? first.subject : "",
+    people: agreed((ev) => ev.people.map((p) => p.email ?? "").sort().join(",")) ? first.people : [],
+    iCalUID: agreed((ev) => ev.iCalUID) ? first.iCalUID : null,
+    seriesMasterId: agreed((ev) => ev.seriesMasterId) ? first.seriesMasterId : null,
+  };
 }
 
 export function teamsTranscriptsAdapter(account: SyncAccount, opts: Partial<AdapterContext> = {}): SyncAdapter {

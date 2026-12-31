@@ -47,9 +47,11 @@ import {
   BudgetExhausted,
   BudgetTracker,
   chargeableUsage,
-  costUsd,
   isBudgetRefusal,
   isRolloverDailyCapRefusal,
+  jobSpendUsd,
+  reportedCostUsd,
+  runWithSpendTags,
   type ReportedUsage,
 } from "../budget.ts";
 import { resolveModel } from "../llm/resolve-model.ts";
@@ -364,7 +366,12 @@ async function holdClaim(opts: RunAgentOptions, progress: Record<string, unknown
   }
 }
 
-export async function runAgent(opts: RunAgentOptions): Promise<AgentRunResult> {
+/** Run the agent loop with every paid call inside booked to its job, whoever started it: a resumed run finds its earlier cost by that id. */
+export function runAgent(opts: RunAgentOptions): Promise<AgentRunResult> {
+  return runWithSpendTags({ jobId: opts.job.id }, () => runLoop(opts));
+}
+
+async function runLoop(opts: RunAgentOptions): Promise<AgentRunResult> {
   const { storage, job } = opts;
   const converse = opts.converse ?? converseTurn;
   const maxTurns = opts.maxTurns ?? DEFAULT_AGENT_MAX_TURNS;
@@ -372,7 +379,9 @@ export async function runAgent(opts: RunAgentOptions): Promise<AgentRunResult> {
   const modelId = resolveModel("reasoning", opts.modelId);
   const tools = agentToolSpecs(opts.tools);
   const system = opts.tools ? agentSystemPreamble(opts.tools) : AGENT_SYSTEM_PREAMBLE;
-  const budget = new BudgetTracker(opts.maxUsd, AGENT_SPEND_OP, job.costUsd);
+  // The ledger knows attempts the job's own row does not: one cut off before `recordUsage`.
+  const budget = new BudgetTracker(opts.maxUsd, AGENT_SPEND_OP,
+    Math.max(job.costUsd, await jobSpendUsd(storage.engine(), job.id, AGENT_SPEND_OP)));
 
   let rows = await listMessages(storage, job.id);
   if (rows.length === 0) {
@@ -431,7 +440,7 @@ export async function runAgent(opts: RunAgentOptions): Promise<AgentRunResult> {
 
     let reply;
     try {
-      reply = await budget.track(() => converse({
+      reply = await budget.track(hold, () => converse({
         system,
         messages: rows.map(asMessage),
         tools,
@@ -463,7 +472,7 @@ export async function runAgent(opts: RunAgentOptions): Promise<AgentRunResult> {
       tokensInput: reply.usage.inputTokens,
       tokensOutput: reply.usage.outputTokens,
       tokensCacheRead: reply.usage.cacheReadInputTokens ?? 0,
-      costUsd: costUsd(reply.modelId, charged),
+      costUsd: reportedCostUsd(reply.modelId, reply.usage),
     });
     await holdClaim(opts, {
       turns: assistantTurns + 1,

@@ -63,15 +63,12 @@ export async function handleShareCreate(req: Request, url: URL, storage: Storage
   const badPassword = json({ error: "invalid_params", message: `Choose a password of ${SHARE_PASSWORD_MIN} to ${SHARE_PASSWORD_MAX} characters.` }, 400);
   if (typeof password !== "string") return badPassword;
   const r = await createShare(engine, owner, Number(id), password);
-  if (r.ok) return json({ url: `/s/${r.token}`, expires_at: r.expiresAt.toISOString() });
+  if (r.ok) return json({ url: `/s/${r.token}`, expires_at: r.expiresAt.toISOString(), id: r.id });
   if (r.error === "not_found") return json({ error: "not_found", message: "That answer does not exist." }, 404);
   if (r.error === "not_shareable") return json({ error: "not_shareable", message: "Only a finished answer can be shared." }, 409);
   if (r.error === "not_team_readable") {
-    return json({
-      error: "not_team_readable",
-      message: `This answer cites what not every member of this brain can read (${r.slugs.join(", ")}), so it cannot be shared by link.`,
-      slugs: r.slugs,
-    }, 409);
+    // Without a count or names: a page a rule covers and an answer kept without its sources both end here.
+    return json({ error: "not_team_readable", message: "Memrain can't verify that this answer can be shared: it may use pages a rule closes to others. Ask again using other pages, or change the rule on Rules." }, 409);
   }
   return badPassword;
 }

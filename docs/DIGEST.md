@@ -7,7 +7,9 @@ it gets a short "Nothing waits for you today". It goes out at the digest time
 
 The message is short on purpose: the first line says how many things wait for
 you, then come at most seven items, things to do before the calendar. The rest
-is counted as "and N more" and stays in the list in Memrain.
+is counted as "and N more" and stays in the list in Memrain. A promise that
+names no person and no date is not listed; the digest says how many of those are
+open and links to the list.
 
 **Today's priorities.** With **Features → Today's priorities** on, an AI model
 picks at most three things that matter most that day, an hour before the
@@ -72,7 +74,9 @@ goes:
 ## Acting on an item
 
 - **Telegram**: each item has **Done**, **No need** and **Later** buttons, with
-  **Undo** after a press. Later hides an item for a week. You can also answer in
+  **Undo** after a press, which takes back that answer and no later one. Later
+  hides an item for a week; an item already put off
+  keeps its date, and the bot names it. You can also answer in
   your own words: "2 and 3 are done", "put 2 off for two weeks", "back to this
   on Monday", "keep 4".
 - **Slack, Teams, Google Chat and email**: each item links to its page in

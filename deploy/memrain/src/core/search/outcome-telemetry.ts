@@ -17,7 +17,7 @@
  * error messages never enter this module or the rows it writes.
  */
 import { isStatementTimeoutError } from "../retry.ts";
-import { DEGRADED_REASONS, type DegradedReason } from "./search-meta.ts";
+import { DEGRADED_REASONS, SPEND_REASONS, type DegradedReason } from "./search-meta.ts";
 
 export const SEARCH_OUTCOME_TELEMETRY_MODE = "search_outcome";
 
@@ -47,11 +47,12 @@ const RUNTIME_DEGRADED: ReadonlySet<DegradedReason> = new Set([
   "keyword_arm_failed",
   "keyword_candidates_incomplete",
   "title_arm_failed",
+  ...SPEND_REASONS,
   "vector_candidates_incomplete",
 ]);
 
 /** An optional stage failed open; the retrieval arms still answered in full. */
-const RECOVERED_STAGES: ReadonlySet<DegradedReason> = new Set(["expansion_failed", "rerank_skipped"]);
+const RECOVERED_STAGES: ReadonlySet<DegradedReason> = new Set(["expansion_failed", "rerank_skipped", "paid_step_skipped"]);
 
 export interface SearchOutcomeRecord {
   outcome: SearchOutcomeKind;
@@ -94,7 +95,9 @@ export interface ClassifySearchOutcomeInput {
 
 export function classifySearchOutcome(input: ClassifySearchOutcomeInput): SearchOutcomeKind {
   if (input.hardError) return "failed";
-  if (input.degraded.some((r) => RUNTIME_DEGRADED.has(r))) return "partial_degraded";
+  // A refusal after the retrieval arms answered cost an optional stage, not an arm.
+  const optional: readonly DegradedReason[] = input.degraded.includes("paid_step_skipped") ? SPEND_REASONS : [];
+  if (input.degraded.some((r) => RUNTIME_DEGRADED.has(r) && !optional.includes(r))) return "partial_degraded";
   const stageFailed = input.degraded.some((r) => RECOVERED_STAGES.has(r));
   // Nothing found after a stage failed open: the lost stage may have held the match.
   if (input.resultsCount <= 0) return stageFailed ? "partial_degraded" : "empty_legitimate";

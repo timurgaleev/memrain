@@ -63,13 +63,18 @@ saved as a note.
   swaps its buttons for **Undo**. A reply to the digest, or a plain message within a day of it,
   such as "I don't need to answer these emails" or "2 and 3 are done",
   closes the items it names (or all of them), and the bot lists what changed
-  with an **Undo** button. Later hides an item for 7 days; a reply such as
+  with an **Undo** button. Later hides an item for 7 days (one already put off keeps
+  its date, and the bot names it); a reply such as
   "put 2 off for two weeks" or "back to this on Monday" hides it until that day
   (a year at most; with no day named, 7 days), and "keep 4" leaves it on the
   list. Every action is checked on the server: the chat
   still linked and confirmed, the item listed in that digest in that chat,
   the loop still open and in your own sources, under the folder rules. A
-  button carries one id and nothing else is taken from it. No need
+  button carries one id (an **Undo** also the time of the answer it takes back)
+  and nothing else is taken from it. An item answered again since then stays as
+  it is, and the digest shows how it stands. An **Undo** from before the update
+  that added that time changes nothing: the bot says to bring the item back from
+  **What Memrain set aside**. No need
   closes the loop as dropped with `closed_by` `owner_not_needed`, Done as
   done with `owner_done`; both show in `loops_list` and in **What Memrain
   set aside** (admin panel: **System → Problems**), and reopen with **Undo**,

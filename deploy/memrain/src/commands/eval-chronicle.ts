@@ -46,7 +46,7 @@ export async function runEvalChronicle(args: string[]): Promise<number> {
         }
       }
       return result.score === 1 ? 0 : 1;
-    });
+    }, { scratch: true });
   } finally {
     // Outside withStorage so the scratch directory goes even when the database
     // never opened — it is this command's, not the engine's.

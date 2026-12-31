@@ -76,10 +76,13 @@ export class Storage {
    * core/settings-boot.ts). `freshInstallDefaults` (serve and init only)
    * writes the new-install settings when the migrations found an empty
    * database (core/fresh-install.ts), before the overlay reads them.
+   * `scratch`: a throwaway database of an eval or bench. What the run spends
+   * still counts in the real brain, so it never becomes the spend ledger.
    */
   async init(opts: {
     beforeOverlay?: (engine: Engine) => Promise<{ rows?: readonly { key: string; value: string }[] }>;
     freshInstallDefaults?: boolean;
+    scratch?: boolean;
   } = {}): Promise<MigrationResult> {
     assertNotWrapped();
     // Behind a transaction pooler migrations go over the direct URL; without
@@ -101,7 +104,7 @@ export class Storage {
       if (set.settings.length + set.daemons.length > 0) {
         console.log(`[memrain] new install: turned on ${[...set.settings, ...set.daemons].join(", ")} (see All settings, Change history in the admin panel)`);
       }
-    } else if (result.fresh) {
+    } else if (result.fresh && !opts.scratch) {
       console.error("[memrain] new database set up by a command other than serve or init: the new-install defaults were not written");
     }
     // DB-plane knob overlay (`memrain config set`, migration 088): stored
@@ -117,7 +120,7 @@ export class Storage {
     // then drops it — the accounting would be a silent no-op on the live host,
     // which is the exact shape of defect the ledger exists to end. Same lazy
     // wiring the search telemetry writer uses.
-    setSpendLedgerEngine(this._engine);
+    if (!opts.scratch) setSpendLedgerEngine(this._engine);
     return result;
   }
 
@@ -200,4 +203,10 @@ function isEngine(x: unknown): x is Engine {
     "ready" in x &&
     "transaction" in x
   );
+}
+
+/** A storage whose writers join the open transaction `tx`, so several pages commit together or not at all. */
+export function storageWithin(tx: Engine): Storage {
+  const joined: Engine = Object.create(tx, { transaction: { value: <T>(fn: (e: Engine) => Promise<T>): Promise<T> => fn(joined) } });
+  return new Storage(joined);
 }

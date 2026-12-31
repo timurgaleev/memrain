@@ -7,6 +7,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { skillify, validateSkill } from "../core/skillify.ts";
+import { withSpendLedger } from "./with-storage.ts";
 
 export interface SkillifyCmdOptions {
   prompt: string;
@@ -36,7 +37,8 @@ export async function runSkillify(opts: SkillifyCmdOptions): Promise<void> {
   }
   const skillifyOpts: Parameters<typeof skillify>[1] = {};
   if (opts.slug) skillifyOpts.slug = opts.slug;
-  const result = await skillify(opts.prompt, skillifyOpts);
+  // The draft is a paid call: it counts against the daily limit of the brain this machine is set up for.
+  const result = await withSpendLedger(() => skillify(opts.prompt, skillifyOpts));
 
   if (opts.dryRun) {
     console.log(result.markdown);

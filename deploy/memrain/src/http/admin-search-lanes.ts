@@ -2,15 +2,18 @@
  * Two admin cards behind handleAdminApi's admin session, same-origin check
  * and cooldown: search result ranking (the rerank choice) and the Bedrock
  * batch lane. Both change their settings through the Settings save path
- * (POST /admin/api/settings, with its step-up); these routes only read and test.
+ * (POST /admin/api/settings, with its step-up); these routes read, test and close a batch whose answers never came.
  *
  *   GET  /admin/api/rerank        the two settings, the running choice, and the price and
  *                                 region of each choice
  *   POST /admin/api/rerank/test   {choice: "haiku"|"bedrock"}: one real rerank call (booked like
  *                                 any rerank), ok or the exact problem; one test per 3 seconds
  *   GET  /admin/api/batch-lane    the lane's settings, whether its role and bucket are set, the
- *                                 smallest batch and what it may cost, and every reason it
- *                                 cannot send one now
+ *                                 smallest batch and what it may cost, every reason it
+ *                                 cannot send one now, and batches whose answers are missing
+ *   POST /admin/api/batch-lane/resend  {id}: look for such a batch's answers once more and collect
+ *                                 them ({collected: true}), or give up on it: its requests go out
+ *                                 again on a later run
  */
 import type { Engine } from "../core/engine/interface.ts";
 import { settingViews } from "../core/settings-effective.ts";
@@ -18,10 +21,11 @@ import { probeRerank, rerankCostPer1000, type ProbeOptions, type RerankChoice } 
 import { bedrockRerankModel, bedrockRerankRegion, rerankProvider } from "../core/search/bedrock-rerank.ts";
 import { resolveModel } from "../core/llm/resolve-model.ts";
 import { awsRegion } from "../core/llm/gateway.ts";
-import { BATCH_RATE, brainDailyCapUsd, configuredCycleDailyCapUsd, costUsd, priceFor, spendPathCapKey } from "../core/budget.ts";
+import { BATCH_RATE, brainDailyCapUsd, configuredCycleDailyCapUsd, maxCostUsd, priceFor, spendPathCapKey } from "../core/budget.ts";
 import { resolveFactsModel } from "../core/llm/sonnet.ts";
 import { DEFAULT_EXTRACTION_MAX_TOKENS, EXTRACT_WINDOW_CHARS, EXTRACTOR_SYSTEM } from "../core/facts-extract.ts";
 import { BACKFILL_SPEND_PATH, backfillEnabled } from "../core/cycle/conversation-facts-backfill.ts";
+import type { BatchTransport } from "../core/llm/batch/aws.ts";
 import {
   BATCH_MIN_RECORDS,
   BEDROCK_BATCH_BUCKET_ENV,
@@ -30,18 +34,23 @@ import {
   BEDROCK_BATCH_ROLE_ENV,
   batchLaneConfig,
   batchLaneRequested,
+  giveUpOnOutput,
+  missingOutputs,
   openBatchJobs,
+  waitingBatchRequests,
 } from "../core/llm/batch/lane.ts";
 
 export interface AdminSearchLanesDeps {
   /** Test seams: stub Bedrock clients for the rerank test. */
   probe?: ProbeOptions;
+  /** Test seam: the storage a lost batch output is looked for in. */
+  batchTransport?: BatchTransport;
 }
 
 const json = (body: unknown, status = 200) => Response.json(body, { status, headers: { "cache-control": "no-store" } });
 
 export function isAdminSearchLanesPath(p: string): boolean {
-  return p === "/admin/api/rerank" || p === "/admin/api/rerank/test" || p === "/admin/api/batch-lane";
+  return p === "/admin/api/rerank" || p === "/admin/api/rerank/test" || p === "/admin/api/batch-lane" || p === "/admin/api/batch-lane/resend";
 }
 
 const flagOn = (v: string | undefined) => ["1", "true", "on", "yes"].includes((v ?? "").trim().toLowerCase());
@@ -92,9 +101,10 @@ async function batchOverview(engine: Engine): Promise<Response> {
   const { views, database } = await settingViews(engine, keys);
   const model = resolveFactsModel(undefined, "facts_extract");
   const priced = priceFor(model) !== null;
-  // The most one request may be held at (lane.ts worstUsd): its prompt bytes as tokens, plus the answer cap.
+  // An example, not a maximum: what a full window of plain English is held at (lane.ts worstUsd). The hold
+  // counts bytes, and other alphabets take two or three for each character.
   const prompt = Buffer.byteLength(EXTRACTOR_SYSTEM, "utf8") + EXTRACT_WINDOW_CHARS + 64;
-  const perRequest = costUsd(model, { inputTokens: prompt, outputTokens: DEFAULT_EXTRACTION_MAX_TOKENS }, prompt) * BATCH_RATE;
+  const perRequest = maxCostUsd(model, { inputTokens: prompt, outputTokens: DEFAULT_EXTRACTION_MAX_TOKENS }) * BATCH_RATE;
   const minBatchUsd = perRequest * BATCH_MIN_RECORDS;
   const cfg = batchLaneConfig(env);
   const field = (k: string, re: RegExp): "set" | "unset" | "invalid" => {
@@ -112,15 +122,15 @@ async function batchOverview(engine: Engine): Promise<Response> {
   if (!priced) blockers.push({ code: "no_price", text: `The facts model (${model}) has no price, so a batch cannot be held against your spending limits.` });
   const caps: Array<[number | null, string]> = [
     [usdCap(env.MEMRAIN_FACTS_BACKFILL_BUDGET_USD) ?? 1, "One fact-extraction run may spend"],
-    [configuredCycleDailyCapUsd(env), "The background cycle may spend per day"],
+    [configuredCycleDailyCapUsd(env), "The regular upkeep may spend per day"],
     [usdCap(env[spendPathCapKey(BACKFILL_SPEND_PATH)]), "Fact extraction from older pages may spend per day"],
-    [brainDailyCapUsd(env), "The whole brain may spend per day"],
+    [brainDailyCapUsd(env), "Memrain's daily limit is"],
   ];
   const tooSmall = priced ? caps.filter(([cap]) => cap !== null && cap < minBatchUsd) : [];
   for (const [cap, what] of tooSmall) {
     blockers.push({
       code: "cap_too_small",
-      text: `${what} ${money(cap!)}, but the smallest batch (${BATCH_MIN_RECORDS} pages) is held at up to ${money(minBatchUsd)} at once. Raise that limit to at least ${money(Math.ceil(minBatchUsd * 100) / 100)}, or the pages go the normal way at the full price.`,
+      text: `${what} ${money(cap!)}, but the smallest batch (${BATCH_MIN_RECORDS} requests) can set aside about ${money(minBatchUsd)} at once. Raise that limit to at least ${money(Math.ceil(minBatchUsd * 100) / 100)}, more for text that is not in English, or the requests go the normal way at the full price.`,
     });
   }
   return json({
@@ -134,14 +144,31 @@ async function batchOverview(engine: Engine): Promise<Response> {
     min_records: BATCH_MIN_RECORDS,
     min_batch_usd: priced ? minBatchUsd : null,
     open_jobs: await openBatchJobs(engine, BACKFILL_SPEND_PATH).catch(() => 0),
+    waiting: await waitingBatchRequests(engine, BACKFILL_SPEND_PATH).catch(() => ({ requests: 0, usd: 0 })),
+    missing: await missingOutputs(engine, BACKFILL_SPEND_PATH).catch(() => []),
     blockers,
   });
+}
+
+async function resendBatch(req: Request, engine: Engine, deps: AdminSearchLanesDeps): Promise<Response> {
+  const body = await req.json().catch(() => null) as { id?: unknown } | null;
+  if (typeof body?.id !== "string" || !/^\d{1,18}$/.test(body.id)) return json({ error: "bad_request", message: "id must name a batch" }, 400);
+  let end: Awaited<ReturnType<typeof giveUpOnOutput>>;
+  try {
+    end = await giveUpOnOutput(engine, BACKFILL_SPEND_PATH, body.id, deps.batchTransport);
+  } catch (err) {
+    console.warn(`[memrain] batch ${body.id}: looking for its answers failed: ${err instanceof Error ? err.message : String(err)}`);
+    return json({ error: "unavailable", message: "Memrain could not look for the answers, so nothing was changed. Check the storage bucket, then try again." }, 503);
+  }
+  if (end === null) return json({ error: "conflict", message: "This batch is not waiting any more. Reload the page." }, 409);
+  return json({ ok: true, collected: end === "collected" });
 }
 
 export async function handleAdminSearchLanes(req: Request, url: URL, engine: Engine, deps: AdminSearchLanesDeps = {}): Promise<Response | null> {
   const p = url.pathname;
   if (!isAdminSearchLanesPath(p)) return null;
   if (p === "/admin/api/rerank/test") return req.method === "POST" ? rerankTest(req, deps) : json({ error: "method_not_allowed" }, 405);
+  if (p === "/admin/api/batch-lane/resend") return req.method === "POST" ? resendBatch(req, engine, deps) : json({ error: "method_not_allowed" }, 405);
   if (req.method !== "GET") return json({ error: "method_not_allowed" }, 405);
   return p === "/admin/api/rerank" ? rerankOverview(engine) : batchOverview(engine);
 }

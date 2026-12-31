@@ -96,6 +96,13 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(await tierOf(slug)).toBe("external");
   });
 
+  // A question in a non-Latin script has no words for a page name, so every one of them starts from the same name.
+  it("a tenth answer of the day with the same name is still saved", async () => {
+    const slugs: string[] = [];
+    for (let i = 1; i <= 11; i++) slugs.push(await savedAnswer(`τι είναι αυτό; ${"α".repeat(i)}`, `Answer ${i}.`, []));
+    expect(new Set(slugs).size).toBe(11);
+  });
+
   it("a save retried after the page was written but not recorded reuses that page", async () => {
     const engine = storage.engine();
     const thread = await createChatThread(engine, owner, "retry question");

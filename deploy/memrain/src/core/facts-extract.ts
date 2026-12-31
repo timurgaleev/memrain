@@ -1108,7 +1108,7 @@ function budgetedSlotTagger(budget: BudgetTracker, modelId: string, sonnetFn?: S
     if (hold === null) return null;
     let result: SlotTagResult;
     try {
-      result = await budget.track(() => tagSlots(fn, candidates));
+      result = await budget.track(hold, () => tagSlots(fn, candidates));
     } catch (e) {
       budget.release(hold);
       console.error(`[facts-extract] slot tagging failed, facts kept without slots: ${errorClass(e)}`);
@@ -1606,7 +1606,7 @@ async function extractFactsForPageRun(
     if (hold === null) return "refused";
     let result: ExtractTurnResult;
     try {
-      result = await budget.track(() => extractFactsFromTurn(text, {
+      result = await budget.track(hold, () => extractFactsFromTurn(text, {
         ...(opts.sonnetFn ? { sonnetFn: opts.sonnetFn } : {}),
         modelId,
         observationDate,
@@ -1935,7 +1935,7 @@ async function extractFactsOnDemandRun(
   }
   let result: ExtractTurnResult;
   try {
-    result = await budget.track(() => extractFactsFromTurn(text, {
+    result = await budget.track(hold, () => extractFactsFromTurn(text, {
       ...(opts.sonnetFn ? { sonnetFn: opts.sonnetFn } : {}),
       ...(opts.entityHints ? { entityHints: opts.entityHints } : {}),
       modelId,
@@ -1943,7 +1943,8 @@ async function extractFactsOnDemandRun(
     }));
   } catch {
     budget.release(hold);
-    return { enabled: true, facts: [], modelId: null, spentUsd: 0, skipped: "model_error" };
+    // The first answer may have been paid for before its retry failed.
+    return { enabled: true, facts: [], modelId: null, spentUsd: Number(budget.totalSpent().toFixed(6)), skipped: "model_error" };
   }
   try {
     budget.settle(hold, result.modelId, result.usage);
@@ -1981,6 +1982,8 @@ async function extractFactsOnDemandRun(
     out.written = w.written;
     out.write_skipped = w.skipped;
     out.fact_ids = w.fact_ids;
+    // Tagging their slots may have cost more.
+    out.spentUsd = Number(budget.totalSpent().toFixed(6));
   }
   return out;
 }

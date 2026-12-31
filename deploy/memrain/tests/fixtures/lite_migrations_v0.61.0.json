@@ -153,9 +153,12 @@
     "migrations-down/275_shared_connector_accounts.down.sql": "878cb4b09bb7945af5d1837356bb2ee159955f3c30e7801457a2d62ca657bc3d",
     "migrations-down/276_access_token_display_name.down.sql": "bc123cc6966a1d30aea69bd5de31e0ffcbde85d96dc080506bc71d8d23d5420d",
     "migrations-down/277_pages_live_deleted_indexes.down.sql": "c9dc4964137f83a9b896fa9be377bb7fbaba79ab34400181a81d660db0529c1f",
-    "migrations-down/278_telegram_reading_choice.down.sql": "bd4729f68996c3bcf4a221eb166777650f862390b8ce9650d2c0a856202fb90a",
-    "migrations-down/279_fireflies_reading_choice.down.sql": "3dd8d089fc907691b37595a0f97d7d56873d013d85cd7c63eceb3ef7e946f28b",
+    "migrations-down/278_telegram_reading_choice.down.sql": "f1ff0914230c4d3df2761b5c65e175e9c5915a55cb2d6c265424f9a416b6a5a8",
+    "migrations-down/279_fireflies_reading_choice.down.sql": "1b38c526135bd6490dfc919e192a10d7f864912dcbf547d7b6c9677b303c9e80",
     "migrations-down/280_webhook_link_copy.down.sql": "f92cff2857a098a7c940afb7e028de16c36122f31fe59843b5be1bff2a39c97a",
+    "migrations-down/281_folder_stopped_alert.down.sql": "e695472efe583045922d78f3d9904ae91d96f89bfa1d3f08e5608e97211ea24b",
+    "migrations-down/283_batch_job_price.down.sql": "7370fb071b8fb67cb393eb084334e36daac4b8c8dc6618d8dc19ef0383e83b54",
+    "migrations-down/284_capture_order.down.sql": "2de4aceeca4bfda1b31bd4dabdeec020db82bb144c6d9416c49cf87c5098b107",
     "migrations/001_initial.sql": "610bb290437c2d8b97087bdebe4b64671366fa156f4cdc1ec5f990ec6b0adda0",
     "migrations/002_entities.sql": "edf63a3cdaae551203ae0dd80112be404eb629e0c67a12c2f48f5c1a082aaab5",
     "migrations/003_cycle_snapshots.sql": "6705ff58a7a2bcc28f39ff20608cb2bad5a92ef20e69d205f395da4b34c67e98",
@@ -429,6 +432,9 @@
     "migrations/277_pages_live_deleted_indexes.sql": "0035422abec0a8afd71e00b008d32da2f067d1c7c00a04b753030c9761155d4e",
     "migrations/278_telegram_reading_choice.sql": "74f646a5aa7baaeb3a0d3d1d10721b1d8e57abe1f3ff67317e7d2044cc11efc9",
     "migrations/279_fireflies_reading_choice.sql": "d870c957baf41fbc25fdd839f111fc9af44e48b5a7d5c4d07ebb84c277d68d5d",
-    "migrations/280_webhook_link_copy.sql": "eb8cec1335a2974dffc42fb082b480d8a00f6af8005e8ff79f71a86b6062da5c"
+    "migrations/280_webhook_link_copy.sql": "eb8cec1335a2974dffc42fb082b480d8a00f6af8005e8ff79f71a86b6062da5c",
+    "migrations/281_folder_stopped_alert.sql": "4e2ee4ad6b4905d699f26b54d08ecaea501eb65795412b161acfa03b1c5d64a1",
+    "migrations/283_batch_job_price.sql": "52a6083c1c50a298008ae0233bd7b29faca1a04150b761fe2bbb88598bde36db",
+    "migrations/284_capture_order.sql": "9ade365e32b0b54ce62500c3fa1fb7758325bb57910afaaca731099e06c649cd"
   }
 }

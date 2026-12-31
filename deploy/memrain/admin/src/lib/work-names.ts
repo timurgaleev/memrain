@@ -113,6 +113,7 @@ export const jobErrorText = (code: string) => JOB_ERRORS[code] ?? `It failed (${
 
 const OUTCOMES: Record<string, string> = {
   ok: "Worked", error: "Failed", halted: "Stopped, the provider was down", refused: "Refused by a limit",
+  rejected: "Turned away by the provider, not charged",
 };
 export const outcomeName = (id: string) => OUTCOMES[id] ?? workName(id);
 

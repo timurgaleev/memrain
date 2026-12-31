@@ -355,6 +355,51 @@ export function runtimeOverlayState(engine: Engine): OverlayState {
   return overlayStates.get(engine) ?? "not_loaded";
 }
 
+/** Knobs whose only stored rows failed their own rule, so the overlay left them out. */
+const skippedKnobs = new WeakMap<Engine, ReadonlySet<string>>();
+
+/** The stored values each engine's own overlay resolved: the environment may still hold another database's. */
+const boundKnobs = new WeakMap<Engine, ReadonlyMap<string, string>>();
+
+/**
+ * What `key` is for `engine` as its start resolved it, without a query: the
+ * real environment (a value an overlay projected is not one; blank means none),
+ * else the row this engine's overlay chose, else null. Undefined when only a
+ * read of the rows can say (`storedKnobs`): no overlay ran, or it left the row out.
+ */
+export function settledKnob(engine: Engine, key: string): string | null | undefined {
+  const canon = canonicalKey(key);
+  const real = [canon, legacyKey(canon)].filter((name) => process.env[name] !== undefined && !isOverlayProjected(name));
+  if (real.length > 0) return real.map((name) => process.env[name]!).find((v) => v.trim()) ?? null;
+  if (runtimeOverlayState(engine) !== "ready" || skippedKnobs.get(engine)?.has(canon)) return undefined;
+  return boundKnobs.get(engine)?.get(canon) ?? null;
+}
+
+/**
+ * The stored rows of `keys`, chosen as the overlay chooses them: the first one
+ * that passes its setting's rule, `MEMRAIN_` before `MEMEX_`. Null when none is
+ * stored (or only blank ones); throws when every one that is stored is invalid.
+ */
+export async function storedKnobs(engine: Engine, keys: readonly string[]): Promise<Map<string, string | null>> {
+  const { settingDef } = await import("./settings-registry.ts");
+  // scope: operator-only brain-wide settings, no page or fact
+  const r = await engine.query<{ key: string; value: string }>(
+    `SELECT key, value FROM runtime_config WHERE key = ANY($1::text[])`,
+    [keys.flatMap((key) => [canonicalKey(key), legacyKey(key)])],
+  );
+  const out = new Map<string, string | null>();
+  for (const key of keys) {
+    const canon = canonicalKey(key);
+    const stored = [canon, legacyKey(canon)]
+      .flatMap((name) => r.rows.filter((row) => row.key === name && row.value.trim()))
+      .map((row) => ({ ...row, problem: settingDef(canon)?.validate(row.value) ?? null }));
+    const winner = stored.find((row) => row.problem === null);
+    if (!winner && stored[0]) throw new Error(`the stored ${stored[0].key} ${stored[0].problem}`);
+    out.set(key, winner?.value ?? null);
+  }
+  return out;
+}
+
 const loggedInvalid = new Set<string>();
 
 export async function applyRuntimeEnvOverlay(
@@ -375,12 +420,14 @@ export async function applyRuntimeEnvOverlay(
     const { settingDef } = await import("./settings-registry.ts");
     // Rows come MEMRAIN_ first, so the first valid row per knob is the winner.
     const winners = new Map<string, { key: string; value: string }>();
+    const skipped = new Set<string>();
     for (const row of rows) {
       if (!isRuntimeConfigKey(row.key)) continue;
       const problem = settingDef(canonicalKey(row.key))?.validate(row.value) ?? null;
       if (problem !== null) {
         if (!loggedInvalid.has(row.key)) console.error(`[memrain] runtime_config ${row.key} skipped: ${problem}`);
         loggedInvalid.add(row.key);
+        skipped.add(canonicalKey(row.key));
         continue;
       }
       const canon = canonicalKey(row.key);
@@ -407,6 +454,8 @@ export async function applyRuntimeEnvOverlay(
       projected.set(legacy, row.value);
       applied.push(row.key);
     }
+    skippedKnobs.set(engine, new Set([...skipped].filter((key) => !winners.has(key))));
+    boundKnobs.set(engine, new Map([...winners].map(([canon, row]) => [canon, row.value])));
     overlayStates.set(engine, "ready");
     return applied;
   } catch (e) {

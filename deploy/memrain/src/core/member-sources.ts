@@ -73,22 +73,27 @@ export async function ensureMemberSource(tx: Engine, rawMemberId: unknown, kind:
 }
 
 /**
- * Whether a member other than the brain owner holds the source, in any of the
- * ways heldSources counts: a member connector source, a personal source not
- * handed to someone else, or one a transfer gave a member. The owner never
- * writes into such a source.
+ * Of `sourceIds`, those a member other than the brain owner holds, in any of
+ * the ways heldSources counts: a member connector source, a personal source
+ * not handed to someone else, or one a transfer gave a member. The owner never
+ * writes into such a source. Two queries, however many sources are asked about.
  */
-export async function heldByMember(engine: Pick<Engine, "query">, sourceId: string): Promise<boolean> {
+export async function heldByMembers(engine: Pick<Engine, "query">, sourceIds: readonly string[]): Promise<Set<string>> {
   const owner = await ownerMemberId(engine);
-  const r = await engine.query<{ held: boolean }>(
+  const r = await engine.query<{ id: string }>(
     // scope: operator-only whether some member holds a source, never what it holds
-    `SELECT EXISTS (SELECT 1 FROM member_sources WHERE source_id = $1)
-         OR EXISTS (SELECT 1 FROM members m WHERE m.personal_source_id = $1 AND m.id IS DISTINCT FROM $2::text)
-         OR EXISTS (SELECT 1 FROM member_handovers t WHERE t.personal_source_id = $1 AND t.policy = 'transfer' AND t.state = 'applied'
-                      AND t.recipient_member_id IS DISTINCT FROM $2::text) AS held`,
-    [sourceId, owner],
+    `SELECT s.id FROM unnest($1::text[]) AS s(id)
+      WHERE EXISTS (SELECT 1 FROM member_sources WHERE source_id = s.id)
+         OR EXISTS (SELECT 1 FROM members m WHERE m.personal_source_id = s.id AND m.id IS DISTINCT FROM $2::text)
+         OR EXISTS (SELECT 1 FROM member_handovers t WHERE t.personal_source_id = s.id AND t.policy = 'transfer' AND t.state = 'applied'
+                      AND t.recipient_member_id IS DISTINCT FROM $2::text)`,
+    [[...sourceIds], owner],
   );
-  return r.rows[0]?.held === true;
+  return new Set(r.rows.map((row) => row.id));
+}
+
+export async function heldByMember(engine: Pick<Engine, "query">, sourceId: string): Promise<boolean> {
+  return (await heldByMembers(engine, [sourceId])).has(sourceId);
 }
 
 /** The member's connector sources (member_sources only), by source id. */

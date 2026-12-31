@@ -6,6 +6,7 @@
  * behind the link.
  */
 import type { Engine } from "../engine/interface.ts";
+import { getFolderSource } from "../folder-source.ts";
 import { endingSecrets } from "../connectors/oauth-clients.ts";
 import { activeMsBetween, alertConfig, diskFree, failedJobCount, type StatfsFn } from "./health.ts";
 import type { NotificationKind } from "./store.ts";
@@ -30,6 +31,7 @@ export const KIND_LABELS: Record<NotificationKind, string> = {
   disk_low: "Server disk is almost full",
   source_unread: "A source holds documents no chat can read",
   client_secret_ending: "The client secret of an OAuth app ends soon",
+  folder_stopped: "A folder on the server needs attention",
 };
 
 const RECOVERY_LABELS: Record<NotificationKind, string> = {
@@ -50,6 +52,7 @@ const RECOVERY_LABELS: Record<NotificationKind, string> = {
   disk_low: "Server disk has room again",
   source_unread: "Every source with documents is readable again",
   client_secret_ending: "The ending client secret was dealt with",
+  folder_stopped: "The folder on the server is read normally again",
 };
 
 const PROVIDERS: Record<string, string> = { google: "Google", microsoft: "Microsoft", slack: "Slack", fireflies: "Fireflies", github: "GitHub" };
@@ -246,6 +249,20 @@ export async function notificationSentence(
       return secret.ends_on > now.toISOString().slice(0, 10)
         ? `The client secret of ${app} ends on ${day}; its accounts stop syncing then`
         : `The client secret of ${app} ended on ${day}; its accounts cannot sync until you save a new one`;
+    }
+    case "folder_stopped": {
+      const at = n.ref.indexOf(":");
+      const [what, id] = [n.ref.slice(0, at), n.ref.slice(at + 1)];
+      const folder = await getFolderSource(engine, id);
+      if (folder === null) return recovery ? `Folder ${id} is no longer read` : KIND_LABELS.folder_stopped;
+      if (what === "held") {
+        if (recovery) return `The missing files of folder ${id} were dealt with`;
+        const count = Number(folder.last_result?.["deletions_held"] ?? 0);
+        return `${count > 0 ? count : "Many"} files are gone from folder ${id}; Memrain kept their pages`;
+      }
+      if (recovery) return `Folder ${id} can be read again`;
+      const hours = Math.floor((now.getTime() - Date.parse(String(folder.last_result?.["offline_since"]))) / HOUR_MS);
+      return `Folder ${id} on the server has not been readable${Number.isFinite(hours) ? ` for ${hours} hours` : ""}`;
     }
     default:
       return recovery ? RECOVERY_LABELS[n.kind] : KIND_LABELS[n.kind] ?? n.kind;

@@ -44,6 +44,8 @@ export interface ConnectorAccountView extends HistorySetting {
   contacts_confirmed?: boolean;
   last_success_at: string | null;
   held_items: number;
+  /** What a person has to do before a held document can be read; null when the held ones need nothing of the kind. */
+  held_ask?: string | null;
   held_deletes: number;
   notices: ConnectorNotice[];
   /** `granted_at`: the last consent. */
@@ -497,8 +499,8 @@ function syncFailing(a: ConnectorAccountView, now: number): boolean {
   return a.last_success_at === null || now - Date.parse(a.last_success_at) > DAY_MS;
 }
 
-/** What the account's state means for the owner, and what it lets them do. */
-export function accountView(a: ConnectorAccountView, now: number = Date.now()): {
+/** What the account's state means for the owner, and what it lets them do. `connectorsOn`: false while this server reads no account at all. */
+export function accountView(a: ConnectorAccountView, now: number = Date.now(), connectorsOn = true): {
   tone: Tone;
   label: string;
   canToggleSync: boolean;
@@ -520,7 +522,7 @@ export function accountView(a: ConnectorAccountView, now: number = Date.now()): 
     : a.status === "paused" ? ["idle", "Paused"]
     : a.enabled && syncFailing(a, now) ? ["error", "Sync is not working"]
     : a.contacts_confirmed === false ? ["warn", "Not syncing yet"]
-    : a.enabled ? ["ok", "Syncing"]
+    : a.enabled ? connectorsOn ? ["ok", "Syncing"] : ["idle", "Not syncing now"]
     : ["idle", "Connected, sync off"];
   return {
     tone,
@@ -994,8 +996,9 @@ const FAILING_AFTER = 3;
 /**
  * How one daemon reads at a glance; a brain-wide pause wins over its own state.
  * The digest goes by the owner's own switch, which wins over the task's.
+ * `scheduler`: whether something runs the tasks now; without it, a task that is on only waits.
  */
-export function daemonView(d: DaemonView & Partial<Pick<DaemonRow, "sources">>, pausedAll: PauseInfo | null): { tone: Tone; label: string } {
+export function daemonView(d: DaemonView & Partial<Pick<DaemonRow, "sources">>, pausedAll: PauseInfo | null, scheduler: "live" | "waiting" | "off" = "live"): { tone: Tone; label: string } {
   if (d.env_disabled) return { tone: "idle", label: "Off on the server" };
   const own = d.name === "digest" ? d.sources?.find((s) => s.source_id === "operator") : undefined;
   if (!(own?.enabled ?? d.enabled)) return { tone: "idle", label: "Off" };
@@ -1003,6 +1006,8 @@ export function daemonView(d: DaemonView & Partial<Pick<DaemonRow, "sources">>, 
   if (d.paused) return { tone: "warn", label: d.paused.by ? `Paused by ${d.paused.by === "operator" ? "you" : d.paused.by}` : "Paused" };
   if (own?.paused) return { tone: "warn", label: "Paused" };
   if (d.consecutive_failures >= FAILING_AFTER) return { tone: "error", label: `Failing (${d.consecutive_failures} in a row)` };
+  if (scheduler === "off") return { tone: "idle", label: "Waits: background tasks are off" };
+  if (scheduler === "waiting") return { tone: "warn", label: "Waiting for the scheduler" };
   return { tone: "ok", label: "On" };
 }
 
@@ -1066,6 +1071,8 @@ export interface VoicenotesEventView {
 
 const HELD_REASONS: Record<string, string> = {
   authored_edit: "someone edited the page by hand, so the webhook leaves it alone",
+  page_deleted: "the page was deleted. Restore it and updates arrive again",
+  page_restored: "the page was deleted at the time. The next change in VoiceNotes brings the new text",
   unproven_fences: "its fenced sections could not be carried over safely",
 };
 
@@ -1097,6 +1104,49 @@ export function voicenotesEventLine(e: VoicenotesEventView): { text: string; ton
   if (e.state === "failed") return { text: `Failed: ${e.error_code ?? "error"}`, tone: "error", href: jobs, at };
   return { text: "Queued, not written yet", tone: "pending", href: jobs, at };
 }
+
+/** What `/webhooks/voicenotes/events` says beside the list. */
+export interface VoicenotesOutcome {
+  /** What happened to the newest recording sent to the link; null before the first. */
+  last: Pick<VoicenotesEventView, "state" | "error_code" | "held_reason" | "search_quarantined"> | null;
+  /** Earlier recordings that failed and were not saved since. */
+  earlier_failed: number;
+  /** Earlier recordings with a change that was held back and is not in yet. */
+  earlier_held: number;
+}
+
+const SEND_AGAIN = "Change it in VoiceNotes to send it again.";
+const FAILED: Record<string, string> = {
+  permission_denied: "The last recording was not saved: its page is in the place an earlier link used, and this link cannot change it there.",
+  source_not_writable: "The last recording was not saved: the place it goes to takes no recordings. Stop the link and make one for another place.",
+  page_too_large: "The last recording was not saved: its text is too long for one page.",
+  secret_detected: "The last recording was not saved: its text looks like it holds a password or key.",
+  secret_rejected: "The last recording was not saved: its text looks like it holds a password or key.",
+  page_shrink_refused: "The last change was not saved: it would remove most of the meeting's text. The newer text is in VoiceNotes.",
+};
+
+/** What the person can act on: the last recording when it was not saved, and earlier ones still missing. The list below names each. */
+export function voicenotesOutcome({ last, earlier_failed, earlier_held }: VoicenotesOutcome): string[] {
+  const notes: string[] = [];
+  if (last?.state === "held") {
+    notes.push(last.held_reason === "authored_edit"
+      ? "Changed in VoiceNotes after you edited its page. Your version was kept. The newer text is in VoiceNotes."
+      : last.held_reason === "page_deleted" ? "The last recording was not saved: its page was deleted. Restore the page and its updates arrive again. The newer text is in VoiceNotes."
+      : last.held_reason === "page_restored" ? "The last recording was not saved, because its page was deleted at the time. The next time you change it in VoiceNotes, the new text arrives here."
+      : "The last change was not saved: Memrain could not replace the page safely. The newer text is in VoiceNotes.");
+  } else if (last?.state === "failed") {
+    notes.push(FAILED[last.error_code ?? ""] ?? `The last recording was not saved: something went wrong in Memrain. ${SEND_AGAIN}`);
+  } else if (last?.state === "filed" && last.search_quarantined) {
+    notes.push("The last recording is saved but set aside: search and answers leave it out.");
+  }
+  if (earlier_failed > 0) notes.push(earlier_failed === 1 ? `1 earlier recording was not saved. ${SEND_AGAIN}` : `${earlier_failed} earlier recordings were not saved. Change them in VoiceNotes to send them again.`);
+  if (earlier_held > 0) notes.push(`${earlier_held === 1 ? "1 earlier recording has" : `${earlier_held} earlier recordings have`} a newer text in VoiceNotes that was not saved, because its page here was changed or deleted.`);
+  return notes;
+}
+
+/** Said when a new link goes to another place than the one before it. */
+export const otherPlaceText = (before: string): string =>
+  `Recordings already saved in “${before}” stay there. Later changes to them in VoiceNotes do not reach Memrain through a link to another place.`;
 
 /** Source kinds a webhook may write into; mirrors WEBHOOK_TARGET_KINDS on the server. */
 export const WEBHOOK_TARGET_KINDS: readonly string[] = ["vault", "memory", "other"];
@@ -1198,6 +1248,8 @@ export interface TelegramReport {
   chats: TelegramChatView[];
   chats_total: number;
   chats_next_cursor: string | null;
+  /** The marks of your own links that no longer work: opened in Telegram, or replaced by a newer one. */
+  used_links: string[];
   vault: { ready: boolean; reason: string | null };
   public_url: boolean;
 }

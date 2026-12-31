@@ -80,7 +80,7 @@ export async function readDocumentCase(
   if (hold === null) return null;
   // The conversation prompt gets what the phase sent it: the page with its header, and no date.
   const page = `# ${c.title}\n\nDrive file · application/pdf\n\nModified: ${c.modified}T09:00:00.000Z\n\n${c.text}\n`;
-  const r = await opts.budget.track(() => extractFactsFromTurn(arm === "document" ? c.text : page, {
+  const r = await opts.budget.track(hold, () => extractFactsFromTurn(arm === "document" ? c.text : page, {
     modelId: opts.modelId,
     ...(opts.sonnetFn ? { sonnetFn: opts.sonnetFn } : {}),
     ...(arm === "document" ? { document: { title: c.title }, observationDate: c.modified } : {}),

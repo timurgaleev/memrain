@@ -22,6 +22,7 @@ import type {
   TelegramReport,
   EmailReport,
   VoicenotesEventView,
+  VoicenotesOutcome,
   WebhookStatusView,
   WebhooksReport,
   WebhookUrlResult,
@@ -135,7 +136,7 @@ export const automationApi = {
   webhooks: () => call<WebhooksReport>("/admin/api/webhooks"),
   generateWebhook: (integration: string, sourceId: string) =>
     call<WebhookUrlResult>(`/admin/api/webhooks/${encodeURIComponent(integration)}/generate`, post({ source_id: sourceId })),
-  voicenotesEvents: () => call<{ events: VoicenotesEventView[] }>("/admin/api/webhooks/voicenotes/events"),
+  voicenotesEvents: () => call<{ events: VoicenotesEventView[] } & VoicenotesOutcome>("/admin/api/webhooks/voicenotes/events"),
   /** The link in use. Needs a passkey step-up, as making one does. */
   webhookLink: (integration: string) => call<Omit<WebhookUrlResult, "status">>(`/admin/api/webhooks/${encodeURIComponent(integration)}/link`, post()),
   rotateWebhook: (integration: string) => call<WebhookUrlResult>(`/admin/api/webhooks/${encodeURIComponent(integration)}/rotate`, post()),
@@ -154,7 +155,7 @@ export const automationApi = {
   connectTelegram: () => call<{ ok: true; bot: TelegramBotView }>("/admin/api/telegram/connect", post()),
   disconnectTelegram: () => call<{ ok: true; warning: string | null; bot: TelegramBotView }>("/admin/api/telegram/disconnect", post()),
   forgetTelegram: () => call<{ ok: true; warning: string | null }>("/admin/api/telegram/forget", post()),
-  linkTelegram: () => call<{ deep_link: string; expires_at: string }>("/admin/api/telegram/link", post()),
+  linkTelegram: () => call<{ deep_link: string; mark: string; expires_at: string }>("/admin/api/telegram/link", post()),
   confirmTelegramChat: (chatId: string, check?: string) => call<{ ok: true; chats: TelegramChatView[] }>("/admin/api/telegram/chats/confirm", post({ chat_id: chatId, check })),
   rejectTelegramChat: (chatId: string) => call<{ ok: true; chats: TelegramChatView[] }>("/admin/api/telegram/chats/reject", post({ chat_id: chatId })),
   unlinkTelegramChat: (chat: { chat_id: string } | { link_id: string }) => call<{ ok: true; chats: TelegramChatView[] }>("/admin/api/telegram/chats/unlink", post(chat)),
@@ -171,15 +172,20 @@ export const automationApi = {
     (await decide<HoldDecisionStatus>(`/admin/api/write-gate/holds/${id}/decide`, { decision })).status,
   /** One page of the people without a page, most named first, optionally narrowed by `q`. */
   peopleReview: (page: { q?: string; limit?: number; cursor?: string | null } = {}) => call<PeopleReview>(`/admin/api/review/people${listQuery(page)}`),
+  /** The sources pages about people may be saved in: only you read them. */
+  peopleSources: (now: string) => call<{ sources: string[]; problem: string | null }>(`/admin/api/review/people/sources?now=${encodeURIComponent(now)}`),
   decidePerson: (slug: string, decision: "approve" | "reject") =>
     decide<PersonDecisionStatus, { blocked?: PeopleReview["blocked"] }>("/admin/api/review/people/decide", { slug, decision }),
   linksReview: () => call<LinksReview>("/admin/api/review/links"),
   dismissLink: async (id: number) => (await decide<"dismissed" | "not_found">(`/admin/api/review/links/${id}/dismiss`, {})).status,
-  trustProposals: (status: "pending" | "all") => call<{ proposals: TrustProposal[] }>(`/admin/api/trust/proposals?status=${status}`),
+  /** One page of the proposals, oldest first, optionally narrowed by `q`. */
+  trustProposals: (status: "pending" | "all", page: { q?: string; limit?: number; cursor?: string | null } = {}) =>
+    call<{ proposals: TrustProposal[]; next_cursor: string | null }>(`/admin/api/trust/proposals${listQuery({ status, ...page })}`),
   decideTrustProposal: async (id: number, decision: "accept" | "reject") =>
     (await decide<TrustDecisionStatus>(`/admin/api/trust/proposals/${id}/decide`, { decision })).status,
   rowHolds: (status: "held" | "all", page: { q?: string; limit?: number; cursor?: string | null } = {}) =>
     call<{ holds: WriteGateRowHold[]; total: number; next_cursor: string | null }>(`/admin/api/write-gate/rows${listQuery({ status, ...page })}`),
-  decideRowHold: async (id: number, decision: "release" | "drop") =>
-    (await decide<RowHoldDecisionStatus>(`/admin/api/write-gate/rows/${id}/decide`, { decision })).status,
+  /** `target_id` is null when a release stored nothing. */
+  decideRowHold: (id: number, decision: "release" | "drop") =>
+    decide<RowHoldDecisionStatus, { target_id?: string | null }>(`/admin/api/write-gate/rows/${id}/decide`, { decision }),
 };

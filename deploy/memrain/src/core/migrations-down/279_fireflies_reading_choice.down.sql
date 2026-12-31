@@ -5,12 +5,21 @@
 --
 -- The release before it reads Teams and Fireflies meetings on one choice,
 -- `meeting`. A person who said yes to only one of the two has it off after
--- this: that release would read the other one as well. Refuses while the brain
--- has a Fireflies switch of its own stored, for the same reason: reset it to
--- its default first (Admin, All settings). It then follows the meeting switch,
--- wherever that one is set, as in the release before. When
--- MEMRAIN_LOOPS_EXTRACT_FIREFLIES=0 is set in the environment instead, set
--- MEMRAIN_LOOPS_EXTRACT_MEETINGS=0 there before going back.
+-- this: that release would read the other one as well.
+--
+-- The switches of the whole Memrain are not converted. This refuses while a
+-- Fireflies switch of its own is stored (either name, MEMRAIN_ or MEMEX_).
+-- Clearing it first is wrong: it would follow the meeting switch, and meetings
+-- somebody refused would be read. The safe order:
+--   1. Set MEMRAIN_LOOPS_EXTRACT to 0, so nothing is read meanwhile.
+--   2. Where Teams or Fireflies is off, set MEMRAIN_LOOPS_EXTRACT_MEETINGS to
+--      0: in the release before it stands for both.
+--   3. Check it: memrain config get MEMRAIN_LOOPS_EXTRACT_MEETINGS.
+--   4. Only then clear MEMRAIN_LOOPS_EXTRACT_FIREFLIES and
+--      MEMEX_LOOPS_EXTRACT_FIREFLIES.
+-- MEMRAIN_LOOPS_EXTRACT goes back to what it was once the release before runs.
+-- The same order holds for switches set in the environment. The database
+-- cannot see those; apply-migrations refuses for them, psql does not.
 -- Refuses unless 279 is the latest migration.
 SET LOCAL lock_timeout = '10s';
 SELECT pg_advisory_xact_lock(hashtext('memrain:migrations'));
@@ -20,7 +29,7 @@ BEGIN
     RAISE EXCEPTION '279 down: migration 279 is not the latest applied migration';
   END IF;
   IF EXISTS (SELECT 1 FROM runtime_config WHERE key IN ('MEMRAIN_LOOPS_EXTRACT_FIREFLIES', 'MEMEX_LOOPS_EXTRACT_FIREFLIES')) THEN
-    RAISE EXCEPTION '279 down: Fireflies meetings have a switch of their own, and the release before 279 has one for Teams and Fireflies; reset MEMRAIN_LOOPS_EXTRACT_FIREFLIES to its default first';
+    RAISE EXCEPTION '279 down: Fireflies meetings have a switch of their own, and the release before 279 has one, MEMRAIN_LOOPS_EXTRACT_MEETINGS, for Teams and Fireflies. In this order: 1. set MEMRAIN_LOOPS_EXTRACT to 0, so nothing is read; 2. if either is off, set MEMRAIN_LOOPS_EXTRACT_MEETINGS to 0; 3. check with memrain config get MEMRAIN_LOOPS_EXTRACT_MEETINGS; 4. only then clear MEMRAIN_LOOPS_EXTRACT_FIREFLIES and MEMEX_LOOPS_EXTRACT_FIREFLIES';
   END IF;
 END
 $down$;

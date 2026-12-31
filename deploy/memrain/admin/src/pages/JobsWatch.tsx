@@ -70,7 +70,7 @@ export function JobsWatchPage({ kind = null, shown = true, ready = true }: { kin
         </InfoTip>
       </h2>
       <details className="panel disclosure" open={open} onToggle={(e) => setOpen(e.currentTarget.open)}>
-        <summary>{state.data ? openText(state.data.counts) : "Show the runs"}</summary>
+        <summary>{state.data && state.status !== "error" ? openText(state.data.counts) : "Show the runs"}</summary>
         <div className="field list-search mt-3">
           <label htmlFor="jobs-kind">Kind of work</label>
           <select
@@ -87,7 +87,7 @@ export function JobsWatchPage({ kind = null, shown = true, ready = true }: { kin
           <button type="button" className={all ? "active" : ""} aria-pressed={all} onClick={() => setAll(true)}>All latest</button>
         </div>
         <Section state={state}>
-          {({ counts, recent }) => <Runs counts={counts} recent={recent} all={all} kind={kind} />}
+          {({ counts, recent }, old) => <Runs counts={counts} recent={recent} all={all} kind={kind} old={old} />}
         </Section>
       </details>
     </>
@@ -95,7 +95,7 @@ export function JobsWatchPage({ kind = null, shown = true, ready = true }: { kin
 }
 
 /** The list, and under it what the counts know that the list does not show: the server sends its latest runs only. */
-function Runs({ counts, recent, all, kind }: { counts: readonly Count[]; recent: readonly Job[]; all: boolean; kind: string | null }) {
+function Runs({ counts, recent, all, kind, old }: { counts: readonly Count[]; recent: readonly Job[]; all: boolean; kind: string | null; old: boolean }) {
   const rows = all ? recent : recent.filter((j) => isOpen(j.status));
   const known = total(counts);
   const wanted = total(all ? counts : counts.filter((c) => isOpen(c.status)));
@@ -108,7 +108,8 @@ function Runs({ counts, recent, all, kind }: { counts: readonly Count[]; recent:
     );
   }
   if (wanted === 0) {
-    return <div className="feed-empty">Nothing failed and nothing waits. {runs(known)} ended well or {known === 1 ? "was" : "were"} cancelled.</div>;
+    // Read before a failure: whether anything failed since is not known.
+    return <div className="feed-empty">{old ? "Nothing had failed and nothing was waiting then." : "Nothing failed and nothing waits."} {runs(known)} ended well or {known === 1 ? "was" : "were"} cancelled.</div>;
   }
   return (
     <>

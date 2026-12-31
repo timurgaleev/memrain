@@ -1,6 +1,8 @@
 // The menu (admin/src/lib/nav.ts): one person's own pages under "Mine", the server's under "This server", and
 // every page route under exactly one item, so no old link lands on a page with no current item.
 import { describe, expect, test } from "bun:test";
+import { Glob } from "bun";
+import { join } from "node:path";
 import { NAV, navPlace } from "../admin/src/lib/nav.ts";
 import { parseHash, ROUTE_NAMES } from "../admin/src/lib/route.ts";
 
@@ -9,7 +11,7 @@ const PAGES = [...ROUTE_NAMES].filter((n) => n !== "login" && n !== "enroll" && 
 describe("the menu", () => {
   test("has two headings with their items", () => {
     const under = (group: string) => NAV.filter((i) => i.group === group).map((i) => i.label);
-    expect(under("Mine")).toEqual(["Home", "Ask", "Library", "To review", "My settings"]);
+    expect(under("Mine")).toEqual(["Home", "Promises", "Ask", "Library", "To review", "My settings"]);
     expect(under("This server")).toEqual(["Connected accounts", "Apps", "Who can read what", "Features", "Spend", "System"]);
   });
 
@@ -33,5 +35,18 @@ describe("the menu", () => {
     ] as const) expect({ hash, ...parseHash(hash) }).toEqual({ hash, name, param });
     expect(navPlace("setup")?.item.label).toBe("Home");
     expect(navPlace("digest")?.item.label).toBe("To review");
+  });
+
+  // Value: protects=a link in the panel opens the page it names; fails_when=a page left the panel and a link to it stayed, which opens Home instead; why_new=only the addresses in the menu were checked; seam=none
+  test("every link written in the panel opens a page of its own", async () => {
+    const root = join(import.meta.dir, "../admin/src");
+    const seen = new Set<string>();
+    for await (const file of new Glob("**/*.{ts,tsx}").scan(root)) {
+      for (const [, name] of (await Bun.file(join(root, file)).text()).matchAll(/href(?:=|: )\{?["'`]#([a-z-]+)/g)) {
+        seen.add(name!);
+        if (parseHash(`#${name}`).name === "overview" && name !== "overview") expect({ file, name }).toEqual({ file, name: "a page" });
+      }
+    }
+    expect(seen.size).toBeGreaterThan(10);
   });
 });

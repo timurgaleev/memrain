@@ -147,14 +147,7 @@ export async function bedrockRerank<T extends ChunkPayloadForRerank>(
             }),
             { abortSignal: signal },
           ),
-        ).catch((err: unknown) => {
-          // Only an error the service itself returned proves the call was not
-          // billed; any other failure after sending books the units.
-          if (!(err as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode) {
-            meter.report({ inputTokens: 0, outputTokens: units });
-          }
-          throw err;
-        });
+        );
         meter.report({ inputTokens: 0, outputTokens: units });
         return resp.results ?? [];
       },

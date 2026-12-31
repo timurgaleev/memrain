@@ -157,6 +157,7 @@ export interface ForgetFactInput {
 }
 
 export interface ForgetFactResult {
+  /** The row was superseded or consolidated before, and this call withdrew its claim or retired live copies of it. Absent when nothing was left to do. */
   withdrawn?: true;
   reason?: "already_retired";
   id: number;
@@ -248,7 +249,7 @@ export async function forgetFact(
       id: factId,
       found: true,
       forgotten: !flipped.retired,
-      ...(flipped.retired ? { withdrawn: true as const, reason: "already_retired" as const } : {}),
+      ...(flipped.retired && flipped.changed ? { withdrawn: true as const, reason: "already_retired" as const } : {}),
       withdrawn_duplicates: flipped.duplicates,
     };
   }
@@ -284,7 +285,7 @@ export async function forgetInTx(
     /** See ForgetFactInput.onlyWriter. */
     onlyWriter?: string;
   },
-): Promise<{ duplicates: number; retired: boolean } | null> {
+): Promise<{ duplicates: number; retired: boolean; changed: boolean } | null> {
   const { reason, cause, sourceIds } = opts;
   const world = opts.world ?? "";
   const rankCap = opts.writerTier === undefined ? "" : ` AND ${SWEEP_RANK_SQL} <= ${trustRank(opts.writerTier)}`;
@@ -322,7 +323,7 @@ export async function forgetInTx(
       : null;
     const hit = upd.rows[0] ?? retired?.rows[0];
     if (!hit) return null;
-    if (cause !== "forget" || hit.dimension !== null) return { duplicates: 0, retired: false };
+    if (cause !== "forget" || hit.dimension !== null) return { duplicates: 0, retired: false, changed: true };
     if (opts.onlyWriter !== undefined) {
       // Under the exclusive lock no other writer's copy can commit unseen.
       await lockWithdrawals(tx, [hit.source_id]);
@@ -333,22 +334,23 @@ export async function forgetInTx(
           LIMIT 1`,
         [hit.source_id, hit.entity_slug, hit.claim_key, factId, opts.onlyWriter],
       );
+      let recorded = false;
       if (others.rows.length === 0) {
-        await tx.query(
+        recorded = (await tx.query(
           `INSERT INTO fact_withdrawals
              (source_id, visibility, entity_slug, claim_key, first_fact_id, reason)
            VALUES ($1, $2, $3, $4, $5, $6)
-           ON CONFLICT DO NOTHING`,
+           ON CONFLICT DO NOTHING RETURNING 1`,
           [hit.source_id, hit.visibility, hit.entity_slug, hit.claim_key, factId, reason],
-        );
+        )).rows.length > 0;
       }
-      return { duplicates: 0, retired: !upd.rows[0] };
+      return { duplicates: 0, retired: !upd.rows[0], changed: upd.rows.length > 0 || recorded };
     }
-    await tx.query(
+    const recorded = await tx.query(
       `INSERT INTO fact_withdrawals
          (source_id, visibility, entity_slug, claim_key, first_fact_id, reason)
        VALUES ($1, $2, $3, $4, $5, $6)
-       ON CONFLICT DO NOTHING`,
+       ON CONFLICT DO NOTHING RETURNING 1`,
       [hit.source_id, hit.visibility, hit.entity_slug, hit.claim_key, factId, reason],
     );
     const sweep = async (): Promise<number> => {
@@ -383,6 +385,7 @@ export async function forgetInTx(
     // that committed after the caller's check would outlive the sweep while
     // the withdrawal shut out its future copies, so the whole forget rolls back.
     if (opts.writerTier !== undefined && await claimCopiesAbove(tx, factId, opts.writerTier) > 0) throw new RemoteForgetRaced();
-    return { duplicates: early + (await sweep()), retired: !upd.rows[0] };
+    const duplicates = early + (await sweep());
+    return { duplicates, retired: !upd.rows[0], changed: upd.rows.length > 0 || recorded.rows.length > 0 || duplicates > 0 };
   }
 }

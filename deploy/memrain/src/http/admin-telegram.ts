@@ -46,7 +46,7 @@ import {
   setBotSwitches,
   TelegramStateError,
 } from "../core/telegram/store.ts";
-import { confirmChat, deepLink, issueLinkCode, rejectChat, TelegramLinkError } from "../core/telegram/link.ts";
+import { confirmChat, deepLink, issueLinkCode, linkMark, rejectChat, TelegramLinkError, usedLinks } from "../core/telegram/link.ts";
 import { ownerReadsMembersOn } from "../core/member-isolation.ts";
 import { HOOKS_PREFIX } from "./hooks.ts";
 import { readBodyWithCap } from "./body_limit.ts";
@@ -148,6 +148,7 @@ async function report(d: AdminTelegramDeps): Promise<Response> {
     bot,
     webhook: await liveWebhook(d, bot.configured),
     ...(await chatsFields(d.engine)),
+    used_links: await usedLinks(d.engine, null),
     vault: { ready: kek.kek !== null, reason: kek.kek === null ? kek.reason : null },
     public_url: webhookBase(d.publicUrl) !== null,
   });
@@ -196,7 +197,7 @@ export async function handleAdminTelegram(req: Request, url: URL, d: AdminTelegr
         }
         case "/connect": {
           const base = webhookBase(d.publicUrl);
-          if (!base) return json({ error: "public_url_required", message: "Set MEMRAIN_PUBLIC_URL to the brain's https address first." }, 409);
+          if (!base) return json({ error: "public_url_required", message: "Set MEMRAIN_PUBLIC_URL to Memrain's https address first." }, 409);
           const token = await loadBotToken(d.engine, env);
           const h = newHookSecrets();
           let pointed = false;
@@ -250,7 +251,7 @@ export async function handleAdminTelegram(req: Request, url: URL, d: AdminTelegr
           }
           try {
             const { code, expiresAt } = await issueLinkCode(d.engine, null);
-            return json({ deep_link: deepLink(bot.bot_username, code), expires_at: expiresAt });
+            return json({ deep_link: deepLink(bot.bot_username, code), mark: linkMark(code), expires_at: expiresAt });
           } catch (e) {
             if (e instanceof TelegramLinkError) return json({ error: e.code, message: "Too many links this hour; try again later." }, 429);
             throw e;

@@ -166,11 +166,12 @@ const OVERRIDDEN_BY: Readonly<Record<string, SettingDef["overriddenBy"]>> = {
 };
 
 const LABELS: Readonly<Record<string, string>> = {
-  MEMRAIN_RERANK: "Reranking",
+  MEMRAIN_RERANK: "Best match first",
   MEMRAIN_ALERT_SOURCE_UNREAD: "Alert: a source nobody reads",
   MEMRAIN_ALERT_CONNECTOR_STALLED: "Alert: a connector stalled",
   MEMRAIN_ALERT_CLIENT_SECRET_ENDING: "Alert: an app secret ends soon",
   MEMRAIN_ALERT_DISK_LOW: "Alert: disk space low",
+  MEMRAIN_ALERT_FOLDER_STOPPED: "Alert: a folder stopped",
   MEMRAIN_ALERT_JOBS_FAILING: "Alert: jobs failing",
   MEMRAIN_ALERT_WEBHOOK_FAILING: "Alert: webhook failing",
   MEMRAIN_ALERT_TELEGRAM_WEBHOOK: "Alert: Telegram webhook",
@@ -259,8 +260,12 @@ const STEP_UP_RE = /USD|BUDGET|PRICING|BEDROCK_BATCH|_MODEL$|^MEMRAIN_(?:CHAT|AG
 // Every *_USD string key is read as a non-negative dollar amount; anything else drops the cap (budget.ts envCapUsd).
 const USD_KEY_RE = /_USD(?:_|$)/;
 
+// Saved before 99 was the most they take: their reader counts any larger number as 99, so the row goes on. A new one is refused (settings-write.ts).
+const OUTGROWN_RE = /^MEMRAIN_ALERT_DISK_(?:LOW|CLEAR)_PERCENT$/;
+
 function typeRule(key: string, type: ConfigValueType): (v: string) => string | null {
   return (v) => {
+    if (OUTGROWN_RE.test(key) && /^\d{3,6}$/.test(v.trim()) && Number(v) > 99) return null;
     const r = validateConfigValue(key, v);
     if (!r.ok) return r.error;
     if (GUARD_ORDER[key] && type === "string" && guardMode(key, v) === null) {

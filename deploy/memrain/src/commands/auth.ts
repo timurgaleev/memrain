@@ -76,8 +76,8 @@
  *              write (default both). --profile expands a ready-made profile
  *              (core/grant-profiles.ts) into the scopes instead.
  *   list       Table of personal access tokens (no hashes).
- *   revoke <name>
- *              Soft-revoke a personal access token by name.
+ *   revoke <name> [--id <id>]
+ *              Soft-revoke a personal access token; the id tells keys of one name apart.
  *   permissions <name> set-takes-holders a,b
  *              Replace the token's takes-visibility allow-list.
  *   permissions <name> set-read-sources a,b,c [--dry-run]
@@ -108,6 +108,7 @@ import {
   type Config,
 } from "../core/config.ts";
 import { patNameSpendConflict } from "../core/budget.ts";
+import { revokeKey } from "../core/key-name.ts";
 import { bindCredential, existingMember } from "../core/members.ts";
 import { assertCredentialScoped, scopeNewClient } from "../core/requester-scope.ts";
 import { resolveGrantProfile } from "../core/grant-profiles.ts";
@@ -924,6 +925,7 @@ async function listTokens(): Promise<void> {
     storage
       .raw()
       .query<{
+        id: string;
         name: string;
         created_at: string;
         last_used_at: string | null;
@@ -934,7 +936,7 @@ async function listTokens(): Promise<void> {
         tool_surface: string;
         min_trust: string | null;
       }>(
-        `SELECT name, created_at, last_used_at, revoked_at, permissions, member_id, profile, tool_surface, min_trust, expires_at
+        `SELECT id::text AS id, name, created_at, last_used_at, revoked_at, permissions, member_id, profile, tool_surface, min_trust, expires_at
            FROM access_tokens ORDER BY created_at DESC`,
       )
       .then((r) => r.rows),
@@ -942,22 +944,17 @@ async function listTokens(): Promise<void> {
   console.log(JSON.stringify(rows, null, 2));
 }
 
-async function revokeToken(name: string): Promise<void> {
-  if (!name) throw new Error("Usage: auth revoke <name>");
-  const revoked = await withProvider((_p, storage) =>
-    storage
-      .raw()
-      .query<{ id: number }>(
-        `UPDATE access_tokens SET revoked_at = now()
-          WHERE name = $1 AND revoked_at IS NULL RETURNING id`,
-        [name],
-      )
-      .then((r) => r.rows.length),
-  );
-  if (revoked === 0) {
-    throw new Error(`No active token found with name "${name}".`);
+async function revokeToken(rest: string[]): Promise<void> {
+  const { positional: [name], flags } = parseFlags(rest);
+  const id = flags["id"];
+  if (!name) throw new Error("Usage: auth revoke <name> [--id <id>]");
+  const r = await withProvider((_p, storage) =>
+    revokeKey(storage.engine(), { name, ...(id === undefined ? {} : { id }) }, { actor: cliActor(), via: "cli" }));
+  if (r === "name_not_unique") throw new Error(`Several active tokens are named "${name}". Add --id <id>; 'auth list' shows the ids.`);
+  if (r === "not_found") {
+    throw new Error(`No active token found with name "${name}"${id === undefined ? "" : ` and id ${id}`}.`);
   }
-  console.log(JSON.stringify({ revoked: true, name }, null, 2));
+  console.log(JSON.stringify({ revoked: true, name, id: r.id }, null, 2));
 }
 
 /**
@@ -1354,7 +1351,7 @@ export async function runAuth(args: string[]): Promise<void> {
     case "list":
       return listTokens();
     case "revoke":
-      return revokeToken(rest[0]!);
+      return revokeToken(rest);
     case "permissions": {
       const { positional, flags } = parseFlags(rest);
       return setPermissions(positional[0]!, positional[1]!, positional[2], parseBoolFlag("dry-run", flags["dry-run"]));

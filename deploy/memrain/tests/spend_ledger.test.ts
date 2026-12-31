@@ -17,6 +17,7 @@ import {
   reserveSpend,
   settleSpend,
 } from "../src/core/budget.ts";
+import { purgePhase } from "../src/core/cycle/purge.ts";
 
 let tmp: string;
 let storage: Storage;
@@ -144,5 +145,22 @@ describe("reserve → settle / release", () => {
     if (!r.reserved) throw new Error("expected reservation");
     expect(await expireStaleReservations(storage.engine())).toBe(1);
     expect(await daySpendUsd(storage.engine(), "capped")).toBe(0);
+  });
+
+  // Value: protects=holds of calls nobody answered do not pile up for ever; fails_when=no maintenance step closes them, or it
+  // closes one that still counts; why_new=the sweep above had no caller; seam=none
+  it("the nightly purge closes the holds that ran out and no other", async () => {
+    const now = Date.now();
+    const hold = async (at: number) => {
+      const r = await reserveSpend(storage.engine(), { clientId: "capped", estimatedUsd: 0.1, model: "sonnet", provider: "bedrock", ttlMs: 60_000, now: new Date(at) });
+      if (!r.reserved) throw new Error("expected reservation");
+      return r.reservationId;
+    };
+    const [old, live] = [await hold(now - 3_600_000), await hold(now)];
+    const r = await purgePhase(storage.engine());
+    expect([r.errors, r.expired_spend_holds]).toEqual([[], 1]);
+    const rows = await storage.engine().query<{ id: string; status: string }>(
+      "SELECT reservation_id AS id, status FROM mcp_spend_reservations WHERE reservation_id = ANY($1::text[])", [[old, live]]);
+    expect(Object.fromEntries(rows.rows.map((x) => [x.id, x.status]))).toEqual({ [old]: "expired", [live]: "pending" });
   });
 });

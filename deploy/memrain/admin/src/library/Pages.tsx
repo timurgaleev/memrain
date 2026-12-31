@@ -1,9 +1,9 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { tool } from "../api.ts";
 import { useDebounced, useNow, usePagedList } from "../hooks.ts";
 import { Section } from "../components/Tile.tsx";
 import { fmtAgo, fmtInt } from "../lib/format.ts";
-import { pageName, typeFilter, typeNames, type Numbers } from "../lib/page-types.ts";
+import { groupTitle, pageName, typeChoice, typeFilter, typeNames, typeOf, type Numbers } from "../lib/page-types.ts";
 import { parsePageList } from "../lib/tool-result.ts";
 import { buildHash } from "../lib/route.ts";
 import { PageIntro } from "../components/PageIntro.tsx";
@@ -23,7 +23,7 @@ const SINCE = [
   { v: "30", label: "Last 30 days" },
 ] as const;
 
-/** `numbers`: how many pages of each type the person reads, to choose the type from; null while they are read. `only`: the type to start with. */
+/** `numbers`: how many pages of each type the person reads, to choose the type from; null while they are read. `only`: the type or group to start with. */
 export function PagesPage({ numbers, only }: { numbers?: Numbers | null; only?: string | null }) {
   const now = useNow(30_000);
   const [type, setType] = useState(only ?? "");
@@ -33,11 +33,16 @@ export function PagesPage({ numbers, only }: { numbers?: Numbers | null; only?: 
   const dType = useDebounced(type.trim(), 300);
   const dTag = useDebounced(tag.trim(), 300);
 
+  const group = groupTitle(type);
+  // One cutoff for a list and every page after its first: the server's cursor belongs to the exact filters it was given for.
+  const cutoff = useRef("");
+
   const list = usePagedList(async (cursor, limit, signal) => {
     const args: Record<string, unknown> = { sort, limit, ...typeFilter(dType) };
     if (cursor) args.cursor = cursor;
     if (dTag) args.tag = dTag;
-    if (since) args.since = new Date(Date.now() - Number(since) * 86_400_000).toISOString();
+    if (cursor === null) cutoff.current = new Date(Date.now() - Number(since) * 86_400_000).toISOString();
+    if (since) args.since = cutoff.current;
     const d = await tool("page_list", args, signal ?? undefined);
     const next = (d as { next_cursor?: unknown } | null)?.next_cursor;
     return { items: parsePageList(d), next: typeof next === "string" ? next : null };
@@ -53,13 +58,14 @@ export function PagesPage({ numbers, only }: { numbers?: Numbers | null; only?: 
       <div className="filter-bar filter-wrap">
         <label className="field">
           <span>Type</span>
-          {numbers === null ? <select disabled aria-busy="true"><option>Counting…</option></select> : numbers ? (
+          {numbers === null ? <select disabled aria-busy="true"><option>Counting…</option></select> : numbers || group !== null ? (
             <select value={type} onChange={(e) => setType(e.target.value)}>
-              <option value="">All ({fmtInt(numbers.total)})</option>
-              {type !== "" && !numbers.types.some((t) => t.type === type) && <option value={type}>{typeNames(type)} (0)</option>}
-              {numbers.types.flatMap((t) => (t.type ? [<option key={t.type} value={t.type}>{typeNames(t.type)} ({fmtInt(t.pages)})</option>] : []))}
+              <option value="">All{numbers && ` (${fmtInt(numbers.total)})`}</option>
+              {group !== null ? <option value={type}>{group}</option>
+                : type !== "" && !numbers?.types.some((t) => t.type === typeOf(type)) && <option value={type}>{typeNames(typeOf(type))} (0)</option>}
+              {numbers?.types.flatMap((t) => (t.type ? [<option key={t.type} value={typeChoice(t.type)}>{typeNames(t.type)} ({fmtInt(t.pages)})</option>] : []))}
             </select>
-          ) : <input value={type} onChange={(e) => setType(e.target.value)} placeholder="any" maxLength={64} />}
+          ) : <input value={typeOf(type)} onChange={(e) => setType(typeChoice(e.target.value))} placeholder="any" maxLength={64} />}
         </label>
         <label className="field">
           <span>Tag</span>

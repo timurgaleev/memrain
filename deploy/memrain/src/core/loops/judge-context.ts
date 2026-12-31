@@ -198,12 +198,13 @@ export function saidSince(row: MentionRow, since: string, needles: readonly stri
 }
 
 /** Plain words for how another loop with the same person ended. */
-function historyLine(r: { loop_type: string; status: string; closed_by: string | null; reply_check_reason: string | null; summary: string; last_activity_at: unknown }): string {
+function historyLine(r: { loop_type: string; status: string; closed_by: string | null; reply_check: string | null; reply_check_reason: string | null; summary: string; last_activity_at: unknown }): string {
   const what = r.loop_type === "unanswered_inbound" ? "reply owed" : r.loop_type.replace(/_/g, " ");
   const how = r.status === "open"
     ? r.reply_check_reason === "reopened by the owner" ? "the owner reopened it: a reply was needed" : "still open"
     : ({
-        owner_not_needed: "the owner said no reply was needed",
+        owner_not_needed: r.reply_check === "not_needed" ? "the owner said no reply was needed" : "the owner closed it",
+        owner_done: "the owner closed it",
         not_reply_needed: "a model judged it not needed, not the owner",
         reply: "the owner replied",
         owner: "the owner closed it",
@@ -251,12 +252,12 @@ export async function gatherJudgeContext(engine: Engine, loop: JudgeLoop, reader
     // Other loops with the same person, and how they ended.
     if (loop.counterparty_key) {
       const params: unknown[] = [loop.counterparty_key, loop.id];
-      const r = await engine.query<{ page_slug: string | null; loop_type: string; status: string; closed_by: string | null; reply_check_reason: string | null; summary: string; last_activity_at: unknown }>(
-        `SELECT l.page_slug, l.loop_type, l.status, l.closed_by, l.reply_check_reason, l.summary, l.last_activity_at
+      const r = await engine.query<{ page_slug: string | null; loop_type: string; status: string; closed_by: string | null; reply_check: string | null; reply_check_reason: string | null; summary: string; last_activity_at: unknown }>(
+        `SELECT l.page_slug, l.loop_type, l.status, l.closed_by, l.reply_check, l.reply_check_reason, l.summary, l.last_activity_at
            FROM open_loops l JOIN pages p ON p.slug = l.page_slug AND p.source_id = l.source_id AND p.deleted_at IS NULL
           WHERE l.counterparty_key = $1 AND l.id <> $2${andSourceScope("l.source_id", reader.readSources, params)}${andFolderSlug("l.source_id", "l.page_slug")}${andFolderPage("l.page_slug")}
             AND ${modelReadablePageSql("p")}${reader.remote ? ` AND ${notDiaryPageSql("p")}` : ""}
-          ORDER BY (l.closed_by = 'owner_not_needed' OR l.reply_check_reason = 'reopened by the owner') DESC, l.last_activity_at DESC, l.id DESC
+          ORDER BY ((l.closed_by = 'owner_not_needed' AND l.reply_check = 'not_needed') OR l.reply_check_reason = 'reopened by the owner') DESC, l.last_activity_at DESC, l.id DESC
           LIMIT 3`,
         params,
       );

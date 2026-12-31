@@ -49,9 +49,10 @@ export function answerOutcome(status: AnswerStatus, code: string | null): string
   switch (status) {
     case "ok": return null;
     case "refused": return "refused";
-    case "budget": return code === "budget_unset" ? "budget_unset" : "budget_exhausted";
+    // A reopened turn comes back with its status and without its code.
+    case "budget": return code || "limit_stopped";
     case "disabled": return "chat_disabled";
-    case "error": return code || "provider_error";
+    case "error": return code || "unanswered";
   }
 }
 
@@ -66,9 +67,13 @@ export interface OutcomeCopy {
   enableHint: boolean;
   /** Point at the daily spending limit, which is not set. */
   limitHint: boolean;
+  /** Point at the daily limit. */
+  spendCheck: boolean;
+  /** Point at the Spend page for the rule that stopped it. */
+  spendStop: boolean;
 }
 
-const COPY: Record<string, Omit<OutcomeCopy, "spendLink" | "enableHint" | "limitHint"> & Partial<OutcomeCopy>> = {
+const COPY: Record<string, Omit<OutcomeCopy, "spendLink" | "enableHint" | "limitHint" | "spendCheck" | "spendStop"> & Partial<OutcomeCopy>> = {
   refused: { title: "Your memory has no answer to this", detail: "Nothing it holds supports an answer. The pages it looked at are listed below.", retry: false },
   budget_exhausted: {
     title: "Today's chat spending limit is used up",
@@ -81,12 +86,25 @@ const COPY: Record<string, Omit<OutcomeCopy, "spendLink" | "enableHint" | "limit
     detail: "Ask answers only inside a daily limit on AI spending, and none is set yet. No model was called and nothing was charged.",
     retry: false, limitHint: true,
   },
+  spend_unchecked: {
+    title: "Memrain could not check spending for the next step",
+    detail: "Try again in a minute.",
+    retry: true, spendCheck: true,
+  },
+  spend_stopped: {
+    title: "A spending rule stopped this answer",
+    detail: "Waiting until tomorrow does not help.",
+    retry: false, spendStop: true,
+  },
+  limit_stopped: { title: "The daily spending limit stopped this answer", detail: "The limit resets at 00:00 UTC each day.", retry: false, spendLink: true },
+  unanswered: { title: "This question got no answer", detail: "Ask it again if you still need one.", retry: true },
   timeout: { title: "The model took too long to answer", detail: "Try again in a moment.", retry: true },
   rate_limited: { title: "The model is busy right now", detail: "The provider asked us to slow down. Try again in a minute.", retry: true },
   network: { title: "The model could not be reached", detail: "A network problem stopped the call. Try again.", retry: true },
   provider_error: { title: "The model returned an error", detail: "No answer was saved. Try again, or pick another model.", retry: true },
   invalid_params: { title: "The server refused this question", detail: "Check that the question is not empty or too long, and that the model is still on the list.", retry: false },
   db_busy: { title: "Memory is busy right now", detail: "The search could not finish. Try again in a moment.", retry: true },
+  search_failed: { title: "The search did not finish", detail: "Try again.", retry: true },
   unconfirmed: {
     title: "The connection closed before the server confirmed this answer",
     detail: "It may not have been kept. Ask again to be sure.",
@@ -97,7 +115,7 @@ const COPY: Record<string, Omit<OutcomeCopy, "spendLink" | "enableHint" | "limit
 
 export function outcomeCopy(code: string): OutcomeCopy {
   const c = COPY[code] ?? { title: "Something went wrong", detail: "The answer did not arrive. Try again.", retry: true };
-  return { spendLink: false, enableHint: false, limitHint: false, ...c };
+  return { spendLink: false, enableHint: false, limitHint: false, spendCheck: false, spendStop: false, ...c };
 }
 
 export function overCap(estimateUsd: number | null, capUsd: number | null): boolean {

@@ -21,6 +21,7 @@
 import type { Storage } from "../storage.ts";
 import { hybridSearch, type SearchHit, type SearchOptions } from "./hybrid.ts";
 import { reciprocalRankFusion } from "../rrf.ts";
+import { hasSpendReason } from "./search-meta.ts";
 
 export interface QueryRefineOptions {
   /** Number of hits to return. Default 5. */
@@ -62,11 +63,22 @@ export async function queryRefine(
   const baseOpts: SearchOptions = { ...(opts.search ?? {}), k: fanout };
   if (opts.sourceIds !== undefined) baseOpts.sourceIds = opts.sourceIds;
 
-  const primary = await hybridSearch(storage, query, baseOpts);
+  // One request: once a paid step is refused, the second search sends none either.
+  let refused = false;
+  const primary = await hybridSearch(storage, query, {
+    ...baseOpts,
+    onMeta: (m) => { refused = hasSpendReason(m.degraded); baseOpts.onMeta?.(m); },
+  });
   // No refine term → behave exactly like search, trimmed to k.
   if (trimmedRefine.length === 0) return primary.slice(0, k);
 
-  const refined = await hybridSearch(storage, trimmedRefine, { ...baseOpts, deferSuperseded: () => {} });
+  const refined = await hybridSearch(storage, trimmedRefine, {
+    ...baseOpts,
+    deferSuperseded: () => {},
+    ...(refused ? { paidOff: true } : {}),
+    // Refused only here: the rows came from a full first search, so this is a missing step and not a search by words.
+    onMeta: (m) => baseOpts.onMeta?.(hasSpendReason(m.degraded) ? { ...m, degraded: [...m.degraded, "paid_step_skipped"] } : m),
+  });
 
   // Index the primary hits by chunkId — they own the candidate set + payloads.
   const byId = new Map<string, SearchHit>();

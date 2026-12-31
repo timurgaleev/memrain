@@ -7,18 +7,27 @@
  * through `putPage`, whose content-hash no-op makes a re-run of an unchanged
  * export write nothing; only parts that changed are mirrored into search.
  * Parts past the session's new end (it shrank) are soft-deleted and dropped
- * from search, within the same source only.
+ * from search, within the same source only; one that somebody else also wrote
+ * is left as it is and counted.
+ *
+ * Imports of one conversation have an order: the time a pushed log was accepted, or an import on this machine began. Each
+ * write and deletion of a part runs under the lock of the first part, which carries the place of the import saved last
+ * (core/capture-order.ts). An import that finds a later place there stops: it writes and deletes nothing more.
  *
  * A session whose parts cannot be written (a part slug owned by another
  * source, or merged away) is reported as failed and the run moves on: one
  * moved or merged session must not strand every session after it.
  */
-import type { Storage } from "../storage.ts";
+import { storageWithin, type Storage } from "../storage.ts";
+import type { Engine } from "../engine/interface.ts";
 import type { EmbedFn } from "../indexer.ts";
-import { deletePage, putPage } from "../pages.ts";
+import { deletePage, lockPageSlugs, putPage } from "../pages.ts";
 import { mirrorPage, removePageFromSearch } from "../page-index.ts";
 import { logIngest } from "../ingest-log.ts";
 import { OperationError } from "../operation-error.ts";
+import { deadlockSafeTransaction } from "../retry.ts";
+import { capturePlace, laterTextOn, markCapture, type CapturePlace } from "../capture-order.ts";
+import { assertPartsFree, PART_WRITERS, partPages, type PartOwner } from "../part-pages.ts";
 import {
   auditRejection,
   auditSecrets,
@@ -43,9 +52,10 @@ import type { TrustTier } from "../trust-tier.ts";
 import { SPEAKER_OWNER_KEY, transcriptImportOwner } from "../speaker-owner.ts";
 import { ownerMemberId } from "../brain-owner.ts";
 import { carryForwardFences, FenceCarryHeldError } from "../fence-carry.ts";
+import { wellFormForJsonb } from "../well-form.ts";
 
 export const TRANSCRIPT_PAGE_TYPE = "conversation";
-const WRITTEN_BY = "transcripts-ingest";
+const WRITTEN_BY = PART_WRITERS.conversation_id;
 /** Slugs listed on the summary ingest_log row; the counts carry the rest. */
 const LOG_SLUG_CAP = 500;
 
@@ -181,6 +191,10 @@ export interface IngestTranscriptsOptions {
    * import) the source alone decides.
    */
   pushedBy?: { memberId?: string };
+  /** When this import was accepted; now, unless a queued job names its own. */
+  place?: CapturePlace;
+  /** Runs in the transaction of every write and deletion, under its page locks; throwing leaves the page as it is. */
+  beforeWrite?: (tx: Engine) => Promise<void>;
 }
 
 export interface IngestTranscriptsResult {
@@ -189,6 +203,10 @@ export interface IngestTranscriptsResult {
   parts_written: number;
   parts_unchanged: number;
   parts_deleted: number;
+  /** Parts past the end of a session that shrank, left because somebody else wrote on them too. */
+  parts_left: number;
+  /** Sessions a newer import of the same conversation is saved for: nothing (more) of them was written. */
+  sessions_older: number;
   /** Credentials found (redacted, or left in place under `flag`). */
   redactions: number;
   /** Parts whose search mirror failed; each also has a page-mirror-failed row. */
@@ -292,15 +310,26 @@ async function truthToWrite(storage: Storage, part: RenderedPart, sourceId: stri
   return body === row.markdown_body ? plain : part.truth;
 }
 
+class OlderImportError extends Error {}
+
 async function writeSession(
   storage: Storage,
   prepared: PreparedSession,
   sourceId: string,
+  place: CapturePlace,
   opts: IngestTranscriptsOptions,
   result: IngestTranscriptsResult,
   touched: string[],
 ): Promise<void> {
   let sessionChanged = false;
+  const owner: PartOwner = { key: "conversation_id", value: wellFormForJsonb(prepared.session.id) };
+  await assertPartsFree(storage.engine(), sourceId, owner, prepared.parts.map((p) => p.slug));
+  const first = `${prepared.base}-p1`;
+  const inOrder = async (tx: Engine, slug: string) => {
+    await lockPageSlugs(tx, first, slug);
+    if (await laterTextOn(tx, first, place)) throw new OlderImportError();
+    await opts.beforeWrite?.(tx);
+  };
   try {
     for (const part of prepared.parts) {
       opts.signal?.throwIfAborted();
@@ -316,6 +345,11 @@ async function writeSession(
         outsideText: true,
         secretOriginals: prepared.originals,
         ...(opts.trustTier ? { trust_tier: opts.trustTier } : {}),
+        beforeWrite: async (tx) => {
+          await inOrder(tx, part.slug);
+          await assertPartsFree(tx, sourceId, owner, [part.slug]);
+        },
+        ...(part.slug === first ? { withinWrite: (tx, written) => markCapture(tx, place, written) } : {}),
       });
       if (put.held) throw new OperationError("conflict", `Import held: ${put.held}`);
       const body = put.outside_body!;
@@ -347,9 +381,19 @@ async function writeSession(
 
     for (const slug of await staleParts(storage, prepared.base, sourceId, prepared.parts.length)) {
       opts.signal?.throwIfAborted();
-      const del = await deletePage(storage, slug, WRITTEN_BY, sourceId);
-      if (del.already_deleted) continue;
-      await removePageFromSearch(storage, slug, sourceId);
+      // Whose page it is, its deletion and its place in search go together under its lock: a page saved here meanwhile is
+      // either seen as another one or comes after.
+      const deleted = await deadlockSafeTransaction(storage.engine(), async (tx) => {
+        await inOrder(tx, slug);
+        const [page] = await partPages(tx, sourceId, owner, [slug]);
+        if (!page?.untouched) return page?.part ? "left" : false;
+        const within = storageWithin(tx);
+        if ((await deletePage(within, slug, WRITTEN_BY, sourceId)).already_deleted) return false;
+        await removePageFromSearch(within, slug, sourceId);
+        return true;
+      });
+      if (deleted === "left") result.parts_left++;
+      if (deleted !== true) continue;
       sessionChanged = true;
       result.parts_deleted++;
       touched.push(slug);
@@ -389,6 +433,8 @@ export async function ingestSessions(
     parts_written: 0,
     parts_unchanged: 0,
     parts_deleted: 0,
+    parts_left: 0,
+    sessions_older: 0,
     redactions: 0,
     mirror_failures: 0,
     mirror_deferred: 0,
@@ -399,6 +445,7 @@ export async function ingestSessions(
   const touched: string[] = [];
   const allow = await allowedSecretFingerprints(engine, sourceId);
   const owner = await importOwner(engine, sourceId, opts.pushedBy);
+  const place = opts.place ?? await capturePlace(engine, "");
 
   for (const session of sessions) {
     opts.signal?.throwIfAborted();
@@ -429,8 +476,12 @@ export async function ingestSessions(
       continue;
     }
     try {
-      await writeSession(storage, prepared, sourceId, opts, result, touched);
+      await writeSession(storage, prepared, sourceId, place, opts, result, touched);
     } catch (e) {
+      if (e instanceof OlderImportError) {
+        result.sessions_older++;
+        continue;
+      }
       if (!(e instanceof OperationError)) throw e;
       result.sessions_failed++;
       result.failed.push({ id: session.id, code: e.code, reason: e.message });
@@ -444,8 +495,8 @@ export async function ingestSessions(
       pages_updated: touched.slice(0, LOG_SLUG_CAP),
       summary:
         `sessions ${result.sessions}, parts written ${result.parts_written}, ` +
-        `unchanged ${result.parts_unchanged}, deleted ${result.parts_deleted}, ` +
-        `rejected ${result.sessions_rejected}, failed ${result.sessions_failed}, ` +
+        `unchanged ${result.parts_unchanged}, deleted ${result.parts_deleted}, left ${result.parts_left}, ` +
+        `older ${result.sessions_older}, rejected ${result.sessions_rejected}, failed ${result.sessions_failed}, ` +
         `redactions ${result.redactions}`,
       source_id: sourceId,
     });

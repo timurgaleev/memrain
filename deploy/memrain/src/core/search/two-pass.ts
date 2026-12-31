@@ -125,12 +125,7 @@ export async function rerank<T extends ChunkPayloadForRerank>(
         // Per-call deadline: a stuck upstream must not hold search hostage.
         { abortSignal: AbortSignal.timeout(timeoutMs) },
       );
-      if (resp.usage) {
-        meter.report({
-          inputTokens: resp.usage.inputTokens ?? 0,
-          outputTokens: resp.usage.outputTokens ?? 0,
-        });
-      }
+      meter.report(resp.usage);
       const text = responseText(resp.output?.message?.content)?.trim() ?? "[]";
       const match = text.match(INDEX_ARRAY);
       if (!match) {
@@ -168,8 +163,8 @@ export async function rerank<T extends ChunkPayloadForRerank>(
       return out;
     });
   } catch (err) {
-    // A budget refusal lands here too: the search already has its results, so
-    // they are returned un-reranked rather than failed after the fact.
+    // A budget refusal lands here too: `onFailure` carries it, and the search
+    // decides whether its results stand without this step.
     const timedOut =
       err instanceof Error &&
       (err.name === "AbortError" || err.name === "TimeoutError");

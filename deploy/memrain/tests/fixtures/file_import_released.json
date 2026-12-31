@@ -1,0 +1,467 @@
+{
+ "about": "What the released code left for one file, stored in part (limit 40) and whole, without and with a note added to the page (takes_add): Pro v0.103.0 and Lite v0.59.0 give the same. Written by running their folder sync and folder push; {id} and {root} stand for the source and its folder.",
+ "sync-cut": {
+  "pages": [
+   {
+    "slug": "folders/{id}/memo-txt",
+    "type": "note",
+    "title": "memo.txt",
+    "compiled_truth": {
+     "source_file": {
+      "path": "memo.txt",
+      "root": "{root}",
+      "size": 196,
+      "mtime": "2026-12-30T10:00:00.000Z",
+      "format": "text",
+      "sha256": "ffb34b582020e62400207d8f00c0e722b7182cc8e3e2af4ee951b8b24245b48d"
+     },
+     "outside_neutralized": 1
+    },
+    "markdown_body": "abc def abc def abc def abc def abc def ",
+    "content_hash": "7fce273f4f559a52f8a6ec63a6e0b34b1fb01ae12ac9b170747af260ebba9d9a",
+    "source_id": "{id}",
+    "trust_tier": "owner"
+   }
+  ],
+  "page_versions": [
+   {
+    "slug": "folders/{id}/memo-txt",
+    "version_n": 1,
+    "hash_prev": null,
+    "hash_new": "7fce273f4f559a52f8a6ec63a6e0b34b1fb01ae12ac9b170747af260ebba9d9a",
+    "body_snapshot": "abc def abc def abc def abc def abc def ",
+    "compiled_truth_snapshot": {
+     "source_file": {
+      "path": "memo.txt",
+      "root": "{root}",
+      "size": 196,
+      "mtime": "2026-12-30T10:00:00.000Z",
+      "format": "text",
+      "sha256": "ffb34b582020e62400207d8f00c0e722b7182cc8e3e2af4ee951b8b24245b48d"
+     },
+     "outside_neutralized": 1
+    },
+    "written_by": "folder:{id}",
+    "source_id": "{id}",
+    "change_reason": null
+   }
+  ],
+  "folder_files": [
+   {
+    "source_id": "{id}",
+    "rel_path": "memo.txt",
+    "slug": "folders/{id}/memo-txt",
+    "size": 196,
+    "mtime_ms": 1798624800000,
+    "sha256": "ffb34b582020e62400207d8f00c0e722b7182cc8e3e2af4ee951b8b24245b48d",
+    "status": "synced",
+    "reason_code": null,
+    "reason": null,
+    "retryable": false
+   }
+  ]
+ },
+ "sync-cut-table": {
+  "pages": [
+   {
+    "slug": "folders/{id}/memo-txt",
+    "type": "note",
+    "title": "memo.txt",
+    "compiled_truth": {
+     "source_file": {
+      "path": "memo.txt",
+      "root": "{root}",
+      "size": 196,
+      "mtime": "2026-12-30T10:00:00.000Z",
+      "format": "text",
+      "sha256": "ffb34b582020e62400207d8f00c0e722b7182cc8e3e2af4ee951b8b24245b48d"
+     }
+    },
+    "markdown_body": "abc def abc def abc def abc def abc def \n\n<!--- memrain:takes:begin -->\n| # | claim | kind | who | weight | since | source |\n| --- | --- | --- | --- | --- | --- | --- |\n| 1 | An added note | take | world | 0.5 |  |  |\n<!--- memrain:takes:end -->\n",
+    "content_hash": "229b8bd1fd6e26f38d7b86c8c3996945652e10ba991071c9eae4828b518d85bf",
+    "source_id": "{id}",
+    "trust_tier": "owner"
+   }
+  ],
+  "page_versions": [
+   {
+    "slug": "folders/{id}/memo-txt",
+    "version_n": 1,
+    "hash_prev": null,
+    "hash_new": "7fce273f4f559a52f8a6ec63a6e0b34b1fb01ae12ac9b170747af260ebba9d9a",
+    "body_snapshot": "abc def abc def abc def abc def abc def ",
+    "compiled_truth_snapshot": {
+     "source_file": {
+      "path": "memo.txt",
+      "root": "{root}",
+      "size": 196,
+      "mtime": "2026-12-30T10:00:00.000Z",
+      "format": "text",
+      "sha256": "ffb34b582020e62400207d8f00c0e722b7182cc8e3e2af4ee951b8b24245b48d"
+     },
+     "outside_neutralized": 1
+    },
+    "written_by": "folder:{id}",
+    "source_id": "{id}",
+    "change_reason": null
+   },
+   {
+    "slug": "folders/{id}/memo-txt",
+    "version_n": 2,
+    "hash_prev": "7fce273f4f559a52f8a6ec63a6e0b34b1fb01ae12ac9b170747af260ebba9d9a",
+    "hash_new": "229b8bd1fd6e26f38d7b86c8c3996945652e10ba991071c9eae4828b518d85bf",
+    "body_snapshot": "abc def abc def abc def abc def abc def \n\n<!--- memrain:takes:begin -->\n| # | claim | kind | who | weight | since | source |\n| --- | --- | --- | --- | --- | --- | --- |\n| 1 | An added note | take | world | 0.5 |  |  |\n<!--- memrain:takes:end -->\n",
+    "compiled_truth_snapshot": {
+     "source_file": {
+      "path": "memo.txt",
+      "root": "{root}",
+      "size": 196,
+      "mtime": "2026-12-30T10:00:00.000Z",
+      "format": "text",
+      "sha256": "ffb34b582020e62400207d8f00c0e722b7182cc8e3e2af4ee951b8b24245b48d"
+     }
+    },
+    "written_by": "takes_add",
+    "source_id": "{id}",
+    "change_reason": null
+   }
+  ],
+  "folder_files": [
+   {
+    "source_id": "{id}",
+    "rel_path": "memo.txt",
+    "slug": "folders/{id}/memo-txt",
+    "size": 196,
+    "mtime_ms": 1798624800000,
+    "sha256": "ffb34b582020e62400207d8f00c0e722b7182cc8e3e2af4ee951b8b24245b48d",
+    "status": "synced",
+    "reason_code": null,
+    "reason": null,
+    "retryable": false
+   }
+  ]
+ },
+ "sync-whole": {
+  "pages": [
+   {
+    "slug": "folders/{id}/memo-txt",
+    "type": "note",
+    "title": "memo.txt",
+    "compiled_truth": {
+     "source_file": {
+      "path": "memo.txt",
+      "root": "{root}",
+      "size": 196,
+      "mtime": "2026-12-30T10:00:00.000Z",
+      "format": "text",
+      "sha256": "ffb34b582020e62400207d8f00c0e722b7182cc8e3e2af4ee951b8b24245b48d"
+     },
+     "outside_neutralized": 1
+    },
+    "markdown_body": "abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def tail",
+    "content_hash": "ffb34b582020e62400207d8f00c0e722b7182cc8e3e2af4ee951b8b24245b48d",
+    "source_id": "{id}",
+    "trust_tier": "owner"
+   }
+  ],
+  "page_versions": [
+   {
+    "slug": "folders/{id}/memo-txt",
+    "version_n": 1,
+    "hash_prev": null,
+    "hash_new": "ffb34b582020e62400207d8f00c0e722b7182cc8e3e2af4ee951b8b24245b48d",
+    "body_snapshot": "abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def tail",
+    "compiled_truth_snapshot": {
+     "source_file": {
+      "path": "memo.txt",
+      "root": "{root}",
+      "size": 196,
+      "mtime": "2026-12-30T10:00:00.000Z",
+      "format": "text",
+      "sha256": "ffb34b582020e62400207d8f00c0e722b7182cc8e3e2af4ee951b8b24245b48d"
+     },
+     "outside_neutralized": 1
+    },
+    "written_by": "folder:{id}",
+    "source_id": "{id}",
+    "change_reason": null
+   }
+  ],
+  "folder_files": [
+   {
+    "source_id": "{id}",
+    "rel_path": "memo.txt",
+    "slug": "folders/{id}/memo-txt",
+    "size": 196,
+    "mtime_ms": 1798624800000,
+    "sha256": "ffb34b582020e62400207d8f00c0e722b7182cc8e3e2af4ee951b8b24245b48d",
+    "status": "synced",
+    "reason_code": null,
+    "reason": null,
+    "retryable": false
+   }
+  ]
+ },
+ "sync-whole-table": {
+  "pages": [
+   {
+    "slug": "folders/{id}/memo-txt",
+    "type": "note",
+    "title": "memo.txt",
+    "compiled_truth": {
+     "source_file": {
+      "path": "memo.txt",
+      "root": "{root}",
+      "size": 196,
+      "mtime": "2026-12-30T10:00:00.000Z",
+      "format": "text",
+      "sha256": "ffb34b582020e62400207d8f00c0e722b7182cc8e3e2af4ee951b8b24245b48d"
+     }
+    },
+    "markdown_body": "abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def tail\n\n<!--- memrain:takes:begin -->\n| # | claim | kind | who | weight | since | source |\n| --- | --- | --- | --- | --- | --- | --- |\n| 1 | An added note | take | world | 0.5 |  |  |\n<!--- memrain:takes:end -->\n",
+    "content_hash": "db087a98b86f7963c8cbbd67740deaba88d90f36a7d7b67f32487d5136c8ebba",
+    "source_id": "{id}",
+    "trust_tier": "owner"
+   }
+  ],
+  "page_versions": [
+   {
+    "slug": "folders/{id}/memo-txt",
+    "version_n": 1,
+    "hash_prev": null,
+    "hash_new": "ffb34b582020e62400207d8f00c0e722b7182cc8e3e2af4ee951b8b24245b48d",
+    "body_snapshot": "abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def tail",
+    "compiled_truth_snapshot": {
+     "source_file": {
+      "path": "memo.txt",
+      "root": "{root}",
+      "size": 196,
+      "mtime": "2026-12-30T10:00:00.000Z",
+      "format": "text",
+      "sha256": "ffb34b582020e62400207d8f00c0e722b7182cc8e3e2af4ee951b8b24245b48d"
+     },
+     "outside_neutralized": 1
+    },
+    "written_by": "folder:{id}",
+    "source_id": "{id}",
+    "change_reason": null
+   },
+   {
+    "slug": "folders/{id}/memo-txt",
+    "version_n": 2,
+    "hash_prev": "ffb34b582020e62400207d8f00c0e722b7182cc8e3e2af4ee951b8b24245b48d",
+    "hash_new": "db087a98b86f7963c8cbbd67740deaba88d90f36a7d7b67f32487d5136c8ebba",
+    "body_snapshot": "abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def tail\n\n<!--- memrain:takes:begin -->\n| # | claim | kind | who | weight | since | source |\n| --- | --- | --- | --- | --- | --- | --- |\n| 1 | An added note | take | world | 0.5 |  |  |\n<!--- memrain:takes:end -->\n",
+    "compiled_truth_snapshot": {
+     "source_file": {
+      "path": "memo.txt",
+      "root": "{root}",
+      "size": 196,
+      "mtime": "2026-12-30T10:00:00.000Z",
+      "format": "text",
+      "sha256": "ffb34b582020e62400207d8f00c0e722b7182cc8e3e2af4ee951b8b24245b48d"
+     }
+    },
+    "written_by": "takes_add",
+    "source_id": "{id}",
+    "change_reason": null
+   }
+  ],
+  "folder_files": [
+   {
+    "source_id": "{id}",
+    "rel_path": "memo.txt",
+    "slug": "folders/{id}/memo-txt",
+    "size": 196,
+    "mtime_ms": 1798624800000,
+    "sha256": "ffb34b582020e62400207d8f00c0e722b7182cc8e3e2af4ee951b8b24245b48d",
+    "status": "synced",
+    "reason_code": null,
+    "reason": null,
+    "retryable": false
+   }
+  ]
+ },
+ "push-cut": {
+  "pages": [
+   {
+    "slug": "folders/{id}/memo-txt",
+    "type": "note",
+    "title": null,
+    "compiled_truth": {},
+    "markdown_body": "> Source file: `memo.txt` (modified 2026-12-30T10:00:00.000Z)\n\nabc def abc def abc def abc def abc def ",
+    "content_hash": "d402d5cc12d7c9c5ac69cd859c46c2315d3f66ccb4c4ac8542b48bf108f9b5c1",
+    "source_id": "{id}",
+    "trust_tier": "agent"
+   }
+  ],
+  "page_versions": [
+   {
+    "slug": "folders/{id}/memo-txt",
+    "version_n": 1,
+    "hash_prev": null,
+    "hash_new": "d402d5cc12d7c9c5ac69cd859c46c2315d3f66ccb4c4ac8542b48bf108f9b5c1",
+    "body_snapshot": "> Source file: `memo.txt` (modified 2026-12-30T10:00:00.000Z)\n\nabc def abc def abc def abc def abc def ",
+    "compiled_truth_snapshot": {},
+    "written_by": "webhook:laptop",
+    "source_id": "{id}",
+    "change_reason": null
+   }
+  ],
+  "folder_files": [],
+  "state": {
+   "version": 1,
+   "files": {
+    "memo.txt": {
+     "slug": "folders/{id}/memo-txt",
+     "size": 196,
+     "mtime_ms": 1798624800000,
+     "sha256": "ffb34b582020e62400207d8f00c0e722b7182cc8e3e2af4ee951b8b24245b48d",
+     "status": "sent"
+    }
+   }
+  }
+ },
+ "push-cut-table": {
+  "pages": [
+   {
+    "slug": "folders/{id}/memo-txt",
+    "type": "note",
+    "title": null,
+    "compiled_truth": {},
+    "markdown_body": "> Source file: `memo.txt` (modified 2026-12-30T10:00:00.000Z)\n\nabc def abc def abc def abc def abc def \n\n<!--- memrain:takes:begin -->\n| # | claim | kind | who | weight | since | source |\n| --- | --- | --- | --- | --- | --- | --- |\n| 1 | An added note | take | world | 0.5 |  |  |\n<!--- memrain:takes:end -->\n",
+    "content_hash": "c1a080e5d88e8e70decda0f9412df48426293a5b135af4558858d881673a37f6",
+    "source_id": "{id}",
+    "trust_tier": "agent"
+   }
+  ],
+  "page_versions": [
+   {
+    "slug": "folders/{id}/memo-txt",
+    "version_n": 1,
+    "hash_prev": null,
+    "hash_new": "d402d5cc12d7c9c5ac69cd859c46c2315d3f66ccb4c4ac8542b48bf108f9b5c1",
+    "body_snapshot": "> Source file: `memo.txt` (modified 2026-12-30T10:00:00.000Z)\n\nabc def abc def abc def abc def abc def ",
+    "compiled_truth_snapshot": {},
+    "written_by": "webhook:laptop",
+    "source_id": "{id}",
+    "change_reason": null
+   },
+   {
+    "slug": "folders/{id}/memo-txt",
+    "version_n": 2,
+    "hash_prev": "d402d5cc12d7c9c5ac69cd859c46c2315d3f66ccb4c4ac8542b48bf108f9b5c1",
+    "hash_new": "c1a080e5d88e8e70decda0f9412df48426293a5b135af4558858d881673a37f6",
+    "body_snapshot": "> Source file: `memo.txt` (modified 2026-12-30T10:00:00.000Z)\n\nabc def abc def abc def abc def abc def \n\n<!--- memrain:takes:begin -->\n| # | claim | kind | who | weight | since | source |\n| --- | --- | --- | --- | --- | --- | --- |\n| 1 | An added note | take | world | 0.5 |  |  |\n<!--- memrain:takes:end -->\n",
+    "compiled_truth_snapshot": {},
+    "written_by": "takes_add",
+    "source_id": "{id}",
+    "change_reason": null
+   }
+  ],
+  "folder_files": [],
+  "state": {
+   "version": 1,
+   "files": {
+    "memo.txt": {
+     "slug": "folders/{id}/memo-txt",
+     "size": 196,
+     "mtime_ms": 1798624800000,
+     "sha256": "ffb34b582020e62400207d8f00c0e722b7182cc8e3e2af4ee951b8b24245b48d",
+     "status": "sent"
+    }
+   }
+  }
+ },
+ "push-whole": {
+  "pages": [
+   {
+    "slug": "folders/{id}/memo-txt",
+    "type": "note",
+    "title": null,
+    "compiled_truth": {},
+    "markdown_body": "> Source file: `memo.txt` (modified 2026-12-30T10:00:00.000Z)\n\nabc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def tail",
+    "content_hash": "fc18d6ce87e0c8cae1f340553b99c1ef0ad473b6a86b4de9f412b9a2f1e99da7",
+    "source_id": "{id}",
+    "trust_tier": "agent"
+   }
+  ],
+  "page_versions": [
+   {
+    "slug": "folders/{id}/memo-txt",
+    "version_n": 1,
+    "hash_prev": null,
+    "hash_new": "fc18d6ce87e0c8cae1f340553b99c1ef0ad473b6a86b4de9f412b9a2f1e99da7",
+    "body_snapshot": "> Source file: `memo.txt` (modified 2026-12-30T10:00:00.000Z)\n\nabc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def tail",
+    "compiled_truth_snapshot": {},
+    "written_by": "webhook:laptop",
+    "source_id": "{id}",
+    "change_reason": null
+   }
+  ],
+  "folder_files": [],
+  "state": {
+   "version": 1,
+   "files": {
+    "memo.txt": {
+     "slug": "folders/{id}/memo-txt",
+     "size": 196,
+     "mtime_ms": 1798624800000,
+     "sha256": "ffb34b582020e62400207d8f00c0e722b7182cc8e3e2af4ee951b8b24245b48d",
+     "status": "sent"
+    }
+   }
+  }
+ },
+ "push-whole-table": {
+  "pages": [
+   {
+    "slug": "folders/{id}/memo-txt",
+    "type": "note",
+    "title": null,
+    "compiled_truth": {},
+    "markdown_body": "> Source file: `memo.txt` (modified 2026-12-30T10:00:00.000Z)\n\nabc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def tail\n\n<!--- memrain:takes:begin -->\n| # | claim | kind | who | weight | since | source |\n| --- | --- | --- | --- | --- | --- | --- |\n| 1 | An added note | take | world | 0.5 |  |  |\n<!--- memrain:takes:end -->\n",
+    "content_hash": "984894546ed663d5ea4bbd49bd167c9fd541c5e5a5cfbb0ad1e2309bf99926f4",
+    "source_id": "{id}",
+    "trust_tier": "agent"
+   }
+  ],
+  "page_versions": [
+   {
+    "slug": "folders/{id}/memo-txt",
+    "version_n": 1,
+    "hash_prev": null,
+    "hash_new": "fc18d6ce87e0c8cae1f340553b99c1ef0ad473b6a86b4de9f412b9a2f1e99da7",
+    "body_snapshot": "> Source file: `memo.txt` (modified 2026-12-30T10:00:00.000Z)\n\nabc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def tail",
+    "compiled_truth_snapshot": {},
+    "written_by": "webhook:laptop",
+    "source_id": "{id}",
+    "change_reason": null
+   },
+   {
+    "slug": "folders/{id}/memo-txt",
+    "version_n": 2,
+    "hash_prev": "fc18d6ce87e0c8cae1f340553b99c1ef0ad473b6a86b4de9f412b9a2f1e99da7",
+    "hash_new": "984894546ed663d5ea4bbd49bd167c9fd541c5e5a5cfbb0ad1e2309bf99926f4",
+    "body_snapshot": "> Source file: `memo.txt` (modified 2026-12-30T10:00:00.000Z)\n\nabc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def abc def tail\n\n<!--- memrain:takes:begin -->\n| # | claim | kind | who | weight | since | source |\n| --- | --- | --- | --- | --- | --- | --- |\n| 1 | An added note | take | world | 0.5 |  |  |\n<!--- memrain:takes:end -->\n",
+    "compiled_truth_snapshot": {},
+    "written_by": "takes_add",
+    "source_id": "{id}",
+    "change_reason": null
+   }
+  ],
+  "folder_files": [],
+  "state": {
+   "version": 1,
+   "files": {
+    "memo.txt": {
+     "slug": "folders/{id}/memo-txt",
+     "size": 196,
+     "mtime_ms": 1798624800000,
+     "sha256": "ffb34b582020e62400207d8f00c0e722b7182cc8e3e2af4ee951b8b24245b48d",
+     "status": "sent"
+    }
+   }
+  }
+ }
+}

@@ -123,7 +123,7 @@ export async function classifyContacts(
 /**
  * Settle one contact page's identity after it was written: link, list for
  * review, or neither, replacing whatever this rule recorded for it before.
- * `fence` runs last in the transaction, and undoes it when it throws.
+ * `fence` runs first in the transaction, and writes nothing when it throws.
  */
 export async function settleContactIdentity(
   engine: Engine,
@@ -135,6 +135,7 @@ export async function settleContactIdentity(
   const verdict = (await classifyContacts(engine, [{ emails, phones }]))[0]!;
   const person = verdict.outcome === "linked" ? verdict.person : null;
   await engine.transaction(async (tx) => {
+    await fence?.(tx);
     await tx.query(
       `DELETE FROM links WHERE source_slug = $1 AND source_id = $2 AND origin_slug = $1 AND link_source = '${CONTACTS_LINK_SOURCE}'
           AND ($3::text IS NULL OR target_slug <> $3)`,
@@ -158,7 +159,6 @@ export async function settleContactIdentity(
     } else {
       await tx.query(`DELETE FROM contact_identity_reviews WHERE source_id = $1 AND contact_slug = $2`, [page.sourceId, page.slug]);
     }
-    await fence?.(tx);
   });
   return verdict;
 }
@@ -175,8 +175,8 @@ export async function settleContactIdentity(
  */
 export async function resettleContactIdentities(engine: Engine, sourceId: string, fence?: (tx: Engine) => Promise<void>, limit = 2000): Promise<number> {
   const write = (sql: string, params: unknown[]) => engine.transaction(async (tx) => {
-    await tx.query(sql, params);
     await fence?.(tx);
+    await tx.query(sql, params);
   });
   const setConfig = (values: Record<string, string>) => write(
     `INSERT INTO config (key, value, updated_at) SELECT k, v, now() FROM unnest($1::text[], $2::text[]) AS t(k, v)

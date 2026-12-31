@@ -15,6 +15,9 @@ import {
   skillify,
   validateSkill,
 } from "../src/core/skillify.ts";
+import { useStubLedger } from "./helpers/stub-ledger.ts";
+
+useStubLedger();
 
 function stubClient(text: string) {
   return {

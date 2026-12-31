@@ -219,11 +219,9 @@ export interface EvalKnobConfig {
   backlinkBoost?: boolean;
   tokenBudget?: number;
   dedupTypeRatio?: number;
-  /** MEMRAIN_* variables set for this config's queries only. */
+  /** Search settings (EVAL_ENV_KNOBS) set for this config's queries only. */
   env?: Record<string, string>;
 }
-
-const ENV_KEY = /^MEMRAIN_[A-Z0-9_]+$/;
 
 /** Parse a knob config from inline JSON or a file path. */
 export function parseEvalConfig(pathOrJson: string): EvalKnobConfig {
@@ -241,21 +239,14 @@ export function parseEvalConfig(pathOrJson: string): EvalKnobConfig {
     if (!env || typeof env !== "object" || Array.isArray(env)) {
       throw new Error("eval config: env must be an object of MEMRAIN_* strings");
     }
-    for (const [key, value] of Object.entries(env)) {
-      // Only the brain's own settings: an eval config is no place to change
-      // credentials or process-wide variables.
-      if (!ENV_KEY.test(key) || typeof value !== "string") {
-        throw new Error(
-          `eval config: env entry ${key} must be a MEMRAIN_* name with a string value`,
-        );
-      }
-    }
+    assertSearchSettings(env as Record<string, unknown>);
   }
   return parsed as EvalKnobConfig;
 }
 
 /** The env-plane part of a config, as variables to set. */
 function knobEnv(cfg: EvalKnobConfig): Record<string, string> {
+  assertSearchSettings(cfg.env ?? {});
   return {
     ...(cfg.env ?? {}),
     ...(cfg.dedupTypeRatio !== undefined
@@ -388,6 +379,39 @@ const RANKING_ENV_KNOBS: readonly string[] = [
   "MEMRAIN_UTILITY_MODEL",
 ];
 
+/** Every setting an eval config's `env` may carry: the ranking knobs above and those `resolveSearchKnobs` and the arms read. */
+const EVAL_ENV_KNOBS: ReadonlySet<string> = new Set([
+  ...RANKING_ENV_KNOBS,
+  "MEMRAIN_ALIAS_FANOUT_MAX",
+  "MEMRAIN_BACKLINK_BOOST",
+  "MEMRAIN_COSINE_RESCORE",
+  "MEMRAIN_ENTITY_ANCHOR",
+  "MEMRAIN_GRAPH_SIGNALS",
+  "MEMRAIN_MAXPOOL",
+  "MEMRAIN_QUERY_EXPANSION",
+  "MEMRAIN_RELATIONAL_ARM",
+  "MEMRAIN_RELATIONAL_CHAIN",
+  "MEMRAIN_RELATIONAL_RERANK_PIN",
+  "MEMRAIN_RERANK",
+  "MEMRAIN_RERANK_BEDROCK_MODEL",
+  "MEMRAIN_RERANK_GATE",
+  "MEMRAIN_RERANK_PROVIDER",
+  "MEMRAIN_RERANK_TIMEOUT_MS",
+  "MEMRAIN_SEARCH_COLLAPSE",
+  "MEMRAIN_SEARCH_MODE",
+  "MEMRAIN_SEARCH_SNIPPET_CHARS",
+  "MEMRAIN_TITLE_ARM",
+]);
+
+/** A config may change how search ranks, never what may be spent, what it costs, or who may read. */
+function assertSearchSettings(env: Record<string, unknown>): void {
+  for (const [key, value] of Object.entries(env)) {
+    if (!EVAL_ENV_KNOBS.has(key) || typeof value !== "string") {
+      throw new Error(`eval config: env entry ${key} must be a MEMRAIN_* search setting with a string value`);
+    }
+  }
+}
+
 /**
  * Run fingerprint over what the search actually runs with: the knobs as
  * hybridSearch resolves them (explicit config, then MEMRAIN_* env, then the
@@ -519,6 +543,7 @@ async function defaultSearchFn(
   const hits = await hybridSearch(storage, query, {
     k: k * PAGE_OVERFETCH,
     noCache: true,
+    refuseOverLimit: true,
     ...(sourceIds ? { sourceIds } : {}),
     ...(cfg.rrfK !== undefined ? { rrfK: cfg.rrfK } : {}),
     ...(cfg.expansion !== undefined ? { expansion: cfg.expansion } : {}),

@@ -37,7 +37,7 @@ import { fenceAsData } from "../llm/sanitize.ts";
 import { modelReadablePageSql } from "../model-read-opt-out.ts";
 import { quarantineFilterFragment } from "../quarantine.ts";
 import { PAGE_MIRROR_PATH_SQL } from "../page-index.ts";
-import { ownerOnlySource, recordDerivationOrigins } from "../owner-only.ts";
+import { ownersPrivateSources, recordDerivationOrigins } from "../owner-only.ts";
 import { recordLineageRefs } from "../folder-rules.ts";
 import { verifyQuotes, unverifiedQuotesFrontmatter } from "./quote-verify.ts";
 import { ownerSourceSql } from "./enrich-thin.ts";
@@ -186,7 +186,7 @@ export async function decidePeopleCandidate(engine: Engine, slug: string, status
 /** What keeps an approved person's page from being written now: no owner-only source to write into, or the day's money is used up. */
 export async function peopleSynthBlocked(engine: Engine, env: NodeJS.ProcessEnv = process.env): Promise<"no_source" | "daily_limit" | null> {
   const target = (env.MEMRAIN_PEOPLE_SYNTH_SOURCE ?? "").trim();
-  if (target === "" || !(await ownerOnlySource(engine, target))) return "no_source";
+  if (target === "" || (await ownersPrivateSources(engine, target)).length === 0) return "no_source";
   return (await roleDaySpendUsd(engine, PEOPLE_SYNTH_ROLE)) >= peopleSynthDailyCapUsd(env) ? "daily_limit" : null;
 }
 
@@ -291,7 +291,7 @@ async function run(storage: Storage, opts: PeopleSynthOptions, env: NodeJS.Proce
   const engine = storage.engine();
   const target = (env.MEMRAIN_PEOPLE_SYNTH_SOURCE ?? "").trim();
   // Private means owner-only: anything else could open the page to a member.
-  if (target === "" || !(await ownerOnlySource(engine, target))) {
+  if (target === "" || (await ownersPrivateSources(engine, target)).length === 0) {
     return { ...result, reason: "MEMRAIN_PEOPLE_SYNTH_SOURCE must name an owner-only source (memrain sources owner-only <id> on)" };
   }
   const approved = await engine.query<{ slug: string }>(
@@ -327,7 +327,7 @@ async function run(storage: Storage, opts: PeopleSynthOptions, env: NodeJS.Proce
     await engine.query(`UPDATE people_candidates SET attempts = attempts + 1 WHERE slug = $1`, [slug]);
     let markdown = "";
     try {
-      const resp = await budget.track(() => sonnet({ system: SYSTEM_PROMPT, user: prompt, maxTokens: MAX_OUTPUT_TOKENS, temperature: 0 }));
+      const resp = await budget.track(hold, () => sonnet({ system: SYSTEM_PROMPT, user: prompt, maxTokens: MAX_OUTPUT_TOKENS, temperature: 0 }));
       try {
         budget.settle(hold, resp.modelId, resp.usage);
       } catch (e) {
@@ -357,7 +357,7 @@ async function run(storage: Storage, opts: PeopleSynthOptions, env: NodeJS.Proce
         // rejection takes too). Either failing rolls the page back.
         withinWrite: async (tx, written) => {
           if (written.held !== undefined) throw new PeopleWriteRefused(`${slug}: held by the write gate`);
-          if (!(await ownerOnlySource(tx, target, true))) throw new PeopleWriteRefused(`${target}: no longer owner-only; nothing written`);
+          if ((await ownersPrivateSources(tx, target, true)).length === 0) throw new PeopleWriteRefused(`${target}: no longer owner-only; nothing written`);
           const decision = await tx.query<{ status: string }>(`SELECT status FROM people_candidates WHERE slug = $1 FOR UPDATE`, [slug]);
           if (decision.rows[0]?.status !== "approved") throw new PeopleWriteRefused(`${slug}: no longer approved; nothing written`);
           await recordDerivationOrigins(tx, "page", slug, target, inputs);

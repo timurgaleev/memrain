@@ -15,7 +15,6 @@
 import {
   BedrockRuntimeClient,
   ConverseCommand,
-  ValidationException,
   type SystemContentBlock,
 } from "@aws-sdk/client-bedrock-runtime";
 import { resolveModel, type ModelFeature } from "./resolve-model.ts";
@@ -24,12 +23,11 @@ import {
   bedrockClientConfig,
   chatTimeoutMs,
   generationFields,
-  noteCacheRefused,
   reasoningTimeoutMs,
   responseText,
-  withInflightCap,
+  withUncachedFallback,
 } from "./gateway.ts";
-import { chargeableUsage, trackedInvoke, type ReportedUsage } from "../budget.ts";
+import { chargeableUsage, countedUsage, reportedCostUsd, trackedInvoke, type ReportedUsage } from "../budget.ts";
 
 /** EU cross-region inference profile for Claude Sonnet 5.5 (no version suffix).
  *  Override via MEMRAIN_FACTS_MODEL (e.g. `eu.anthropic.claude-haiku-5-5` for
@@ -41,6 +39,8 @@ export interface SonnetCallInput {
   user: string;
   maxTokens: number;
   temperature?: number;
+  /** The caller's cancellation: once aborted, nothing more is sent. */
+  signal?: AbortSignal;
 }
 
 export interface SonnetUsage {
@@ -53,6 +53,8 @@ export interface SonnetCallResult {
   modelId: string;
   /** Prompt-cache tokens already folded in at their rates (`chargeableUsage`), so a BudgetTracker prices it right. */
   usage: SonnetUsage;
+  /** What the ledger charged, from the counts as they came: folded into `usage` they may fall into another price tier. Null when the answer left out a count. */
+  costUsd?: number | null;
   /**
    * Bedrock Converse's `stopReason` — "end_turn", "max_tokens",
    * "stop_sequence", … A caller that parses structured output needs it to tell
@@ -136,38 +138,27 @@ export async function callSonnet(
   const region = opts.region ?? awsRegion();
   const modelId = resolveFactsModel(opts.modelId, opts.feature);
   const c = opts.client ?? client(region);
-  return trackedInvoke(
+  const send = (withCache: boolean): Promise<SonnetCallResult> => trackedInvoke(
     {
       operation: opts.operation ?? DEFAULT_REASONING_SPEND_OP,
       model: modelId,
       // The system prompt may be written to the cache (~125% of the input rate).
       worstCase: { input: input.user, cachedInput: input.system, maxOutputTokens: input.maxTokens },
+      slot: true,
       ...(opts.maxAttempts !== undefined ? { maxAttempts: opts.maxAttempts } : {}),
+      ...(input.signal ? { signal: input.signal } : {}),
     },
     async (meter) => {
-      const send = (withCache: boolean) =>
-        withInflightCap(() =>
-          c.send(
-            new ConverseCommand({
-              modelId,
-              system: systemBlocks(input.system, withCache),
-              messages: [{ role: "user", content: [{ text: input.user }] }],
-              ...generationFields(modelId, input.maxTokens, input.temperature ?? 0),
-            }),
-            { requestTimeout: chatTimeoutMs(reasoningTimeoutMs(), input.maxTokens) },
-          ),
-        );
-      let resp;
-      try {
-        resp = await send(true);
-      } catch (err) {
-        // Fail-safe, as on the utility tier: a model or region that cannot cache
-        // rejects the cachePoint; one uncached retry is the same logical call.
-        if (!(err instanceof ValidationException)) throw err;
-        resp = await send(false);
-        // Counted only once the unmarked request is accepted: then the marker is what was refused.
-        noteCacheRefused(modelId, err);
-      }
+      const resp = await c.send(
+        new ConverseCommand({
+          modelId,
+          system: systemBlocks(input.system, withCache),
+          messages: [{ role: "user", content: [{ text: input.user }] }],
+          ...generationFields(modelId, input.maxTokens, input.temperature ?? 0),
+        }),
+        // Not handed the signal: a request on its way is billed anyway, and only its answer says how much.
+        { requestTimeout: chatTimeoutMs(reasoningTimeoutMs(), input.maxTokens) },
+      );
       const text = responseText(resp.output?.message?.content) ?? "";
       const u = resp.usage;
       const reported: ReportedUsage = {
@@ -176,15 +167,17 @@ export async function callSonnet(
         ...(u?.cacheReadInputTokens != null ? { cacheReadInputTokens: u.cacheReadInputTokens } : {}),
         ...(u?.cacheWriteInputTokens != null ? { cacheWriteInputTokens: u.cacheWriteInputTokens } : {}),
       };
-      meter.report(reported);
+      meter.report(u);
       return {
         text,
         modelId,
         usage: chargeableUsage(reported),
+        costUsd: countedUsage(u) ? reportedCostUsd(modelId, reported) : null,
         ...(resp.stopReason ? { stopReason: resp.stopReason } : {}),
       };
     },
   );
+  return withUncachedFallback(modelId, send);
 }
 
 export function resolveSonnetFn(

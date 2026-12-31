@@ -13,13 +13,15 @@ import {
 } from "../lib/passkey.ts";
 import { failureCode, passkeysUsableHere, register } from "../lib/passkey-ceremony.ts";
 
-type Step = "checking" | "unsupported" | "unconfigured" | "ready" | "codes";
+/** `unknown`: the server did not answer the question, which says nothing about whether passkeys work. */
+type Step = "checking" | "unsupported" | "unconfigured" | "unknown" | "ready" | "codes";
 
 // Opening the page spends nothing: the setup link is redeemed only when the
 // person clicks "Create passkey", after the checks below have passed, so a
 // link preview or an in-app browser cannot use it up.
 export function EnrollPage({ onDone }: { onDone: () => void }) {
   const [step, setStep] = useState<Step>("checking");
+  const [asked, setAsked] = useState(0);
   const [label, setLabel] = useState("This device");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -29,15 +31,17 @@ export function EnrollPage({ onDone }: { onDone: () => void }) {
 
   useEffect(() => {
     let live = true;
+    setStep("checking");
     passkeyApi.status()
       .then((r) => {
         if (!live) return;
-        if (!(r.ok && r.body.available === true)) setStep("unconfigured");
+        if (!r.ok) setStep("unknown");
+        else if (r.body.available !== true) setStep("unconfigured");
         else setStep(passkeysUsableHere() ? "ready" : "unsupported");
       })
-      .catch(() => { if (live) setStep("unconfigured"); });
+      .catch(() => { if (live) setStep("unknown"); });
     return () => { live = false; };
-  }, []);
+  }, [asked]);
 
   const finish = () => {
     setEnrollSource(null);
@@ -95,6 +99,16 @@ export function EnrollPage({ onDone }: { onDone: () => void }) {
         <div className="login-logo">memrain</div>
 
         {step === "checking" && <div className="muted small">Checking this browser...</div>}
+
+        {step === "unknown" && (
+          <>
+            <div className="notice" role="alert">
+              We could not check whether passkeys work here. Your setup link is not used up.{" "}
+              <button type="button" className="btn-link" onClick={() => setAsked((n) => n + 1)}>Try again</button>
+            </div>
+            <div className="login-hint"><a href="#login">Back to sign in</a></div>
+          </>
+        )}
 
         {step === "unconfigured" && (
           <div className="notice">

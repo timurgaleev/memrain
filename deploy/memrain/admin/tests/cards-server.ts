@@ -35,6 +35,8 @@ export async function cardsRoute(request: Request): Promise<Response | null> {
         return Response.json({ ok: true, applied: "live", feeds: cards.feeds });
       case "/admin/api/works/sync":
         return Response.json({ ok: true, catalog: 14, results: cards.feeds.map((f) => ({ feed: f.label, ok: true, works: 7, written: 2, unchanged: 5, kept: 0 })) });
+      case "/admin/api/batch-lane/resend":
+        return Response.json({ ok: true, collected: false });
       case "/admin/api/rerank/test":
         return Response.json(body.choice === "bedrock"
           ? { ok: false, model: "amazon.rerank-v1:0", region: "eu-central-1", problem: "No permission to call amazon.rerank-v1:0 in eu-central-1. Allow this server's AWS role to use it there." }
@@ -69,10 +71,10 @@ export async function cardsRoute(request: Request): Promise<Response | null> {
         MEMRAIN_FACTS_BACKFILL_BUDGET_USD: row({ key: "MEMRAIN_FACTS_BACKFILL_BUDGET_USD", label: "Facts backfill budget (USD)", default: "1.0", apply: "restart", risk: "step_up" }),
       },
       database: "ok", requested: false, role: "unset", bucket: "unset", model: "sonnet", rate: 0.5, min_records: 100,
-      min_batch_usd: 4.8, open_jobs: 0,
+      min_batch_usd: 4.8, open_jobs: 0, waiting: { requests: 0, usd: 0 }, missing: [],
       blockers: [
         { code: "no_role_bucket", text: "The batch role and storage bucket are not set. Whoever runs the server creates them first; then enter both below." },
-        { code: "cap_too_small", text: "One fact-extraction run may spend $1.00, but the smallest batch (100 pages) is held at up to $4.80 at once. Raise that limit to at least $4.80, or the pages go the normal way at the full price." },
+        { code: "cap_too_small", text: "One fact-extraction run may spend $1.00, but the smallest batch (100 requests) can set aside about $4.80 at once. Raise that limit to at least $4.80, more for text that is not in English, or the requests go the normal way at the full price." },
       ],
     });
   }

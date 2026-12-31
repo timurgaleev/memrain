@@ -4,8 +4,7 @@ import { useAsync } from "../hooks.ts";
 import { Section } from "../components/Tile.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
 import { saveSettings } from "../components/TurnOnSetting.tsx";
-import { FEATURE_TEXT } from "../lib/feature-text.ts";
-import { RERANK_NAMES, featureHref, rerankPrice } from "../lib/features.ts";
+import { RERANK_NAMES, rerankPrice } from "../lib/features.ts";
 import { lockText, stateText, type SettingView } from "../lib/settings.ts";
 
 type Choice = "off" | RerankChoice;
@@ -24,10 +23,11 @@ export function storedChoice(rerank: SettingView | null, provider: SettingView |
   return p === "bedrock" ? "bedrock" : "haiku";
 }
 
-// Search result ranking (Best match first on Features, and Search): a second pass that puts the best of an app's search results first.
-// One choice of three, each with its price. `version`: what the page around it
-// holds; when that changes, the choice is read again.
-export function SearchRankingCard({ version, onSaved }: { version?: string; onSaved?: () => void } = {}) {
+// Search result ranking (Best match first on Features): a second pass that puts
+// the best of an app's search results first. One choice of three, each with its
+// price. `version`: what the page around it holds; when that changes, the choice
+// is read again.
+export function SearchRankingCard({ version, onSaved }: { version: string; onSaved: () => void }) {
   const report = useAsync<RerankReport>((signal) => cardsApi.rerank(signal), [version]);
   const [picked, setPicked] = useState<Choice | null>(null);
   const [busy, setBusy] = useState<"save" | "test" | null>(null);
@@ -42,7 +42,6 @@ export function SearchRankingCard({ version, onSaved }: { version?: string; onSa
           Search result ranking{" "}
           <InfoTip label="Search result ranking">
             When an app searches Memrain, a second look can put the most useful results first. Searches in the Library skip it.
-            {version === undefined && <>It is the same switch as <a className="info-link" href={featureHref("rerank")}>{FEATURE_TEXT.rerank.name} on Features</a>.</>}
           </InfoTip>
         </h2>
       </div>
@@ -56,6 +55,7 @@ export function SearchRankingCard({ version, onSaved }: { version?: string; onSa
             if (!rerank || !provider) return;
             setBusy("save");
             setMessage(null);
+            setTested(null);
             const changes = choice === "off"
               ? [{ s: rerank, value: "0" }]
               : [{ s: rerank, value: "1" }, { s: provider, value: choice }];
@@ -65,13 +65,14 @@ export function SearchRankingCard({ version, onSaved }: { version?: string; onSa
               setMessage({ ok: true, text: `Saved. ${out.applied === "live" ? "It applies to the next search." : "It applies after Memrain restarts."}` });
               setPicked(null);
               report.reload();
-              onSaved?.();
+              onSaved();
             } else setMessage({ ok: false, text: out.text });
           };
           const test = async () => {
             if (choice === "off") return;
             setBusy("test");
             setTested(null);
+            setMessage(null);
             try {
               setTested(await cardsApi.testRerank(choice));
             } catch {

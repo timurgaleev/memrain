@@ -5,6 +5,7 @@ import { factSourceEligibleSql } from "./quarantine.ts";
 import { factRemoteEligibleSql } from "./fact-visibility.ts";
 import { RELAXED_STOPWORDS } from "./search/keyword.ts";
 import { applySlotEnds, buildSlotHistory, deriveSlotEnds, factTypesEnabled, knownAsOfLiveSql, readSlotRows, readWithSlotEnds, type SlotReadScope } from "./fact-slots.ts";
+import { factKindSql, type PageKind } from "./meetings.ts";
 import { slotHistoryDimensions } from "./fact-slot-history.ts";
 import { slugCandidatesForPath } from "./search/page-slug.ts";
 
@@ -69,7 +70,7 @@ function factBoundsSql(f: string, bounds: QueryFactBounds, params: unknown[]): {
 
 /** A small lexical ledger supplement, independent of chunk ranking and embeddings. */
 export async function matchQueryFacts(
-  engine: Engine, query: string, sourceIds?: string[], remote = false, bounds: QueryFactBounds = {},
+  engine: Engine, query: string, sourceIds?: string[], remote = false, bounds: QueryFactBounds = {}, kind?: PageKind,
 ): Promise<QueryFact[]> {
   if (sourceIds?.length === 0) return [];
   const parsed = await engine.query<{ lexeme: string }>(
@@ -99,7 +100,7 @@ export async function matchQueryFacts(
      ), asked AS MATERIALIZED (
        SELECT plainto_tsquery('simple', memrain_fold_accents(word)) AS q FROM unnest($1::text[]) word
      ), matching AS (
-       SELECT *, (SELECT count(*)::int FROM asked WHERE terms @@ q) AS matched FROM hit
+       SELECT *, (SELECT count(*)::int FROM asked WHERE terms @@ q) AS matched FROM hit${kind ? ` WHERE ${factKindSql("hit", kind)}` : ""}
      ), collapsed AS (
        SELECT DISTINCT ON (${key}) * FROM matching WHERE matched >= $2
         ORDER BY ${key}, written_at DESC, id DESC
@@ -121,7 +122,7 @@ export async function matchQueryFacts(
   if (history.length === 0) return current();
   // A history question anchors on every matched slot fact, an ended one included: the old value may be the only match.
   const all = (await applySlotEnds(engine, slotScope, await read(QUERY_FACTS_READ), { activeOnly: false })).rows;
-  const stints = await slotHistoryRows(engine, slotScope, all, history, bounds);
+  const stints = await slotHistoryRows(engine, slotScope, all, history, bounds, kind);
   if (stints.length === 0) return current();
   const now = bounds.until !== undefined ? new Date(bounds.until).getTime() : Date.now();
   const shown = strip(all.filter(r => !(r.slot_end && r.slot_end.at.getTime() <= now)));
@@ -142,7 +143,7 @@ const askedSlot = (dimension: string | null, dims: readonly string[]): boolean =
 async function slotHistoryRows(
   engine: Engine, scope: SlotReadScope,
   matched: ReadonlyArray<{ source_id: string; entity_slug: string; slot_dimension: string | null }>,
-  dims: readonly string[], bounds: QueryFactBounds,
+  dims: readonly string[], bounds: QueryFactBounds, kind?: PageKind,
 ): Promise<QueryFact[]> {
   const asked = matched.filter(r => askedSlot(r.slot_dimension, dims));
   if (asked.length === 0) return [];
@@ -152,7 +153,15 @@ async function slotHistoryRows(
   const rows = (await readSlotRows(engine, scope, [...keys.values()]))
     .filter(r => bounds.until === undefined || at(r.valid_from) <= at(bounds.until));
   const ends = deriveSlotEnds(rows);
-  const stints = buildSlotHistory(rows.filter(r => slots.has(`${r.source_id}\u0000${r.entity_slug}\u0000${r.dimension}`)), ends)
+  let named = rows.filter(r => slots.has(`${r.source_id}\u0000${r.entity_slug}\u0000${r.dimension}`));
+  if (kind) {
+    // scope: upstream readSlotRows returned these ids within the caller's sources
+    const ofKind = new Set((await engine.query<{ id: number | string }>(
+      `SELECT f.id FROM entity_facts f WHERE f.id = ANY($1::bigint[]) AND ${factKindSql("f", kind)}`, [named.map(r => r.id)],
+    )).rows.map(r => Number(r.id)));
+    named = named.filter(r => ofKind.has(Number(r.id)));
+  }
+  const stints = buildSlotHistory(named, ends)
     .flatMap(h => h.stints.map(st => ({ h, st })))
     .filter(({ st }) => bounds.since === undefined || st.until === null || at(st.until) > at(bounds.since))
     .sort((a, b) => a.st.from.localeCompare(b.st.from) || a.st.fact_ids[0]! - b.st.fact_ids[0]!)

@@ -21,8 +21,13 @@ import {
   DEGRADED_REASONS,
   formatDegradedNotice,
   publicSearchMeta,
+  spendNotice,
   type SearchMeta,
 } from "../src/core/search/search-meta.ts";
+import { queryRefine } from "../src/core/search/query-refine.ts";
+import { applyRuntimeEnvOverlay, setRuntimeConfig, unsetRuntimeConfigKeys } from "../src/core/runtime-config.ts";
+import { DailyCapRefusal, runWithSpendClient, WalletRefusal } from "../src/core/budget.ts";
+import { OperationError } from "../src/core/operation-error.ts";
 import { deterministicEmbed, deterministicEmbedQuery } from "./det-embed.ts";
 
 const CORPUS: { id: string; content: string }[] = [
@@ -101,6 +106,12 @@ describe("SearchMeta helpers", () => {
       "keyword_arm_failed",
       "keyword_candidates_incomplete",
       "title_arm_failed",
+      "spend_limit_reached",
+      "spend_off",
+      "spend_request_too_large",
+      "spend_stopped",
+      "spend_unchecked",
+      "paid_step_skipped",
       "keyword_zero",
       "expansion_failed",
       "budget_truncated",
@@ -147,6 +158,113 @@ describe("hybridSearch onMeta", () => {
     expect(hits.length).toBeGreaterThan(0);
     expect(meta.vectorEnabled).toBe(false);
     expect(meta.degraded).toEqual(["vector_arm_failed"]);
+  });
+
+  // Value: protects=a reached limit takes the paid part of a search, not the search; fails_when=the refusal reaches the
+  // reader as an error or an empty result, or another paid step is tried after it.
+  it("over the brain's limit, or with a ledger that cannot be written, a search answers by words and pays for nothing more", async () => {
+    let paid = 0;
+      for (const [refusal, reason] of [
+        [new DailyCapRefusal("brain", "exhausted", "wait"), "spend_limit_reached"],
+        [new WalletRefusal("accounting", "search", "the ledger cannot be written", "retry"), "spend_unchecked"],
+        [new DailyCapRefusal("brain", "the limit is zero", "raise it", false, "zero"), "spend_off"],
+        [new DailyCapRefusal("brain", "one call is too large", "raise it", false, "too_large"), "spend_request_too_large"],
+        [new DailyCapRefusal("brain", "no price", "price it", false, "no_price"), "spend_stopped"],
+        [new WalletRefusal("paused", "search", "paused", "look"), "spend_stopped"],
+      ] as const) {
+        const { hits, meta } = await searchWithMeta("zigbee pairing setup", {
+          noCache: true, noExpansion: false, expansion: true, rerank: true,
+          embedQuery: async () => { throw refusal; },
+          expandQueryFn: async () => { paid++; return []; },
+        });
+        expect(hits.length).toBeGreaterThan(0);
+        expect(meta.vectorEnabled).toBe(false);
+        expect(meta.degraded).toEqual([reason]);
+        expect(publicSearchMeta(meta).degraded).toEqual([reason]);
+      }
+      expect(paid).toBe(0);
+      // Refused after the meaning part ran: the matches stand, and only the extra step is missing.
+      const late = await searchWithMeta("zigbee pairing setup", {
+        noCache: true, noExpansion: false, expansion: true, rerank: true, embedQuery: deterministicEmbedQuery,
+        expandQueryFn: async () => { throw new DailyCapRefusal("brain", "exhausted", "wait"); },
+      });
+      // A rerank that was tried would add rerank_skipped here: there is no model to reach.
+      expect(late.meta).toMatchObject({ vectorEnabled: true, degraded: ["spend_limit_reached", "paid_step_skipped", "expansion_failed"] });
+    const refusal = new DailyCapRefusal("brain", "exhausted", "wait");
+    const over = { k: 5, noCache: true, embedQuery: async () => { throw refusal; } };
+    // A measurement must not score a search it did not mean to run, and a client's own cap still refuses.
+    await expect(hybridSearch(storage, "zigbee pairing", { ...over, refuseOverLimit: true })).rejects.toBe(refusal);
+    const own = new OperationError("budget_exhausted", "daily budget exhausted for this client", "wait");
+    await expect(hybridSearch(storage, "zigbee pairing", { ...over, embedQuery: async () => { throw own; } })).rejects.toBe(own);
+  });
+
+  // Value: protects=a refusal at the ordering step reaches whoever must stop on it, and ends the paid part for everyone else;
+  // fails_when=the rerank hides a client's cap or a measurement's refusal, or the graph rerank is still sent after it.
+  it("a refused rerank stops a client over its own cap and a measurement; an ordinary search keeps its matches and pays for nothing more", async () => {
+    const engine = storage.engine();
+    const before = process.env.MEMRAIN_GRAPH_RERANK;
+    const ordered = { k: 5, noCache: true, intent: "topic", noExpansion: true, rerank: true, embedQuery: deterministicEmbedQuery } as const;
+    const attempts = async () => (await engine.query<{ operation: string }>("SELECT operation FROM mcp_spend_log ORDER BY id")).rows.map((r) => r.operation);
+    try {
+      process.env.MEMRAIN_GRAPH_RERANK = "1";
+      await engine.query("DELETE FROM mcp_spend_log");
+      await expect(runWithSpendClient({ clientId: "reader", capUsd: 0 }, () => hybridSearch(storage, "zigbee pairing", ordered)))
+        .rejects.toMatchObject({ code: "budget_exhausted" });
+      await setRuntimeConfig(engine, "MEMRAIN_DAILY_BUDGET_USD", "0");
+      await applyRuntimeEnvOverlay(engine);
+      await expect(hybridSearch(storage, "zigbee pairing", { ...ordered, refuseOverLimit: true })).rejects.toMatchObject({ stop: "zero" });
+      await engine.query("DELETE FROM mcp_spend_log");
+      const { hits, meta } = await searchWithMeta("zigbee pairing", ordered);
+      expect(hits.length).toBeGreaterThan(1);
+      expect(meta).toMatchObject({ vectorEnabled: true, degraded: ["spend_off", "paid_step_skipped", "rerank_skipped"] });
+      // A reader who is not the operator would learn from it that hidden pages matched too.
+      expect(publicSearchMeta(meta).degraded).toEqual([]);
+      expect(await attempts()).toEqual(["rerank-two-pass"]);
+    } finally {
+      if (before === undefined) delete process.env.MEMRAIN_GRAPH_RERANK; else process.env.MEMRAIN_GRAPH_RERANK = before;
+      await unsetRuntimeConfigKeys(engine, "MEMRAIN_DAILY_BUDGET_USD");
+      await applyRuntimeEnvOverlay(engine);
+      delete process.env.MEMRAIN_DAILY_BUDGET_USD;
+      delete process.env.MEMEX_DAILY_BUDGET_USD;
+    }
+  });
+
+  // Value: protects=one sentence per cause, and a retry offered only where it helps; fails_when=a limit of zero or a
+  // request over the limit reads as a failed check, or a search that did use meaning says it found by words alone.
+  it("the notice names the cause and what was skipped", () => {
+    expect(spendNotice([])).toBeNull();
+    expect(spendNotice(["spend_limit_reached"])).toBe("Today's limit for paid searches is reached, so only word matches are shown.");
+    expect(spendNotice(["spend_off"])).toBe("Paid search is turned off, so only word matches are shown.");
+    expect(spendNotice(["spend_request_too_large"])).toBe("This search costs more than the daily limit allows, so only word matches are shown.");
+    expect(spendNotice(["spend_stopped"])).toBe("Paid search is stopped (the Spend page says why), so only word matches are shown.");
+    expect(spendNotice(["spend_unchecked"])).toBe("Memrain could not check today's spending, so only word matches are shown. Try again in a minute.");
+    expect(spendNotice(["spend_off", "paid_step_skipped", "rerank_skipped"])).toBe("Paid search is turned off, so one step of this search was skipped.");
+    expect(spendNotice(["spend_unchecked", "paid_step_skipped"])).toBe("Memrain could not check today's spending, so one step of this search was skipped. Try again in a minute.");
+  });
+
+  // Value: protects=a refused step ends the paid part of a search with a second query too; fails_when=the refine search
+  // sends its own request, or a ranking made from one meaning search and one word search is called word matches.
+  it("a refused paid step in either half of a refined search stops the other half's", async () => {
+    const run = async (refuse: (text: string) => boolean) => {
+      const sent: string[] = [];
+      const reasons = new Set<string>();
+      const hits = await queryRefine(storage, "zigbee pairing setup", "coordinator", {
+        search: {
+          noCache: true, noExpansion: true, intent: "topic", rerank: false,
+          onMeta: (m) => { for (const r of m.degraded) reasons.add(r); },
+          embedQuery: async (text) => {
+            if (refuse(text)) throw new DailyCapRefusal("brain", "exhausted", "wait");
+            sent.push(text);
+            return deterministicEmbedQuery(text);
+          },
+        },
+      });
+      expect(hits.length).toBeGreaterThan(0);
+      return { sent, reasons: [...reasons].filter((r) => r !== "keyword_zero") };
+    };
+    // The refine text is short enough to fit where the first one did not.
+    expect(await run((text) => text !== "coordinator")).toEqual({ sent: [], reasons: ["spend_limit_reached"] });
+    expect(await run((text) => text === "coordinator")).toEqual({ sent: ["zigbee pairing setup"], reasons: ["spend_limit_reached", "paid_step_skipped"] });
   });
 
   it("an embedder that never settles reports embed_timeout", async () => {

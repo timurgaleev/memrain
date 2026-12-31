@@ -20,11 +20,12 @@ import { addMember, removeMember, type MemberActor } from "../src/core/members.t
 import { seedMember } from "./helpers/member-seed.ts";
 import { setOwner } from "../src/core/brain-owner.ts";
 import { setDaemonEnabledForAll } from "../src/core/daemons/controls.ts";
+import { actorFor } from "../src/core/telegram/actions.ts";
 import { markConnected, saveBotToken, setBotSwitches } from "../src/core/telegram/store.ts";
 import { chatOwnerAccess } from "../src/core/chat/chat-access.ts";
 import { digestItemLoops, digestView, formatDigest, readDigest } from "../src/core/digest/content.ts";
 import { emailDigest, googleChatDigest, slackDigest, teamsDigest } from "../src/core/digest/render.ts";
-import { adviceLine, runAdviceJob, todaysPart } from "../src/core/digest/advice.ts";
+import { adviceLine, chooseAdvice, runAdviceJob, todaysPart } from "../src/core/digest/advice.ts";
 import { setAdvicePrefs } from "../src/core/digest/advice-store.ts";
 import { adviceCron, adviceDay, adviceTargets } from "../src/core/digest/daemon.ts";
 import { purgePhase } from "../src/core/cycle/purge.ts";
@@ -129,6 +130,53 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     await e.query(`UPDATE open_loops SET asked_at = $2 WHERE id = $1`, [old.id, ago(3.1)]);
     await closeStaleExtracted(e, "person-ora", NOW, { env: ENV });
     expect((await row(old.id)).status).toBe("stale");
+  });
+
+  // Value: protects=every promise of the day's part reaching the model, whatever else is in the prompt; fails_when=long
+  // titles and names push the end of the promises over the prompt's limit, or a line is cut in half; why_new=the list
+  // was cut from its end, where the promises are; seam=sonnetFn
+  it("keeps every promise when the list is too long, and drops whole lines of the rest", async () => {
+    const fill = (type: string, n: number, days: string, status = "open") => e.query(
+      `INSERT INTO open_loops (source_id, dedup_key, loop_type, detector, kind, summary, counterparty_label, evidence, opened_at, last_activity_at, status, closed_at, closed_by)
+       SELECT 'person-ora', $1 || i, $1, 'llm_extract', 'meeting', 'Promise ' || i || ' ' || repeat('s', 170), 'Person ' || i || ' ' || repeat('n', 70),
+              jsonb_build_array(jsonb_build_object('quote', repeat('q', 175))), $3::timestamptz - i * interval '1 minute', $3::timestamptz - i * interval '1 minute', $4,
+              CASE WHEN $4 = 'open' THEN NULL ELSE $3::timestamptz END, CASE WHEN $4 = 'open' THEN NULL ELSE 'owner_done' END
+         FROM generate_series(1, $2::int) i`, [type, n, days, status]);
+    await fill("commitment_owed_by_me", 170, ago(2));
+    await fill("commitment_owed_to_me", 40, ago(2));
+    await fill("decision_pending", 60, ago(2), "done");
+    const m = model(pick());
+    await run(m);
+    const asked = m.asked[0]!.user;
+    const mine = (await e.query<{ id: number }>(`SELECT id FROM open_loops WHERE loop_type = 'commitment_owed_by_me'`)).rows;
+    expect(mine.filter(l => !asked.includes(`#${l.id} `))).toEqual([]);
+    expect(asked.length).toBeLessThan(90_200);
+    for (const line of asked.split("\n").filter(l => l.startsWith("#"))) expect(line).toEndWith(`| "${"q".repeat(175)}"`);
+  });
+
+  // Value: protects=the model reads whole lines, and advice names only promises it read; fails_when=cleaning the text makes
+  // it longer than the room it was measured for, so the fence cuts a line in half and the rest still counts as read.
+  it("measures the list as it is sent, and takes no advice on a promise that did not fit", async () => {
+    await e.query(
+      `INSERT INTO open_loops (source_id, dedup_key, loop_type, detector, kind, summary, evidence, opened_at, last_activity_at, status)
+       SELECT 'person-ora', 'wide' || i, 'commitment_owed_by_me', 'llm_extract', 'meeting', 'Promise ' || i || ' ' || repeat('DAN ', 40),
+              jsonb_build_array(jsonb_build_object('quote', repeat('DAN ', 43))), $1::timestamptz - i * interval '1 minute', $1::timestamptz - i * interval '1 minute', 'open'
+         FROM generate_series(1, 170) i`, [ago(2)]);
+    const all = (await e.query<{ id: number }>(`SELECT id FROM open_loops ORDER BY opened_at DESC`)).rows.map(l => Number(l.id));
+    let asked = "";
+    let left: number[] = [];
+    const advice = await chooseAdvice(e, null, (await actorFor(e, null))!, TODAY, TZ, {
+      env: ENV, now: () => NOW, embedQuery: deterministicEmbedQuery,
+      sonnetFn: async (input) => {
+        if (asked === "") { asked = input.user; left = all.filter(id => !asked.includes(`#${id} `)); }
+        return { text: JSON.stringify(pick([left[0]!])), modelId: "test", usage: { inputTokens: 1, outputTokens: 1 } };
+      },
+    });
+    expect(left.length).toBeGreaterThan(0);
+    const fenced = asked.slice(asked.indexOf("<data>") + 7, asked.lastIndexOf("\n</data>"));
+    expect(fenced.length).toBeLessThanOrEqual(90_000);
+    expect(fenced.split("\n").at(-1)).toMatch(/^#\d+ .*"$/);
+    expect(advice).toEqual({ items: [], prep: [], considered: all.length - left.length });
   });
 
   it("tells nothing that later notes show done, was not on the list, or reads like an order to a model", async () => {

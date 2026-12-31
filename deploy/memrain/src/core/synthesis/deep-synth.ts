@@ -188,17 +188,17 @@ async function deepSynthRun(
 
   // Recording wrapper: charge each real (paid) call to the SHARED phase budget
   // AFTER it returns, so the cap holds across questions without editing runThink.
-  // The question's first call settles its hold; any further call is recorded.
+  // The question's first call settles its hold; any further call starts from an empty one.
   // A ceiling hit is captured (not rethrown) so the current synthesis is still
   // returned and the loop stops cleanly on the next iteration.
   let budgetHit = false;
   let questionHold: BudgetHold | null = null;
   const baseSonnet = resolveSonnetFn(opts.sonnetFn, { modelId });
   const recordingSonnet: SonnetFn = async (input) => {
-    const resp = await budget.track(() => baseSonnet(input));
+    const hold = questionHold && !questionHold.done ? questionHold : { usd: 0, done: false };
+    const resp = await budget.track(hold, () => baseSonnet(input));
     try {
-      if (questionHold && !questionHold.done) budget.settle(questionHold, resp.modelId, resp.usage);
-      else budget.record(resp.modelId, resp.usage);
+      budget.settle(hold, resp.modelId, resp.usage);
     } catch (e) {
       if (e instanceof BudgetExhausted) budgetHit = true;
       else throw e;

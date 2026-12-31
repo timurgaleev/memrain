@@ -1,11 +1,11 @@
-// A busier brain for the page tour: an owner, four members, three groups, a
-// private collection, a dozen chats and accounts from several providers, so
-// screenshots show the pages as a real team sees them. The Overview routes
-// answer here too; no other check reads them.
+// A busier brain for the page tour: a private collection, a dozen chats and
+// accounts from several providers, so screenshots show the pages as somebody
+// who uses them a lot sees them. The Home routes answer here too; no other
+// check reads them.
 
 import { account, GITHUB, MICROSOFT, scenario, SLACK, type AutomationState } from "./automation-server.ts";
 import { switchedScenario } from "./collections-server.ts";
-import { teamScenario, type TeamState } from "./team-server.ts";
+import type { SharingState } from "./team-server.ts";
 
 type Json = Record<string, unknown>;
 
@@ -68,7 +68,7 @@ export function tourAutomation(): AutomationState {
     created_at: "2026-11-09T08:00:00Z", decided_at: null, decided_by: null,
   }];
   st.proposals = [{
-    id: 5, action: "supersede_fact", guard: "replaces", source_id: "default", entity_slug: "people/alice", dimension: null, target_id: 40, related_id: 41,
+    id: 5, action: "supersede_fact", guard: "replaces", source_id: "default", entity_slug: "people/alice", dimension: null, target_id: 40, related_id: 41, fence: null, removes: false, changes: [], copies: null, in_use: true,
     old_tier: "owner", new_tier: "agent", old_fact: "Alice works at Acme", new_fact: "Alice works at Globex", status: "pending",
     created_at: "2026-11-09T08:00:00Z", decided_at: null, decided_by: null,
   }];
@@ -96,32 +96,9 @@ function tourConnections(): AutomationState {
   } as Partial<AutomationState["connectors"]>);
 }
 
-export function tourTeam(): TeamState {
-  const base = teamScenario();
-  const m = (id: string, state: string, groups: string[]) => ({
-    id, display_name: id[0]!.toUpperCase() + id.slice(1), email: `${id}@example.test`, status: state === "disabled" ? "disabled" : "enabled", state,
-    personal_source_id: `person-${id}`, groups, created_at: "2026-11-01T10:00:00Z", removed_at: null,
-  });
-  return {
-    ...base,
-    members: [m("owner", "active", ["team"]), m("alice", "active", ["team", "sales"]), m("bob", "active", ["team", "sales"]),
-      m("carol", "invited", ["team", "eng"]), m("dave", "disabled", ["eng"]), { ...m("erin", "removed", []), status: "removed" }],
-    credentials: [
-      { kind: "token", id: "claude-web", label: "claude-web", member_id: "owner", team_effect: "not_owner" },
-      { kind: "token", id: "alice-claude", label: "alice-claude", member_id: "alice", team_effect: "not_owner" },
-      { kind: "token", id: "script", label: "script", member_id: null, team_effect: "refused" },
-    ],
-    sharing: {
-      team_group: "team",
-      groups: [
-        { id: "team", display_name: "Everyone", sources: ["default"], members: ["owner", "alice", "bob", "carol"], created_at: null },
-        { id: "sales", display_name: "Sales", sources: ["work-sharepoint"], members: ["alice", "bob"], created_at: null },
-        { id: "eng", display_name: "Engineering", sources: ["code"], members: ["carol", "dave"], created_at: null },
-      ],
-      sources: SOURCES.map((s) => ({ id: s.id, kind: s.kind, federated: true, archived: false, owner_only: s.id === "me-mail", holders: [], groups: [], restricted: false })),
-    },
-  };
-}
+export const tourSharing = (): SharingState => ({
+  sources: SOURCES.map((s) => ({ id: s.id, kind: s.kind, federated: true, archived: false, owner_only: s.id === "me-mail", holders: [] })),
+});
 
 const DAYS = Array.from({ length: 30 }, (_, i) => new Date(Date.UTC(2026, 9, 11 + i)).toISOString().slice(0, 10));
 const TOTALS = { requests: 4210, errors: 31, searches: 1880, usd: 4.12, priced_calls: 920, unpriced_calls: 0, pages_created: 310, page_edits: 940, facts_added: 610 };
@@ -174,6 +151,38 @@ export function overviewRoute(path: string): Response | null {
       request_log: { db_enabled: true, rows_in_window: 4210, retention_days: 30 }, brain_cap_usd: 5,
     });
   }
+  if (path === "/admin/api/requests") {
+    const r = (id: number, app: string, operation: string, ms: number, error: string | null) => ({ id, agent_name: app, app_name: app, operation, status: error ? "error" : "success", latency_ms: ms, error_message: error, created_at: `2026-11-09T11:${String(59 - id).padStart(2, "0")}:00Z` });
+    return Response.json({ page: 1, per_page: 50, total: 182, db_enabled: true, retention_days: 30, rows: [
+      r(1, "claude-web", "search", 212, null), r(2, "claude-web", "page_get", 9, null), r(3, "chatgpt", "think", 4310, null), r(4, "laptop-cli", "page_put", 35, "version_conflict"),
+    ] });
+  }
+  if (path === "/admin/api/security/events") return Response.json({ events: [
+    { id: 2, at: "2026-11-09T08:00:00Z", event: "passkey.login", outcome: "ok", via: "passkey", client_key: "ip:203.0.113.7", user_agent: "Browser on a laptop" },
+    { id: 1, at: "2026-11-08T19:20:00Z", event: "passkey.login_failed", outcome: "fail", reason: "unknown_credential", via: "passkey", client_key: "ip:203.0.113.9", user_agent: "Browser on a phone" },
+  ] });
+  if (path === "/admin/api/calibration/profile") return Response.json({ profile: {
+    generated_at: "2026-11-09T02:10:00Z", total_graded: 48, correct: 36, incorrect: 9, partial: 3, unresolvable: 4, accuracy: 0.75,
+    pattern_statements: ["Dates of deliveries were right more often than prices."], bias_tags: ["too sure"], model_id: "claude-haiku",
+  } });
+  if (path === "/admin/api/eval/candidates") return Response.json({ next_cursor: null, total: 2, labels: { dev: 14, sealed: 6, target: 50 }, capture: { enabled: true, scrub: true }, candidates: [
+    { id: 1, captured_at: "2026-11-09T10:00:00Z", tool_name: "search", query: "when does the harbour lease end", scrubbed: true, result_count: 8 },
+    { id: 2, captured_at: "2026-11-08T10:00:00Z", tool_name: "query", query: "who signs the vendor contract", scrubbed: false, result_count: 5 },
+  ] });
+  if (path === "/admin/api/graph/hubs") {
+    const h = (slug: string, title: string, type: string, degree: number) => ({ slug, title, type, in_degree: degree - 2, out_degree: 2, degree });
+    return Response.json({ linked_pages: 2140, total_links: 30110, total_pages: 9120, hubs: [
+      h("people/alice", "Alice", "person", 41), h("projects/orion", "Orion", "project", 28), h("notes/harbour", "Harbour office", "note", 12),
+    ] });
+  }
+  if (path === "/admin/api/loops/promises") {
+    const p = (id: number, name: string, what: string, due: string | null, late: boolean, kind: string) => ({ id, name, what, since: "2026-11-02", due, late, kind, page: "notes/harbour", source_url: null });
+    return Response.json({ next_cursor: null, items: [
+      p(1, "Cora Lind", "Send the signed lease for the harbour office", "2026-11-07", true, "mail"),
+      p(2, "Erin", "Share the notes of the weekly planning", "2026-11-12", false, "meeting"),
+      p(3, "Dave", "Ask the vendor about the longer contract", null, false, "chat"),
+    ] });
+  }
   if (path === "/admin/api/notifications") {
     const n = (id: number, kind: string, ref: string, link: string, hint: string) => ({
       id, source_id: "default", kind, ref, label: null, link, hint, created_at: "2026-11-09T09:00:00Z", reopened_at: null, resolved_at: null, read_at: null, generation: 1,
@@ -205,7 +214,7 @@ export function overviewRoute(path: string): Response | null {
       since: DAYS[23], days: 7, total_usd: 0.92, calls: 310, by_model: [group("haiku", 0.92)], by_operation: [group("search", 0.6)],
       by_client: [group("claude-web", 0.7)], outcomes: [group("ok", 0.92)],
       coverage: { unpriced_calls: 0, unpriced_models: [], no_usage_calls: 0, tokens_unrecorded_calls: 0 },
-      today: { brain_usd: 0.14, brain_cap_usd: 5, cycle_usd: 0.02, cycle_cap_usd: 1 },
+      today: { brain_usd: 0.14, spent_usd: 0.14, set_aside_usd: 0, brain_cap_usd: 5, cycle_usd: 0.02, cycle_cap_usd: 1 },
     });
   }
   return null;

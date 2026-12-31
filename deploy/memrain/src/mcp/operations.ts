@@ -20,7 +20,7 @@
 // constraint is never silently dropped expecting the generator to carry it.
 import { OperationError } from "../core/operation-error.ts";
 import { nearest } from "../core/did-you-mean.ts";
-import { MEETING_RECORDERS, PAGE_KINDS } from "../core/meetings.ts";
+import { MEETING_RECORDERS, PAGE_GROUPS, PAGE_KINDS } from "../core/meetings.ts";
 import { TRUST_TIERS } from "../core/trust-tier.ts";
 import { LOOP_TYPES } from "../core/loops/detect.ts";
 
@@ -498,7 +498,7 @@ export const OPERATIONS: readonly Operation[] = [
       }),
       allow_shrink: bool({
         description:
-          "Allow an intentional replacement smaller than half of a body over 32 KiB when the write-precondition policy is enabled. Prefer page_edit for partial changes.",
+          "Needed to replace a page over 256 KiB with any shorter body, one over 128 KiB with a piece of itself, or, under the write-precondition policy, one over 32 KiB with less than half. For a partial change use page_edit or page_append.",
       }),
       wait_for_index: bool({
         description:
@@ -656,6 +656,7 @@ export const OPERATIONS: readonly Operation[] = [
       source_ids: arr({ items: { type: "string" }, description: "≤100 exact source IDs within your grant (omitted: whole grant). [] reads nothing; a forbidden ID refuses." }),
       type: str(),
       kind: str({ enum: [...PAGE_KINDS], description: "meeting: every meeting, whatever recorded it, newest meeting first, with held_at and recorded_by; other: the rest." }),
+      group: str({ enum: [...PAGE_GROUPS], description: "Every page of a group, whatever its type; notes: all in no other group. Meetings: use kind." }),
       recorded_by: str({ enum: [...MEETING_RECORDERS], description: "Only meetings this service recorded; hand: written by a person." }),
       since: str(),
       tag: str({ description: "Filter to pages carrying this tag." }),
@@ -982,7 +983,7 @@ export const OPERATIONS: readonly Operation[] = [
     scope: "write",
     outputRedaction: "retrieval",
     description:
-      "Change a loop from loops_list in your write source. done/dropped closes it. reopen puts back a loop the reply judge closed (closed_by not_reply_needed) or the owner closed from Telegram (owner_not_needed, owner_done), or postponed, and keeps the judge off it until a newer message. later hides an open loop from the digest until the start of day until; keep leaves it on the list. mute_* stops new loops for that sender/thread and closes its open reply-owed loops (closed); unmute_* re-judges those from stored replies: reopened, answered, stayed_muted, unverifiable. dry_run previews. Unknown or closed id: not_found.",
+      "Change a loop from loops_list in your write source. done/dropped closes it. reopen puts back a loop the reply judge closed (closed_by not_reply_needed) or the owner closed (owner_not_needed, owner_done), or postponed, and keeps the judge off it until a newer message. later hides an open loop from the digest until the start of day until; keep leaves it on the list. mute_* stops new loops for that sender/thread and closes its open reply-owed loops (closed); unmute_* re-judges those from stored replies: reopened, answered, stayed_muted, unverifiable. dry_run previews. Unknown or closed id: not_found.",
     params: {
       id: int({ ...req, minimum: 1 }),
       action: str({ ...req, enum: ["done", "dropped", "later", "keep", "reopen", "mute_sender", "mute_thread", "unmute_sender", "unmute_thread"] }),
@@ -1769,7 +1770,7 @@ export const OPERATIONS: readonly Operation[] = [
     scope: "write",
     outputRedaction: "retrieval",
     description:
-      "Multi-hop cited synthesis from pages, takes, graph and trajectories, with conflicts/gaps. Paid, budget-guarded Sonnet; off unless MEMRAIN_THINK=1 (ran:false). save writes synthesis/<slug> + evidence; take queues its anchor-pinned headline; both operator-only, else ignored. rounds 1..3 feeds gaps into scoped retrieval. synthesis_status: ok/empty_answer/not_json/output_truncated/no_llm/model_unusable/llm_error. A failed composition keeps synthesis:null and adds a cited extractive fallback (no model call, never saved).",
+      "Multi-hop cited synthesis from pages, takes, graph and trajectories, with conflicts/gaps. Paid, budget-guarded Sonnet; off unless MEMRAIN_THINK=1 (ran:false). save writes synthesis/<slug> + evidence; take queues its anchor-pinned headline; both operator-only, else ignored. rounds 1..3 feeds gaps into scoped retrieval. synthesis_status: ok/empty_answer/not_json/output_truncated/no_llm/search_failed/model_unusable/llm_error. A failed composition keeps synthesis:null and adds a cited extractive fallback (no model call, never saved).",
     params: {
       question: str({ ...req, description: "The question to think about." }),
       anchor: str({ description: "Pull the entity subgraph + trajectory around this slug (required for take:true)." }),

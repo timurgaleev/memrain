@@ -38,8 +38,6 @@ interface Props<T> {
   children: (item: T) => ReactNode;
   /** The line under an item that was already decided. */
   decided: (item: T) => ReactNode;
-  /** The order of a long list the server cuts at its limit; "newest" unless said otherwise. */
-  first?: "newest" | "oldest";
   /** Set when the server searches and pages the list: `items` are then the rows read so far, in `order`. */
   paged?: {
     /** Its `meta` is how many there are in all, where the server counts them. */
@@ -61,7 +59,7 @@ const SERVER_LIMIT = 200;
  * item, so each one still passes the server's own checks, and an item the
  * server refused is named with its reason.
  */
-export function DecisionQueue<T extends { id: number | string }>({ title, noun, state, items, empty, name, searchText, waiting, safe, other, children, decided, first = "newest", paged }: Props<T>) {
+export function DecisionQueue<T extends { id: number | string }>({ title, noun, state, items, empty, name, searchText, waiting, safe, other, children, decided, paged }: Props<T>) {
   const local = useListFilter(items, `Find ${noun}`, searchText);
   const list = paged ? { shown: items, search: null, more: <LoadMore list={paged.list} {...(typeof paged.list.data?.meta === "number" ? { left: paged.list.data.meta - items.length } : {})} /> } : local;
   const searchId = useId();
@@ -164,7 +162,7 @@ export function DecisionQueue<T extends { id: number | string }>({ title, noun, 
             </ul>
             {list.more}
             {!paged && items.length >= SERVER_LIMIT && (
-              <p className="muted small mt-2">These are the {first} {SERVER_LIMIT}. {first === "newest" ? "Older" : "Newer"} ones appear once these are decided.</p>
+              <p className="muted small mt-2">These are the newest {SERVER_LIMIT}. Older ones appear once these are decided.</p>
             )}
           </>
         )}

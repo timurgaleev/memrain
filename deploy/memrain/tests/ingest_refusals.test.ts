@@ -32,7 +32,7 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
   });
   for (const code of ["permission_denied", "insufficient_scope", "invalid_params", "secret_detected", "quarantined", "page_shrink_refused", "page_too_large", "version_conflict", "db_busy", "db_timeout", "storage_error"]) {
     it(`classifies page_put ${code}`, async () => {
-      const terminal = !["version_conflict", "db_busy", "db_timeout", "storage_error"].includes(code);
+      const terminal = !["db_busy", "db_timeout", "storage_error"].includes(code);
       const spy = spyOn(dispatch, "dispatchTool").mockResolvedValue({ isError: true, content: [{ type: "text", text: JSON.stringify({ error: code, message: "fixture detail" }) }] });
       try {
         let error: unknown;

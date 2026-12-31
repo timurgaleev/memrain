@@ -15,10 +15,13 @@
  * `note`. Idempotent per slug — recapturing the same slug updates the page.
  */
 import { looksBinary } from "../core/binary-guard.ts";
+import { assertImportFits, lastImport, staysUnsaid, withCutNote, withPageTables } from "../core/cut-text.ts";
 import { documentFormat, extractText } from "../core/file-extract.ts";
+import { OperationError } from "../core/operation-error.ts";
 import { readFileSync } from "node:fs";
 import { basename, extname } from "node:path";
-import { Storage } from "../core/storage.ts";
+import { deadlockSafeTransaction } from "../core/retry.ts";
+import { Storage, storageWithin } from "../core/storage.ts";
 import { withStorage } from "./with-storage.ts";
 import { loadConfig } from "../core/config.ts";
 import { putPage, getPage } from "../core/pages.ts";
@@ -130,6 +133,7 @@ export async function runCapture(opts: CaptureCmdOptions): Promise<number> {
   let body: string;
   // A converted document is named after its file: its first line is a page marker.
   let documentName: string | undefined;
+  let truncated = false;
   if (opts.file) {
     const raw = readFileSync(opts.file);
     if (documentFormat(raw, opts.file)) {
@@ -138,6 +142,7 @@ export async function runCapture(opts: CaptureCmdOptions): Promise<number> {
         console.error(`memrain capture: ${opts.file}: ${extracted.reason} — nothing captured`);
         return 1;
       }
+      truncated = extracted.truncated;
       body = extracted.text;
       documentName = basename(opts.file, extname(opts.file));
     } else if (looksBinary(raw)) {
@@ -162,15 +167,33 @@ export async function runCapture(opts: CaptureCmdOptions): Promise<number> {
   const event = buildEventBlock(opts);
   const storage = new Storage(loadConfig(opts.configPath));
   return withStorage(storage, async () => {
-    const put = await putPage(storage, {
+    let refused: string | null = null;
+    const write = (within: Storage, text: string, truth: Record<string, unknown>) => putPage(within, {
       slug,
-      markdown_body: body,
+      markdown_body: text,
       written_by: "capture-cli",
       ...(opts.type ? { type: opts.type } : {}),
       ...(title ? { title } : {}),
       ...(opts.sourceId ? { source_id: opts.sourceId } : {}),
-      ...(event ? { compiled_truth: { event } } : {}),
+      ...(Object.keys(truth).length > 0 ? { compiled_truth: truth } : {}),
     });
+    // Judged under the page's lock and written in the same transaction.
+    const said = event ? { event } : {};
+    const put = await (opts.file === undefined ? write(storage, body, said) : deadlockSafeTransaction(storage.engine(), async (tx) => {
+      await assertImportFits(tx, slug, { text: body, cut: truncated }, opts.sourceId);
+      const unsaid = documentName === undefined || staysUnsaid(await lastImport(tx, slug, opts.sourceId), body);
+      const text = truncated && !unsaid ? withCutNote(body) : body;
+      return write(storageWithin(tx), await withPageTables(tx, slug, text, opts.sourceId), unsaid ? said : { ...said, truncated });
+    })).catch((e: unknown) => {
+      if (opts.file === undefined || !(e instanceof OperationError) || e.code !== "page_shrink_refused") throw e;
+      refused = e.message;
+      return null;
+    });
+    if (put === null) {
+      console.error(`memrain capture: ${opts.file}: ${refused} — nothing captured`);
+      return 1;
+    }
+    if (truncated) console.error(`memrain capture: ${opts.file} is longer than the limit; only its first part was captured`);
 
     // Mirror into search (best-effort — the DB-canonical page is the source
     // of truth; the cycle's mirror phase self-heals a failed projection).

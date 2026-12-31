@@ -19,7 +19,6 @@
 import {
   BedrockRuntimeClient,
   ConverseCommand,
-  ValidationException,
   type ContentBlock,
   type ConverseCommandOutput,
 } from "@aws-sdk/client-bedrock-runtime";
@@ -29,10 +28,9 @@ import {
   bedrockClientConfig,
   chatTimeoutMs,
   generationFields,
-  noteCacheRefused,
   responseText,
   utilityTimeoutMs,
-  withInflightCap,
+  withUncachedFallback,
 } from "./gateway.ts";
 import { trackedInvoke } from "../budget.ts";
 
@@ -180,25 +178,7 @@ export async function callHaiku(
   const modelId = resolveModel("utility", opts.modelId);
   const c = opts.client ?? client(region);
 
-  const send = (withCache: boolean) =>
-    withInflightCap(() =>
-      c.send(
-        new ConverseCommand({
-          modelId,
-          system: [{ text: input.system }],
-          messages: [{ role: "user", content: buildUserContent(input, withCache) }],
-          ...generationFields(modelId, input.maxTokens, input.temperature ?? 0),
-        }),
-        { requestTimeout: chatTimeoutMs(utilityTimeoutMs(), input.maxTokens) },
-      ),
-    );
-
-  // Resolved across two branches. The spend chokepoint wraps BOTH attempts —
-  // the cachePoint retry is one logical call, so its usage replaces the first
-  // attempt's rather than booking a second row — and the response mapping stays
-  // in the pure `toLlmCallResult`, which is what carries the stop reason a
-  // structured-output caller reads.
-  return trackedInvoke(
+  const send = (withCache: boolean): Promise<LlmCallResult> => trackedInvoke(
     {
       operation: opts.operation ?? DEFAULT_UTILITY_SPEND_OP,
       model: modelId,
@@ -208,29 +188,23 @@ export async function callHaiku(
         ...(input.cachePrefix ? { cachedInput: input.cachePrefix } : {}),
         maxOutputTokens: input.maxTokens,
       },
+      slot: true,
     },
     async (meter) => {
-      let resp;
-      try {
-        resp = await send(true);
-      } catch (err) {
-        // Fail-safe: a model/region that can't cache rejects the `cachePoint`
-        // with a ValidationException. Retry once as a single uncached block so
-        // the call still succeeds — caching is a cost optimization, never a
-        // correctness dependency.
-        if (input.cachePrefix && err instanceof ValidationException) {
-          resp = await send(false);
-          // Counted only once the unmarked request is accepted: then the marker is what was refused.
-          noteCacheRefused(modelId, err);
-        } else {
-          throw err;
-        }
-      }
-      const result = toLlmCallResult(resp, modelId);
-      if (result.usage) meter.report(result.usage);
-      return result;
+      const resp = await c.send(
+        new ConverseCommand({
+          modelId,
+          system: [{ text: input.system }],
+          messages: [{ role: "user", content: buildUserContent(input, withCache) }],
+          ...generationFields(modelId, input.maxTokens, input.temperature ?? 0),
+        }),
+        { requestTimeout: chatTimeoutMs(utilityTimeoutMs(), input.maxTokens) },
+      );
+      meter.report(resp.usage);
+      return toLlmCallResult(resp, modelId);
     },
   );
+  return input.cachePrefix ? withUncachedFallback(modelId, send) : send(false);
 }
 
 /**

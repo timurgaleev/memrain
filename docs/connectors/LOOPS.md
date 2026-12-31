@@ -73,8 +73,9 @@ workspace bot reads, are never judged.
 ## Turn it on
 
 The reply state of each item is stored when the connector sync writes it. The
-`loops_sweep` daemon turns those states into loops every 30 minutes. It is off
-by default:
+`loops_sweep` daemon turns those states into loops every 30 minutes. A new
+installation turns it on at its first start. On an older one it is off until
+you turn it on:
 
 ```sh
 docker exec deploy-memrain-1 bun run src/cli.ts daemons enable loops_sweep
@@ -124,7 +125,7 @@ docker exec deploy-memrain-1 bun run src/cli.ts config set MEMRAIN_LOOPS_EXTRACT
 docker exec deploy-memrain-1 bun run src/cli.ts daemons enable loops_extract
 ```
 
-The same switches are on **Admin → Features → Promises and follow-ups**, and
+The same switches are on **Features → Promises and follow-ups**, and
 apply without a restart.
 
 Automated and transactional mail (a shop's delivery notice, a bank's or a
@@ -161,7 +162,7 @@ within those days.
 A promise of yours is asked about first. When it names a person or a due date
 and was said at most 14 days ago, it stays until your morning digest has asked
 "Still open?", and closes three days after that without an answer. When you get
-no digest there is nobody to ask, and it closes at once. Set the days on **Admin → Features
+no digest there is nobody to ask, and it closes at once. Set the days on **Features
 → Promises and follow-ups → Keep on the list for (days)**. Preview
 before anything closes:
 
@@ -399,7 +400,9 @@ whose thread has no page left stays closed (`closed_by` `unmuted`). Loops you
 closed yourself are never touched.
 
 To see a loop again on another day, put it off: **Later** in the digest or on
-the item's page, or `loops_update` with `later` and `until`. It stays open and
+the item's page, or `loops_update` with `later` and `until`. An item already put
+off keeps its date when an older view or digest button puts it off again; the
+answer names the date in force. It stays open and
 leaves the digest until that day, or until the other side writes again in its
 mail thread (for a mail or chat you owe an answer, until a new message). From
 that day it counts as new: a promise nobody mentions for a week is asked about

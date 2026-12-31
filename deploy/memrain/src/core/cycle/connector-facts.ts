@@ -398,7 +398,7 @@ export async function connectorFactsPhase(storage: Storage, opts: ConnectorFacts
   // What the ledger booked to each account since the run started, a page whose
   // writes failed included (by time, not by UTC day, so midnight loses nothing).
   const booked = await engine.query<{ client_id: string; cents: string | number }>(
-    `SELECT client_id, SUM(spend_cents - COALESCE(overrun_cents, 0)) AS cents
+    `SELECT client_id, SUM(spend_cents) AS cents
        FROM mcp_spend_log WHERE client_id = ANY($1::text[]) AND created_at >= $2::timestamptz GROUP BY client_id`,
     [runs.filter((r) => r.paid > 0).map((r) => connectorFactsSpendClient(r.account.id)), startedAt.toISOString()],
   );

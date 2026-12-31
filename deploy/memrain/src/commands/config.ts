@@ -221,6 +221,7 @@ export async function runConfig(opts: ConfigCmdOptions): Promise<number> {
         }, null, 2));
         if (report.conflicts.length) console.error(`memrain config: a stored row holds another value for ${report.conflicts.join(", ")}; nothing was written (--overwrite replaces them)`);
         if (report.invalid.length) console.error(`memrain config: invalid value for ${report.invalid.join(", ")}; nothing was written`);
+        for (const problem of Object.values(report.problems)) console.error(`  ${problem}`);
         if (changes?.length) console.error(`memrain config: dropping the pins would change ${changes.map((c) => c.key).join(", ")}`);
         return report.ok && !changes?.length ? 0 : 1;
       }
