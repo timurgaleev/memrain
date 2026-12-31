@@ -76,8 +76,9 @@ export interface Engine {
    * Run `fn` inside a transaction. The callback receives an Engine
    * handle scoped to the in-flight transaction — use it for queries
    * that must commit/rollback together. Throws → rollback; returns →
-   * commit. Nesting is NOT supported (PGLite is single-connection;
-   * postgres-js's begin() doesn't let us nest cleanly either).
+   * commit. Called on a transaction handle it stays inside that
+   * transaction: a savepoint on Postgres, a plain join on PGLite, where a
+   * refused inner statement therefore ends the whole of it.
    *
    * Why this exists: postgres-js refuses inline `BEGIN`/`COMMIT` via
    * `exec()` with `UNSAFE_TRANSACTION`. PGLite accepts it. The Engine

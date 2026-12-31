@@ -320,30 +320,29 @@ export function bodyTimelineKey(slug: string, ev: BodyTimelineEvent): string {
 /**
  * Reconcile the page's body-derived timeline rows with its committed body.
  * Best-effort: a failure is logged and swallowed so it never fails the write.
- * `sourceId` is the page owner's source, stamped on every derived row.
+ * Every derived row carries the page's own source.
  *
- * Runs under the page's write lock and reads the body there, not from the
- * caller: two writes racing on one page each reconcile after their own commit,
+ * Runs under the page's write lock and reads the body and its source there,
+ * not from the caller: two writes racing on one page each reconcile after their own commit,
  * and one holding a body read before the other committed would otherwise
  * leave the rows describing a body the page no longer has.
  */
 export async function syncBodyTimelineForPage(
   storage: Storage,
   slug: string,
-  sourceId?: string,
 ): Promise<BodyTimelineSyncResult> {
   const empty: BodyTimelineSyncResult = { derived: 0, added: 0, removed: 0 };
   if (!bodyTimelineEnabled()) return empty;
   try {
     return await storage.engine().transaction(async (tx) => {
       await lockPageSlugs(tx, slug);
-      const page = await tx.query<{ type: string | null; markdown_body: string | null }>(
-        `SELECT type, markdown_body FROM pages WHERE slug = $1 AND deleted_at IS NULL`,
+      const page = await tx.query<{ type: string | null; markdown_body: string | null; source_id: string }>(
+        `SELECT type, markdown_body, source_id FROM pages WHERE slug = $1 AND deleted_at IS NULL`,
         [slug],
       );
       const row = page.rows[0];
       if (!row) return empty;
-      return reconcile(new Storage(tx), slug, row.type ?? undefined, row.markdown_body ?? "", sourceId);
+      return reconcile(new Storage(tx), slug, row.type ?? undefined, row.markdown_body ?? "", row.source_id);
     });
   } catch (e) {
     console.error(`[memrain] body-timeline sync for '${slug}' failed (non-fatal):`, e);
@@ -356,7 +355,7 @@ async function reconcile(
   slug: string,
   type: string | undefined,
   body: string,
-  sourceId: string | undefined,
+  sourceId: string,
 ): Promise<BodyTimelineSyncResult> {
   const result: BodyTimelineSyncResult = { derived: 0, added: 0, removed: 0 };
   // A diary page derives nothing; running the diff with an empty set also
@@ -407,7 +406,7 @@ async function reconcile(
         detail: ev.detail,
         source_label: "body",
         source_chunk_id: key,
-        ...(sourceId ? { source_id: sourceId } : {}),
+        source_id: sourceId,
       }));
       if (r.inserted) result.added += 1;
     } catch (e) {

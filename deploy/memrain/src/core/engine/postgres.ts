@@ -13,7 +13,7 @@
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { readFileSync } from "node:fs";
-import postgres, { type Sql } from "postgres";
+import postgres, { type Sql, type TransactionSql } from "postgres";
 import type { Engine, PoolerMode, QueryResult, ServerNotice } from "./interface.ts";
 import { poolerMigrationRefused } from "./direct.ts";
 import { assertCallerMemberEnabled, needsMemberCheck } from "../member-write-guard.ts";
@@ -229,32 +229,31 @@ export class PostgresEngine implements Engine {
     // We wrap the inner sub-sql in an Engine façade so callers can
     // use the same shape across both adapters.
     const token = { open: true };
+    const handle = (sql: TransactionSql): Engine => ({
+      kind: "postgres",
+      root: this,
+      async ready() {
+        /* noop — already inside an open transaction */
+      },
+      async query<U = unknown>(
+        text: string,
+        params: unknown[] = [],
+      ): Promise<QueryResult<U>> {
+        const r = await sql.unsafe<U[]>(text, params as never[]);
+        return { rows: Array.from(r) as U[] };
+      },
+      exec: async (text: string, onNotice?: (notice: ServerNotice) => void): Promise<void> => {
+        await this.hearing(onNotice, () => sql.unsafe(text).simple());
+      },
+      async close() {
+        /* noop — outer .end() owns the connection */
+      },
+      // A savepoint: the inner work is undone alone when it fails, and with the outer when that does.
+      transaction: async <T2>(inner: (e: Engine) => Promise<T2>): Promise<T2> =>
+        (await sql.savepoint((nested) => inner(handle(nested)))) as T2,
+    });
     return this.inTransaction.run(token, () => this.sql.begin(async (sql) => {
-      const tx: Engine = {
-        kind: "postgres",
-        root: this,
-        async ready() {
-          /* noop — already inside an open transaction */
-        },
-        async query<U = unknown>(
-          text: string,
-          params: unknown[] = [],
-        ): Promise<QueryResult<U>> {
-          const r = await sql.unsafe<U[]>(text, params as never[]);
-          return { rows: Array.from(r) as U[] };
-        },
-        exec: async (text: string, onNotice?: (notice: ServerNotice) => void): Promise<void> => {
-          await this.hearing(onNotice, () => sql.unsafe(text).simple());
-        },
-        async close() {
-          /* noop — outer .end() owns the connection */
-        },
-        async transaction<T2>(_inner: (e: Engine) => Promise<T2>): Promise<T2> {
-          throw new Error(
-            "postgres engine: nested transactions not supported",
-          );
-        },
-      };
+      const tx = handle(sql);
       await assertCallerMemberEnabled(tx, { lock: true });
       return fn(tx);
     }).finally(() => { token.open = false; }) as Promise<T>);

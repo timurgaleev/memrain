@@ -197,7 +197,7 @@ export async function setSourceFlag(
         return { ok: false, code: "owner_slack", message: `${held}; it stays owner-only until then` } as const;
       }
     }
-    // Engine transactions do not nest: the CLI's setter runs inside this one through a handle that reuses it.
+    // The CLI's setter runs inside this transaction, through a handle that reuses it.
     const set = flag === "owner_only"
       ? await setSourceOwnerOnly({ transaction: <T>(fn: (t: Engine) => Promise<T>) => fn(tx) }, sourceId, on)
       : await setSourceFederated(tx, sourceId, on);

@@ -48,6 +48,12 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.60.1] — 2026-12-31
+
+### Fixed
+
+- **Dated lines in a page's text reach its timeline on Postgres.** A dated bullet under a `## Timeline` heading, a `### 2026-12-01 — title` heading or a `[Source: X, 2026-12-01]` note was stored with the page and left out of its timeline. An existing page gets its missing entries the next time its text is changed.
+
 ## [0.60.0] — 2026-12-31
 
 ### Added

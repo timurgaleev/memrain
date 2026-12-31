@@ -2432,7 +2432,7 @@ async function afterPageWrite(
     // Dated body lines (`## Timeline` bullets, `### date` headers, citations)
     // become this page's own timeline rows; a keyed diff, so an unchanged
     // section keeps its row ids.
-    bodyTimeline = await syncBodyTimelineForPage(storage, r.slug, derivedSource);
+    bodyTimeline = await syncBodyTimelineForPage(storage, r.slug);
     // Advance the link-extraction watermark now that the full edge set is
     // synced (migration 051) — stamped after updated_at, so the staleness
     // predicate reads clean until the next edit / extractor-version bump.
@@ -2834,7 +2834,7 @@ async function callPageAppend(
     if (fresh) {
       await syncAttendanceForPage(storage.engine(), { slug: r.slug, type: fresh.type, body, compiledTruth: fresh.compiled_truth, sourceId: derivedSource ?? fresh.source_id, contentHash: fresh.content_hash });
     }
-    await syncBodyTimelineForPage(storage, r.slug, derivedSource);
+    await syncBodyTimelineForPage(storage, r.slug);
     await stampLinksExtracted(storage.engine(), r.slug, derivedSource); // watermark (mig 051)
     if (fresh) {
       mirror = await mirrorOrQueue(storage, fresh, isPublic || writeSource !== undefined, "page_append", args["wait_for_index"] === true);
@@ -2956,7 +2956,7 @@ async function callPageRevert(
         await syncVerbLinksForPage(storage, r.slug, page.type, page.markdown_body, derivedSource);
       }
       await syncAttendanceForPage(storage.engine(), { slug: r.slug, type: page.type, body: page.markdown_body, compiledTruth: page.compiled_truth, sourceId: page.source_id, contentHash: page.content_hash });
-      await syncBodyTimelineForPage(storage, r.slug, derivedSource);
+      await syncBodyTimelineForPage(storage, r.slug);
       await stampLinksExtracted(storage.engine(), r.slug, derivedSource); // watermark (mig 051)
       const facts = await reconcileFactsForPage(storage, r.slug, page.content_hash, derivedSource);
       supersededRows = facts.superseded_rows ?? [];

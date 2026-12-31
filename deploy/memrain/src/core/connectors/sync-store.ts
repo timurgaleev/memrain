@@ -113,7 +113,7 @@ export function holdCode(code: string): string {
 
 /**
  * Run `fn` in the caller's transaction when `engine` is a transaction handle,
- * else in one of its own. Postgres refuses a nested transaction (PGLite joins it).
+ * else in one of its own.
  */
 export function inTransaction<T>(engine: Engine, fn: (tx: Engine) => Promise<T>): Promise<T> {
   return engine.root ? fn(engine) : engine.transaction(fn);
