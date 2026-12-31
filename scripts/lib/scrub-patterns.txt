@@ -25,8 +25,9 @@
 # ---------------------------------------------------------------------------
 # Category 3 — Non-English content (Cyrillic / German vocabulary)
 # (no allowlist — these must NEVER appear in tracked content)
+# The letters are listed: GNU grep refuses a range of them in the C.UTF-8 locale.
 # ---------------------------------------------------------------------------
-[А-Яа-я]|HIGH|cyrillic|Cyrillic character in tracked content
+[АБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдежзийклмнопрстуфхцчшщъыьэюяЁё]|HIGH|cyrillic|Cyrillic character in tracked content
 
 # ---------------------------------------------------------------------------
 # Category 4 — Project-history vocabulary

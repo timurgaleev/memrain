@@ -30,5 +30,14 @@ printf 'note TESTSCRUB_42\n' > "$TMP/note.md"
 git -C "$TMP" add note.md
 check "the same marker in a text file is a HIGH hit" 1
 
+# The shipped patterns, in the locale the GitHub runners use.
+git -C "$TMP" rm -q --cached note.md
+cp "$REPO_ROOT/scripts/lib/scrub-patterns.txt" "$TMP/patterns.txt"
+export LC_ALL=C.UTF-8
+printf 'plain words\n' > "$TMP/note.md" && git -C "$TMP" add note.md
+check "the shipped patterns can all be searched for" 0
+printf '\321\221\n' > "$TMP/note.md" && git -C "$TMP" add note.md
+check "one Cyrillic letter is a HIGH hit" 1
+
 echo "scrub-audit.test.sh: PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]
