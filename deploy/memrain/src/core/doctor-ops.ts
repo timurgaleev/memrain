@@ -17,6 +17,7 @@ import { grammarSelfCheck } from "./chunkers/parsers.ts";
 import { isJunkConceptName, isJunkConceptSlug, isJunkEntityName, isJunkEntitySlug } from "./entity-junk.ts";
 import { Queue } from "./jobs/queue.ts";
 import { bucketJobErrors } from "./jobs/error-classify.ts";
+import { DEFAULT_WORKER_LOCK_ID, readWorkerLock } from "./jobs/worker-lock.ts";
 import { hasFenceMarker } from "./fence-shared.ts";
 import { runtimeOverlayState } from "./runtime-config.ts";
 import { currentRealEnv } from "./settings-effective.ts";
@@ -189,8 +190,9 @@ function jobWedgeSeconds(): number {
 /**
  * Job queue depth + wedged-job count (a `running` job older than the wedge
  * threshold, default 1h via MEMRAIN_DOCTOR_JOB_WEDGE_SEC). A deep pending queue is
- * normal mid-backfill (informational); a wedged job is the signal to look. Only
- * a wedged job flips ok:false. The detail also counts jobs waiting out an LLM
+ * normal mid-backfill (informational). A wedged job flips ok:false, and so do
+ * jobs due for longer than that threshold while no worker is alive; jobs put
+ * off on purpose have their next attempt in the future and do not count. The detail also counts jobs waiting out an LLM
  * outage and groups the last 24 h of failures by cause.
  */
 export async function checkQueueHealth(engine: Engine): Promise<OpsCheckResult> {
@@ -200,6 +202,7 @@ export async function checkQueueHealth(engine: Engine): Promise<OpsCheckResult> 
     running: number;
     wedged: number;
     deferred: number;
+    overdue: number;
   }>(
     `SELECT
         count(*) FILTER (WHERE status = 'pending')::int AS pending,
@@ -208,7 +211,9 @@ export async function checkQueueHealth(engine: Engine): Promise<OpsCheckResult> 
                          AND started_at IS NOT NULL
                          AND started_at < NOW() - $1 * INTERVAL '1 second')::int AS wedged,
         count(*) FILTER (WHERE status = 'pending'
-                         AND last_error LIKE 'deferred:%')::int AS deferred
+                         AND last_error LIKE 'deferred:%')::int AS deferred,
+        count(*) FILTER (WHERE status = 'pending'
+                         AND next_attempt_at < NOW() - $1 * INTERVAL '1 second')::int AS overdue
        FROM jobs`,
     [wedgeSec],
   );
@@ -216,6 +221,8 @@ export async function checkQueueHealth(engine: Engine): Promise<OpsCheckResult> 
   const running = r.rows[0]?.running ?? 0;
   const wedged = r.rows[0]?.wedged ?? 0;
   const deferred = r.rows[0]?.deferred ?? 0;
+  const overdue = r.rows[0]?.overdue ?? 0;
+  const unattended = overdue > 0 && ((await readWorkerLock(engine, DEFAULT_WORKER_LOCK_ID))?.stale ?? true);
   // What the last day's failures were, so the detail names the fix.
   const failures = await new Queue(engine).recentFailures(new Date(Date.now() - 86_400_000));
   const buckets = bucketJobErrors(failures.map((f) => f.lastError));
@@ -224,12 +231,13 @@ export async function checkQueueHealth(engine: Engine): Promise<OpsCheckResult> 
       ? ""
       : ` failed_24h=${failures.length} (${buckets.map((b) => `${b.bucket}:${b.count}`).join(", ")})`;
   return {
-    ok: wedged === 0,
-    status: wedged === 0 ? "ok" : "fail",
+    ok: wedged === 0 && !unattended,
+    status: wedged === 0 && !unattended ? "ok" : "fail",
     detail:
       `pending=${pending} running=${running} deferred=${deferred}` +
       failedNote +
-      (wedged > 0 ? ` — ${wedged} wedged (running > ${wedgeSec}s)` : ""),
+      (wedged > 0 ? ` — ${wedged} wedged (running > ${wedgeSec}s)` : "") +
+      (unattended ? ` — ${overdue} due for over ${wedgeSec}s and no worker is running: start the server (memrain serve), or its log says why its worker is off` : ""),
   };
 }
 
@@ -604,7 +612,7 @@ export async function checkQuarantinedPages(
     detail:
       `${n} quarantined page(s) hidden from search` +
       (patterns ? `; top patterns: ${patterns}` : "") +
-      " — review with `memrain quarantine list`",
+      " — review with `memrain quarantine list`, show one again with `memrain quarantine clear <page>`",
   };
 }
 

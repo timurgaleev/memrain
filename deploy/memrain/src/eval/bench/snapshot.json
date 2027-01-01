@@ -76,10 +76,10 @@
       "/bench/vault/meetings/security-incident-review.md"
     ],
     "a-ledger-keeper": [
+      "/bench/vault/people/odile-varga.md",
       "/bench/vault/projects/tidewater.md",
       "/bench/vault/people/greta-lindqvist.md",
       "/bench/vault/people/tomasz-wierzba.md",
-      "/bench/vault/people/odile-varga.md",
       "/bench/vault/people/ines-castellano.md",
       "/bench/vault/code/ledger-sync.md",
       "/bench/vault/people/amara-nwosu.md",
@@ -162,14 +162,14 @@
     "s-ines-owns": [
       "/bench/vault/people/ines-castellano.md",
       "/bench/vault/meetings/roadmap-planning.md",
-      "/bench/vault/meetings/design-critique-pebble.md",
-      "/bench/vault/projects/heron.md",
-      "/bench/vault/meetings/kestrel-ranking-review.md",
       "/bench/vault/meetings/heron-pilot-retro.md",
+      "/bench/vault/projects/heron.md",
+      "/bench/vault/meetings/design-critique-pebble.md",
+      "/bench/vault/meetings/kestrel-ranking-review.md",
+      "/bench/mail/invite-heron-pilot.md",
       "/bench/vault/transcripts/kestrel-standup.md",
       "/bench/vault/decisions/data-retention.md",
-      "/bench/vault/decisions/quiet-hours.md",
-      "/bench/vault/code/hl7-parser.md"
+      "/bench/vault/decisions/quiet-hours.md"
     ],
     "s-yusuf": [
       "/bench/vault/people/yusuf-demir.md",
@@ -268,10 +268,10 @@
       "/bench/vault/projects/beacon.md"
     ],
     "p-leaked-token": [
+      "/bench/vault/meetings/security-incident-review.md",
       "/bench/vault/people/ines-castellano.md",
       "/bench/vault/people/amara-nwosu.md",
       "/bench/vault/transcripts/oncall-handover.md",
-      "/bench/vault/meetings/security-incident-review.md",
       "/bench/vault/decisions/short-lived-credentials.md",
       "/bench/vault/people/tomasz-wierzba.md",
       "/bench/vault/projects/tidewater.md",
@@ -281,6 +281,7 @@
     ],
     "p-consumers-reconnect": [
       "/bench/vault/meetings/broker-failover-drill.md",
+      "/bench/mail/vendor-broker-promo.md",
       "/bench/vault/concepts/no-show-rate.md",
       "/bench/vault/decisions/flag-expiry.md",
       "/bench/vault/decisions/short-lived-credentials.md",
@@ -288,20 +289,19 @@
       "/bench/vault/projects/beacon.md",
       "/bench/vault/transcripts/oncall-handover.md",
       "/bench/vault/projects/kestrel.md",
-      "/bench/vault/people/amara-nwosu.md",
-      "/bench/vault/people/bram-oyelaran.md"
+      "/bench/vault/people/amara-nwosu.md"
     ],
     "p-flags-expire": [
       "/bench/vault/decisions/flag-expiry.md",
       "/bench/vault/people/bram-oyelaran.md",
+      "/bench/mail/notification-flags.md",
       "/bench/vault/de/laborbefunde.md",
       "/bench/vault/concepts/no-show-rate.md",
       "/bench/vault/meetings/broker-failover-drill.md",
       "/bench/vault/meetings/design-critique-pebble.md",
       "/bench/vault/de/abrechnung-monatsabschluss.md",
       "/bench/vault/code/churn-features.md",
-      "/bench/vault/meetings/security-incident-review.md",
-      "/bench/vault/people/lucien-moreau.md"
+      "/bench/vault/meetings/security-incident-review.md"
     ],
     "p-disk-full": [
       "/bench/vault/transcripts/oncall-handover.md",
@@ -317,6 +317,7 @@
     ],
     "p-keyboard-datepicker": [
       "/bench/vault/meetings/design-critique-pebble.md",
+      "/bench/mail/newsletter-design.md",
       "/bench/vault/decisions/flag-expiry.md",
       "/bench/vault/code/pebble-datepicker.md",
       "/bench/vault/code/churn-features.md",
@@ -324,8 +325,7 @@
       "/bench/vault/de/kestrel-zusammenfassung.md",
       "/bench/vault/decisions/short-lived-credentials.md",
       "/bench/vault/concepts/reciprocal-rank-fusion.md",
-      "/bench/vault/projects/pebble.md",
-      "/bench/vault/people/amara-nwosu.md"
+      "/bench/vault/projects/pebble.md"
     ],
     "p-first-response": [
       "/bench/vault/meetings/support-weekly.md",
@@ -497,6 +497,7 @@
     ],
     "sv-heron-rich": [
       "/bench/vault/projects/heron.md",
+      "/bench/vault/meetings/heron-pilot-retro.md",
       "/bench/vault/people/maren-holt.md",
       "/bench/vault/people/ines-castellano.md",
       "/bench/vault/transcripts/kestrel-standup.md",
@@ -504,8 +505,7 @@
       "/bench/vault/projects/saffron.md",
       "/bench/vault/projects/pebble.md",
       "/bench/vault/projects/tidewater.md",
-      "/bench/vault/people/amara-nwosu.md",
-      "/bench/vault/transcripts/oncall-handover.md"
+      "/bench/vault/people/amara-nwosu.md"
     ],
     "abs-2": [
       "/bench/vault/people/odile-varga.md",

@@ -19,11 +19,11 @@
  */
 import { createHash } from "node:crypto";
 import type { Engine } from "../engine/interface.ts";
-import { takeOwnerSourceSql, takeOwnerFilterSql, currentTakeGradeSql } from "./takes-owner.ts";
+import { AUTO_RESOLVED_BY, countedTakeSql, takeOwnerSourceSql, takeOwnerFilterSql, currentTakeGradeSql, takeRevisionSql, takeUnansweredSql } from "./takes-owner.ts";
+import { defaultEvidence, type TakeOrigin } from "./take-evidence.ts";
+import { namesDayAhead, parseStatedHorizon, takeHorizonSql, TODAY_SQL } from "./take-horizon.ts";
 import { notSynthesizedDocSql } from "../page-index.ts";
-import { docOptOutSql, dropOptedOutHits, modelReadableDocSql, takeSourceOptOutSql } from "../model-read-opt-out.ts";
-import { Storage } from "../storage.ts";
-import { hybridSearch } from "../search/hybrid.ts";
+import { modelReadableDocSql, takeSourceOptOutSql } from "../model-read-opt-out.ts";
 import { resolveLlmFn, type LlmFn, type LlmCallResult } from "../llm/haiku.ts";
 import {
   resolveSonnetFn,
@@ -35,10 +35,11 @@ import {
 import { callWithTruncationRetry, type TruncationRetryResult } from "../llm/truncation.ts";
 import { parseModelJson } from "../llm/json-output.ts";
 import { sanitizeForPrompt } from "../llm/sanitize.ts";
-import { BudgetTracker, BudgetExhausted } from "../budget.ts";
+import { BudgetTracker, BudgetExhausted, isBudgetRefusal } from "../budget.ts";
 import { contentHash16 } from "./atoms.ts";
 import { embedText } from "../embedding.ts";
 import { resolveTake } from "./takes-canon.ts";
+import { isValidHolder } from "./takes-fence.ts";
 import { resolveModel } from "../llm/resolve-model.ts";
 import { clearSynthFailure, filterBackedOff, recordSynthFailure } from "./synth-failures.ts";
 import { quarantineFilterFragment } from "../quarantine.ts";
@@ -88,26 +89,68 @@ export function excludeEmptyExtractionTombstone(col: string, params: unknown[]):
   return ` AND ${col} <> $${params.length}`;
 }
 
-export const GRADE_TAKES_PROMPT_VERSION = "v1-nova";
+export { hybridEvidence } from "./take-evidence.ts";
+
+/** A new version is never a reason to judge a take again: only a person starts that (take-judge-again.ts). */
+export const GRADE_TAKES_PROMPT_VERSION = "v2-dated-evidence";
 /** Distinct version so ensemble-mode grades never collide with single-pass utility-tier
  *  grades under the (take_id, prompt_version, evidence_sig) uniqueness key. In
  *  ensemble mode a clear single verdict is stored under it too (grader_model NULL). */
-export const GRADE_ENSEMBLE_PROMPT_VERSION = "v1-sonnet-ensemble";
+export const GRADE_ENSEMBLE_PROMPT_VERSION = "v2-sonnet-ensemble";
 
 // Lives beside the prompt versions above: `estimateJudgeUsage` sizes the budget
 // gate off this text, so it has to be in hand before the first grading call.
-const GRADE_SYSTEM_PROMPT = `You are grading a single forecasting take against
-evidence. Decide whether the claim turned out:
-- correct      (the world matches the claim)
+const GRADE_SYSTEM_PROMPT = `You are grading a single forecasting take. Its holder
+made this claim on the given date. Going by the evidence provided, did it turn
+out to be:
+- correct      (the world played out as the claim says)
 - incorrect    (the world clearly contradicts it)
-- partial      (some right, some wrong)
+- partial      (some aspects right, some wrong; or right direction, wrong magnitude)
 - unresolvable (insufficient evidence; outcome still pending)
 
 Output ONLY one JSON object:
   {"verdict": ("correct"|"incorrect"|"partial"|"unresolvable"),
    "confidence": (0..1), "reasoning": (<=400 chars)}
 
-If evidence is sparse, return verdict="unresolvable" with low confidence.`;
+If the evidence is sparse or ambiguous, return verdict="unresolvable" with a
+confidence that reflects the lack of evidence, not certainty.
+
+Only evidence dated after the claim, or that says so itself, can show how it turned out. Text dated
+before it is context, and the claim said again is not evidence that it is true.
+A due date is part of the claim: what happened only after that day came too late.
+
+Only evidence about the subject the claim names counts. A different company,
+person or product whose name merely resembles it (for example "Acme Health" for
+a claim about "Acme") is not evidence about the claim; when only such evidence
+speaks to the outcome, return "unresolvable".`;
+
+/** What the judge is told about the take it judges. */
+export interface JudgedTake {
+  claim_text: string;
+  kind: string;
+  holder: string;
+  weight: number;
+  made_on?: string;
+  /** The last day it can come true. */
+  due?: string | null;
+}
+
+/** The judge's question. Exported for the price of a run. */
+export function judgeQuestion(take: JudgedTake, evidence: string): string {
+  return [
+    `Claim: ${sanitizeForPrompt(take.claim_text).text}`,
+    `Kind: ${sanitizeForPrompt(take.kind).text}`,
+    `Holder: ${sanitizeForPrompt(take.holder).text}`,
+    `Made on: ${take.made_on ?? "unknown"}`,
+    `Due: ${take.due ?? "no date"}`,
+    `Weight: ${take.weight}`,
+    "",
+    `Evidence:\n${sanitizeForPrompt(evidence).text}`,
+  ].join("\n");
+}
+
+/** Everything one judge call sends, for the price of a run. */
+export const judgePrompt = (take: JudgedTake, evidence: string): string => GRADE_SYSTEM_PROMPT + judgeQuestion(take, evidence);
 
 const DEFAULT_ENSEMBLE_JUDGES = 3;
 const DEFAULT_ENSEMBLE_BUDGET_USD = 1.0;
@@ -115,8 +158,8 @@ const DEFAULT_ENSEMBLE_BUDGET_USD = 1.0;
 /** Estimate one judge's token usage for the pre-call budget gate. Derived from
  *  the ACTUAL prompt size (~4 chars/token) so a large injected-evidence blob
  *  can't slip a call past a near-empty budget — a fixed constant would. */
-function estimateJudgeUsage(claim: string, evidence: string): SonnetUsage {
-  const inputChars = GRADE_SYSTEM_PROMPT.length + claim.length + evidence.length + 64;
+function estimateJudgeUsage(question: string): SonnetUsage {
+  const inputChars = GRADE_SYSTEM_PROMPT.length + question.length;
   return { inputTokens: Math.ceil(inputChars / 4), outputTokens: 400 };
 }
 
@@ -154,7 +197,7 @@ const MAX_DOC_CHARS_TO_LLM = 50_000;
  *  verdict (a single JSON object). Named because the truncation-retry helper
  *  derives the second, larger cap from them. */
 const PROPOSE_MAX_TOKENS = 1200;
-const GRADE_MAX_TOKENS = 500;
+export const GRADE_MAX_TOKENS = 500;
 
 /**
  * Adapt a utility-tier result to the shape the shared truncation-retry helper
@@ -261,7 +304,7 @@ export interface ProposeTakesResult {
   takesHeld: number;
   /** Idempotency rows written for documents that extracted zero claims. */
   tombstonesWritten: number;
-  /** Takes marked inactive because their document no longer yields claims. */
+  /** Takes marked inactive because their document no longer makes the claim. */
   takesRetired: number;
   errors: string[];
 }
@@ -269,6 +312,8 @@ export interface ProposeTakesResult {
 interface ParsedTake {
   claim_text: string;
   kind: TakeKind;
+  /** Whose claim it is: world, people/<slug>, companies/<slug>, or brain when it is not clear. */
+  holder: string;
   weight: number;
   domain?: string;
 }
@@ -276,6 +321,8 @@ interface ParsedTake {
 interface SourceDoc {
   id: string;
   text: string;
+  /** The day the document dates from, when it is known. */
+  day: string | null;
   contentHash16: string;
 }
 
@@ -288,7 +335,10 @@ without endorsement, restatements.
 For each claim output an object:
   {"claim_text": (<=200 chars), "kind": ("prediction"|"judgment"|"bet"),
    "weight": (0..1 from hedging language: "I bet"=0.7-0.85, "I think"=0.5-0.7,
-   "maybe"=0.3-0.5), "domain": (short tag, e.g. "tactics","macro","hiring")}
+   "maybe"=0.3-0.5), "domain": (short tag, e.g. "tactics","macro","hiring"),
+   "holder": (whose claim it is: "people/<first-last>" or "companies/<name>" when
+   the note names them, "world" for a common view, "brain" when it is not clear)}
+Keep a deadline the note gives for a claim in claim_text, e.g. "by March 2027".
 
 Output ONLY a JSON array. No prose, no explanation. If no gradeable claims (or the note
 holds only file metadata), return exactly [].`;
@@ -303,6 +353,15 @@ export function takeKey(
     .update(`${sourceRef} ${sourceHash16} ${promptVersion} ${claim}`)
     .digest("hex");
 }
+
+/** The holder the model named, when it is one of the allowed forms; a guess never passes as everybody's view. */
+function proposedHolder(raw: unknown): string {
+  const holder = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  return holder === "world" || (holder.includes("/") && holder.length <= 200 && isValidHolder(holder)) ? holder : "brain";
+}
+
+/** A claim without case, spacing and sentence marks, to tell the same claim written again. */
+const foldClaim = (claim: string): string => claim.toLowerCase().replace(/[\s.!?]+/g, " ").trim();
 
 /** Parse the LLM proposal output. Tolerant; never throws. */
 export function parseTakesResponse(raw: string): ParsedTake[] {
@@ -324,7 +383,7 @@ export function parseTakesResponse(raw: string): ParsedTake[] {
       typeof o.domain === "string" && o.domain.trim().length > 0
         ? o.domain.trim().slice(0, 100)
         : undefined;
-    const t: ParsedTake = { claim_text: claim, kind, weight };
+    const t: ParsedTake = { claim_text: claim, kind, holder: proposedHolder(o.holder), weight };
     if (domain !== undefined) t.domain = domain;
     out.push(t);
   }
@@ -365,6 +424,15 @@ export function isWellFormedEmptyExtraction(raw: string): boolean {
   }
 }
 
+/** The captured claims the note no longer makes, in the model's answer. */
+function withdrawnClaims(raw: string): string[] {
+  const parsed = parseModelJson(raw, "[");
+  return (Array.isArray(parsed) ? parsed : []).flatMap((o: unknown) => {
+    const claim = (o as { withdrawn?: unknown } | null)?.withdrawn;
+    return typeof claim === "string" && claim.trim() !== "" ? [claim] : [];
+  });
+}
+
 async function discoverTakeDocuments(
   engine: Engine,
   maxDocs: number,
@@ -386,12 +454,13 @@ async function discoverTakeDocuments(
       cursor,
     );
     if (page.ids.length > 0) {
-      const { rows } = await engine.query<{ id: string; text: string }>(
-        `SELECT d.id, string_agg(c.content, E'\n\n' ORDER BY c.chunk_index) AS text
+      const { rows } = await engine.query<{ id: string; text: string; day: string | null }>(
+        // scope: upstream documents by id, from the page of ids filtered above
+        `SELECT d.id, d.effective_date::date::text AS day, string_agg(c.content, E'\n\n' ORDER BY c.chunk_index) AS text
            FROM documents d
            JOIN chunks c ON c.document_id = d.id
           WHERE d.id = ANY($1::text[])
-          GROUP BY d.id, d.updated_at
+          GROUP BY d.id, d.updated_at, d.effective_date
           ORDER BY d.updated_at DESC, d.id DESC`,
         [page.ids],
       );
@@ -399,7 +468,7 @@ async function discoverTakeDocuments(
       for (const r of rows) {
         const text = r.text ?? "";
         if (text.length < MIN_DOC_CHARS) continue;
-        candidates.push({ id: r.id, text, contentHash16: contentHash16(text) });
+        candidates.push({ id: r.id, text, day: r.day, contentHash16: contentHash16(text) });
       }
       picked.push(...await openTakeDocuments(engine, candidates, promptVersion, model));
     }
@@ -433,10 +502,42 @@ async function openTakeDocuments(
       WHERE t.prompt_version = $3`,
     [refs, hashes, promptVersion],
   );
+  // Text that is back as it was gives back what was found in it, and an answered take never left the record.
+  await phaseFenceCheck();
+  await engine.query(
+    `UPDATE synth_takes t SET active = true
+       FROM unnest($1::text[], $2::text[]) AS w(source_ref, source_hash)
+      WHERE t.source_ref = w.source_ref AND NOT t.active AND t.row_num IS NULL AND t.status <> 'rejected'
+        AND (t.source_hash = w.source_hash OR NOT ${takeUnansweredSql("t")})`,
+    [refs, hashes],
+  );
   const done = new Set(existing.map((e) => `${e.source_ref} ${e.source_hash}`));
   const open = candidates.filter((c) => !done.has(`${c.id} ${c.contentHash16}`));
   // Before the slice, so a document parked after a failed call gives up its slot.
   return filterBackedOff(engine, "propose_takes", open, model);
+}
+
+/** What a person turned down from this document, folded: the same claim is never put before them again. */
+async function rejectedClaims(engine: Engine, sourceRef: string): Promise<Set<string>> {
+  const { rows } = await engine.query<{ claim_text: string }>(
+    "SELECT claim_text FROM synth_takes WHERE source_ref = $1 AND status = 'rejected'", [sourceRef]);
+  return new Set(rows.map((r) => foldClaim(r.claim_text)));
+}
+
+/**
+ * Take out of use what the note no longer claims: no new claim in an edited note says nothing about the old ones, so
+ * only what the model names goes. Marked inactive, never deleted. An answered take stays, and so does a row on a page.
+ */
+async function retireWithdrawn(engine: Engine, doc: SourceDoc, withdrawn: readonly string[]): Promise<number> {
+  if (withdrawn.length === 0) return 0;
+  const gone = new Set(withdrawn.map(foldClaim));
+  const { rows } = await engine.query<{ id: number; claim_text: string }>(
+    "SELECT id, claim_text FROM synth_takes WHERE source_ref = $1 AND source_hash <> $2 AND row_num IS NULL AND active", [doc.id, doc.contentHash16]);
+  // The model read the claim as the prompt shows it.
+  const ids = rows.filter((r) => gone.has(foldClaim(sanitizeForPrompt(r.claim_text).text))).map((r) => r.id);
+  const { rows: retired } = await engine.query<{ id: number }>(
+    `UPDATE synth_takes SET active = false WHERE id = ANY($1::bigint[]) AND active AND ${takeUnansweredSql("synth_takes")} RETURNING id`, [ids]);
+  return retired.length;
 }
 
 /** Claims already extracted from this document (any hash / prompt version),
@@ -496,11 +597,13 @@ export async function proposeTakesPhase(
     // Already-captured claims for this doc dedup the extractor's output at the
     // prompt layer — a re-proposal of a known claim is instructed away.
     const existingClaims = await existingClaimsForDoc(engine, doc.id);
+    // Only a note read to its end can show that a claim is gone.
+    const wholeNote = doc.text.length <= MAX_DOC_CHARS_TO_LLM;
     const capturedBlock =
       existingClaims.length > 0
         ? `\n\nALREADY CAPTURED (do NOT re-propose these claims or trivial rephrasings):\n${existingClaims
             .map((c) => `- ${sanitizeForPrompt(c).text}`)
-            .join("\n")}`
+            .join("\n")}${wholeNote ? '\nFor each of them that the note no longer makes, add {"withdrawn": "<the claim, word for word>"} to the array.' : ""}`
         : "";
     const user = `Source: ${doc.id}\n\n---\n\n${doc.text.slice(0, MAX_DOC_CHARS_TO_LLM)}${capturedBlock}`;
     try {
@@ -525,8 +628,10 @@ export async function proposeTakesPhase(
 
     await phaseFenceCheck();
     const takes = parseTakesResponse(text);
+    const withdrawn = wholeNote && !truncated ? withdrawnClaims(text) : [];
+    const nothingNew = takes.length === 0 && (withdrawn.length > 0 || isWellFormedEmptyExtraction(text));
     result.documentsProcessed += 1;
-    if (takes.length > 0 || isWellFormedEmptyExtraction(text)) {
+    if (takes.length > 0 || nothingNew) {
       await clearSynthFailure(engine, doc.id, "propose_takes");
     } else {
       await recordSynthFailure(engine, {
@@ -539,11 +644,11 @@ export async function proposeTakesPhase(
     // the loop below, so without this its idempotency tuple is never recorded
     // and the next run re-pays for the same unchanged prose. Only reached after
     // a SUCCESSFUL call — the LLM-error path `continue`s above — and only for a
-    // cleanly parsed `[]`: parseTakesResponse also returns [] for malformed or
+    // cleanly parsed answer: parseTakesResponse also returns [] for malformed or
     // truncated output, and tombstoning that would permanently suppress a
     // document that does carry claims, so that case is logged and retried.
     if (takes.length === 0) {
-      if (!isWellFormedEmptyExtraction(text)) {
+      if (!nothingNew) {
         // An answer the cap cut in half lands here too — its array never closes,
         // so it parses to the same [] a claim-free document gives. The stop
         // reason is what separates them, and saying which one this was points
@@ -570,25 +675,8 @@ export async function proposeTakesPhase(
         promptVersion,
         EMPTY_EXTRACTION_TOMBSTONE_TEXT,
       );
-      // The memo and the retirement are one fact about this document — "this
-      // content yields nothing, so the claims the old content produced are no
-      // longer backed" — and they must land together. Split across two commits
-      // a crash (or a failing statement) between them leaves the document
-      // memoized forever WHILE its stranded takes stay active: it is never
-      // rediscovered, so nothing ever retires them. One transaction makes the
-      // bad state unreachable; if either half fails the whole scan is simply
-      // retried next run, which is the pre-tombstone cost and nothing worse.
-      //
-      // Retirement itself: takes an earlier scan distilled from the OLD content
-      // are no longer supported by anything in the corpus, so `think` would keep
-      // citing a position the note has since dropped. Marked inactive (the
-      // mig090 lifecycle axis), never deleted: grades, resolutions and the
-      // calibration record survive. Only LLM-proposed rows are touched — a
-      // fence row (row_num NOT NULL) is canon-owned by syncTakesFromFence —
-      // and only rows from a DIFFERENT content hash, so takes extracted from
-      // this same text under another prompt version stay live. A tombstone
-      // left by an earlier scan is already inactive, so it never counts as a
-      // retirement.
+      // The memo and the retirement land together: split across two commits, a crash between them would leave the
+      // document memoized while what it dropped stays in use for good.
       await phaseFenceCheck();
       try {
         const retiredCount = await engine.transaction(async (tx) => {
@@ -600,17 +688,7 @@ export async function proposeTakesPhase(
              ON CONFLICT (take_key) DO NOTHING`,
             [tombstoneKey, doc.id, doc.contentHash16, promptVersion, EMPTY_EXTRACTION_TOMBSTONE_TEXT, modelId],
           );
-          const { rows: retired } = await tx.query<{ id: number }>(
-            `UPDATE synth_takes
-                SET active = false
-              WHERE source_ref = $1
-                AND source_hash <> $2
-                AND row_num IS NULL
-                AND active
-            RETURNING id`,
-            [doc.id, doc.contentHash16],
-          );
-          return retired.length;
+          return retireWithdrawn(tx, doc, withdrawn);
         });
         result.tombstonesWritten += 1;
         result.takesRetired += retiredCount;
@@ -622,6 +700,13 @@ export async function proposeTakesPhase(
       continue;
     }
 
+    try {
+      result.takesRetired += await retireWithdrawn(engine, doc, withdrawn);
+    } catch (e) {
+      result.errors.push(`${doc.id} retire: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    const rejected = await rejectedClaims(engine, doc.id);
+    const since = doc.day ?? new Date().toISOString().slice(0, 10);
     for (const parsedTake of takes) {
       // The model can lift a credential out of its source text into a claim.
       let take: typeof parsedTake;
@@ -632,15 +717,18 @@ export async function proposeTakesPhase(
         continue;
       }
       const key = takeKey(doc.id, doc.contentHash16, promptVersion, take.claim_text);
+      const until = parseStatedHorizon(take.claim_text, since);
+      // Turned down before: stored as turned down, so that this text is not read and paid for again.
+      const again = rejected.has(foldClaim(take.claim_text));
       await phaseFenceCheck();
-      const held = await holdIfQuarantined(engine, {
+      const held = again ? null : await holdIfQuarantined(engine, {
         table: "synth_takes",
         fields: [{ field: "claim", text: take.claim_text }],
         slug: doc.id,
         payload: {
           take_key: key, source_ref: doc.id, source_hash: doc.contentHash16, prompt_version: promptVersion,
-          claim_text: take.claim_text, kind: take.kind, weight: take.weight, domain: take.domain ?? null,
-          status: "queued", model_id: modelId,
+          claim_text: take.claim_text, kind: take.kind, holder: take.holder, weight: take.weight, domain: take.domain ?? null,
+          status: again ? "rejected" : "queued", active: !again, model_id: modelId, since_date: since, until_date: until,
         },
       }, { document: doc.id, floor: MODEL_DERIVED_TIER });
       if (held !== null) {
@@ -650,7 +738,7 @@ export async function proposeTakesPhase(
       // Embed the claim so `think`'s take VECTOR stream can rank it (opt-in;
       // fail-soft — an embed error leaves the column NULL, keyword recall intact).
       let embedding: string | null = null;
-      if (embed) {
+      if (embed && !again) {
         try {
           embedding = JSON.stringify(await embed(take.claim_text));
         } catch (e) {
@@ -661,11 +749,13 @@ export async function proposeTakesPhase(
       try {
         await engine.query(
           `INSERT INTO synth_takes
-             (take_key, source_ref, source_hash, prompt_version, claim_text, kind, weight, domain, status, model_id, embedding, trust_tier)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'queued', $9, $10::vector, $11)
+             (take_key, source_ref, source_hash, prompt_version, claim_text, kind, weight, domain, status, model_id, embedding, trust_tier, holder, active, since_date, until_date)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $12, $9, $10::vector, $11, $13, $14, $15, $16)
            ON CONFLICT (take_key) DO NOTHING`,
-          [key, doc.id, doc.contentHash16, promptVersion, take.claim_text, take.kind, take.weight, take.domain ?? null, modelId, embedding, MODEL_DERIVED_TIER],
+          [key, doc.id, doc.contentHash16, promptVersion, take.claim_text, take.kind, take.weight, take.domain ?? null, modelId, embedding, MODEL_DERIVED_TIER,
+            again ? "rejected" : "queued", take.holder, !again, since, until],
         );
+        if (again) continue;
         result.takesQueued += 1;
         await flagRowAt(engine, { table: "synth_takes", targetId: key, fields: [{ field: "claim", text: take.claim_text }] }, { document: doc.id, floor: MODEL_DERIVED_TIER });
       } catch (e) {
@@ -690,11 +780,17 @@ export interface GradeTakesOptions {
    */
   minAgeDays?: number;
   /**
-   * Inject evidence retrieval (tests). Default: hybrid search over the corpus,
-   * restricted to the take's tenant AND to pages newer than the take (`since` =
-   * the take's generated_at date), keyword-scan fallback on error.
+   * Inject evidence retrieval (tests). Default: take-evidence.ts, in the take's
+   * own source; `since` is when the claim was made, `own` what it came from.
    */
-  evidenceFn?: (claim: string, sourceId?: string, since?: string) => Promise<string>;
+  evidenceFn?: (claim: string, sourceId?: string, since?: string, own?: TakeOrigin) => Promise<string>;
+  /**
+   * Judge again what has a verdict already: one from an older prompt, or
+   * "cannot be decided". Only a person starts this (take-judge-again.ts).
+   */
+  again?: boolean;
+  /** Only takes above this id, for a run that goes on where the last batch ended. */
+  afterId?: number;
   /** Test seam forwarded to the default hybrid evidence retriever's query
    *  embedder (keeps tests off Bedrock). Production leaves unset. */
   evidenceEmbedQuery?: (text: string) => Promise<number[]>;
@@ -795,7 +891,7 @@ export function aggregateVerdicts(votes: readonly ParsedVerdict[]): ParsedVerdic
 }
 
 /**
- * Grade one take with an N-judge Sonnet ensemble. Each judge is a fresh Sonnet
+ * Grade one take with an N-judge Sonnet ensemble; `question` is judgeQuestion's. Each judge is a fresh Sonnet
  * call (first at temperature 0 for a stable anchor, the rest diversified) over
  * the SAME sanitized claim + evidence. Budget-gated: a pre-call `reserve`
  * skips a judge that can't be afforded, a judge cut off by the output cap
@@ -805,8 +901,7 @@ export function aggregateVerdicts(votes: readonly ParsedVerdict[]): ParsedVerdic
  * phase loop stops (partial progress) exactly like the facts extractor.
  */
 export async function gradeTakeEnsemble(
-  claim: string,
-  evidence: string,
+  question: string,
   opts: {
     sonnetFn: SonnetFn;
     budget: BudgetTracker;
@@ -814,9 +909,8 @@ export async function gradeTakeEnsemble(
     modelId?: string;
   },
 ): Promise<EnsembleResult> {
-  const user = `Claim: ${sanitizeForPrompt(claim).text}\n\nEvidence:\n${sanitizeForPrompt(evidence).text}`;
   const probeModel = resolveFactsModel(opts.modelId);
-  const estUsage = estimateJudgeUsage(claim, evidence);
+  const estUsage = estimateJudgeUsage(question);
   const votes: ParsedVerdict[] = [];
   let graderModel = probeModel;
   let callsMade = 0;
@@ -840,7 +934,7 @@ export async function gradeTakeEnsemble(
         (cap) =>
           opts.sonnetFn({
             system: GRADE_SYSTEM_PROMPT,
-            user,
+            user: question,
             maxTokens: cap,
             temperature: i === 0 ? 0 : 0.6,
           }),
@@ -888,6 +982,10 @@ export interface GradeTakesResult {
   cacheHits: number;
   /** Verdicts applied to the take's resolution tuple by gated auto-resolve. */
   autoApplied: number;
+  /** The last take looked at; null when there was none. */
+  lastId: number | null;
+  /** It ended at a spending limit, with takes left. */
+  stopped: boolean;
   errors: string[];
 }
 
@@ -915,98 +1013,108 @@ export function parseVerdictResponse(raw: string): ParsedVerdict | null {
   return { verdict: rawV as TakeVerdict, confidence, reasoning };
 }
 
-/**
- * Hybrid evidence retriever — full hybrid search over the corpus for chunks
- * matching the claim, restricted to the take's own tenant and (crucially) to
- * pages whose content date is NEWER than the take: a forecast can only be
- * graded against the world AFTER it was made (hybrid search over pages newer
- * than the take's since_date). Bypasses the query cache
- * (grade queries are one-off) and throws on failure so the caller can fall
- * back to the keyword scan.
- */
-export async function hybridEvidence(
-  storage: Storage,
-  claim: string,
-  opts: {
-    sourceId?: string;
-    /** ISO date — only evidence with content date >= this participates. */
-    since?: string;
-    /** Test seam — deterministic query embedder (no Bedrock). */
-    embedQuery?: (text: string) => Promise<number[]>;
-  } = {},
-): Promise<string> {
-  const hits = await hybridSearch(storage, claim.slice(0, 300), {
-    k: 5,
-    noCache: true,
-    ...(opts.sourceId ? { sourceIds: [opts.sourceId] } : {}),
-    ...(opts.since ? { since: opts.since } : {}),
-    ...(opts.embedQuery ? { embedQuery: opts.embedQuery } : {}),
-  });
-  // Grading hands the evidence to a model: a page that opts out of model reads is left out.
-  const readable = await dropOptedOutHits(storage.engine(), hits);
-  if (readable.length === 0) return `No corpus evidence found for claim: ${claim}`;
-  return readable
-    .map((h, i) => `[${i + 1}] (${h.sourcePath}) ${h.content.slice(0, 800)}`)
-    .join("\n\n");
+const judgedId = (takeId: number): string => `take:${takeId}`;
+
+/** What a judge run picks from: takes that count, have no result from a person and are old enough to have one. */
+interface JudgePool {
+  again: boolean;
+  minAgeDays?: number;
+  model: string;
+  afterId: number;
+  limit: number;
 }
 
 /**
- * Keyword fallback — the pre-073 deterministic scan (no LLM, no Bedrock).
- * Kept as the fail-soft floor under the hybrid retriever: hybrid needs the
- * full search stack; a brain where that path errors still grades against
- * SOMETHING rather than nothing. Fail-soft: returns a claim-only stub on error.
+ * The FROM and WHERE of `t`, the takes a run may pay for. A take with a
+ * verdict, whatever prompt it came from, is only in the pool of `again`, and
+ * there while the verdict is from an older prompt or an old "cannot be decided". An
+ * accepted one is in: a person's own entries on a page enter as accepted. Kept
+ * out: what is still before its deadline, what opted out of model reads, and
+ * what waits after an unreadable answer.
  */
-async function keywordEvidence(
-  engine: Engine,
-  claim: string,
-  sourceId?: string,
-): Promise<string> {
-  try {
-    // Escape LIKE wildcards so a `%`/`_` in the (LLM-derived) claim can't turn
-    // the predicate into a match-everything scan.
-    const needle = claim.slice(0, 60).replace(/[\\%_]/g, "\\$&");
-    // Scope the evidence to the take's OWN source when known — a take must never
-    // be graded against another tenant's chunks. Unscoped
-    // (operator / legacy) takes keep the whole-corpus scan.
-    const params: unknown[] = [needle];
-    // scope: upstream an opt-out check on the chunk's own document; it only narrows the read below
-    let scope = ` AND NOT EXISTS (SELECT 1 FROM documents od WHERE od.id = chunks.document_id AND ${docOptOutSql("od")})`;
-    if (typeof sourceId === "string" && sourceId.length > 0) {
-      params.push(sourceId);
-      scope += ` AND EXISTS (SELECT 1 FROM documents d WHERE d.id = chunks.document_id AND d.source_id = $${params.length})`;
-    }
-    const { rows } = await engine.query<{ content: string }>(
-      `SELECT content FROM chunks
-        WHERE content ILIKE '%' || $1 || '%' ESCAPE '\\'${scope}
-        ORDER BY length(content) ASC
-        LIMIT 5`,
+function judgePoolSql(pool: Omit<JudgePool, "afterId" | "limit">, params: unknown[]): string {
+  const graded = (more = "") => `EXISTS (SELECT 1 FROM synth_take_grades g WHERE g.take_id = t.id AND ${currentTakeGradeSql("g", "t")}${more})`;
+  // scope: upstream the documents read is an opt-out check on the take's own source; it only narrows this read
+  return `FROM synth_takes t
+      WHERE ${takeOwnerSourceSql("t")} IS NOT NULL AND t.status IN ('queued', 'graded', 'accepted')
+        AND ${countedTakeSql("t")}
+        AND ${takeUnansweredSql("t")}
+        AND t.generated_at <= now() - ($${params.push(pool.minAgeDays ?? gradeMinAgeDays())} * interval '1 day')
+        AND COALESCE(${takeHorizonSql("t.until_date")} < ${TODAY_SQL}, true)
+        AND NOT ${takeSourceOptOutSql("t")}
+        AND NOT EXISTS (
+          SELECT 1 FROM synth_failures f
+           WHERE f.phase = 'grade_takes' AND f.doc_id = 'take:' || t.id AND f.model = $${params.push(pool.model)}
+             AND f.content_hash = left(encode(sha256(convert_to(t.claim_text, 'UTF8')), 'hex'), 16)
+             AND f.next_eligible_at > now())
+        AND ${pool.again
+          ? `${graded()} AND NOT ${graded(` AND g.prompt_version IN ('${GRADE_TAKES_PROMPT_VERSION}', '${GRADE_ENSEMBLE_PROMPT_VERSION}')
+              AND (g.verdict <> 'unresolvable' OR g.generated_at > now() - interval '30 days')`)}`
+          : `NOT ${graded()}`}`;
+}
+
+/** When `t` was made: what it says, else the day of the document it was drawn from, else the day it was written down. */
+const MADE_ON = `COALESCE(substring(btrim(t.since_date) from '^[0-9]{4}(?:-[0-9]{2}(?:-[0-9]{2})?)?$'),
+              CASE WHEN t.row_num IS NULL THEN (SELECT d.effective_date::date::text FROM documents d WHERE d.id = t.source_ref) END,
+              t.generated_at::date::text)`;
+
+/** Without a saved deadline a take still waits for a day its own words name. Nothing is saved here: "Find dates" does that. */
+const waitsByItsWords = (t: { claim_text: string; made_on?: string }): boolean =>
+  namesDayAhead(t.claim_text, t.made_on ?? null, new Date().toISOString().slice(0, 10));
+
+/** How many takes a run would look at, and the length of the longest claim among them. */
+export async function countTakesToJudge(engine: Engine, pool: Omit<JudgePool, "afterId" | "limit">): Promise<{ takes: number; longestClaim: number }> {
+  const params: unknown[] = [];
+  const from = judgePoolSql(pool, params);
+  const { rows } = await engine.query<{ n: number; longest: number }>(
+    `SELECT count(*)::int AS n, COALESCE(max(octet_length(t.claim_text)), 0)::int AS longest ${from}`, params);
+  const undated = await engine.query<{ claim_text: string; made_on: string }>(
+    `SELECT t.claim_text, ${MADE_ON} AS made_on ${from} AND ${takeHorizonSql("t.until_date")} IS NULL AND t.claim_text ~* '\\m(by|before|within)\\M'`, params);
+  return { takes: Number(rows[0]!.n) - undated.rows.filter(waitsByItsWords).length, longestClaim: Number(rows[0]!.longest) };
+}
+
+interface TakeToJudge extends JudgedTake, TakeOrigin {
+  id: number;
+  take_key: string;
+  source_id: string;
+  made_on: string;
+  /** What the verdict will be about: written only while the take is still this one. */
+  revision: string;
+}
+/** Takes read at once: some of them may still wait and give their place to the next. */
+const JUDGE_SCAN = 200;
+
+async function takesToJudge(engine: Engine, pool: JudgePool): Promise<TakeToJudge[]> {
+  const out: TakeToJudge[] = [];
+  for (let after = pool.afterId; out.length < pool.limit;) {
+    const params: unknown[] = [];
+    const from = judgePoolSql(pool, params);
+    const { rows } = await engine.query<TakeToJudge>(
+      // scope: operator-only the nightly judge reads every source; the text goes to the model alone and the verdict onto the take itself
+      `SELECT t.id, t.take_key, t.claim_text, t.kind, t.holder, t.weight, t.source_ref, t.row_num, ${takeOwnerSourceSql("t")} AS source_id,
+              ${MADE_ON} AS made_on, to_char(${takeHorizonSql("t.until_date")}, 'YYYY-MM-DD') AS due, ${takeRevisionSql("t")} AS revision,
+              CASE WHEN t.row_num IS NULL THEN (SELECT d.source_path FROM documents d WHERE d.id = t.source_ref) END AS source_path
+         ${from} AND t.id > $${params.push(after)}
+        ORDER BY t.id ASC
+        LIMIT $${params.push(Math.max(pool.limit, JUDGE_SCAN))}`,
       params,
     );
-    if (rows.length === 0) return `No corpus evidence found for claim: ${claim}`;
-    return rows.map((r, i) => `[${i + 1}] ${r.content.slice(0, 800)}`).join("\n\n");
-  } catch {
-    return `Evidence retrieval failed; claim only: ${claim}`;
+    const open = rows.filter((t) => t.due !== null || !waitsByItsWords(t));
+    out.push(...open.slice(0, pool.limit - out.length).map((t) => ({ ...t, due: t.due ?? parseStatedHorizon(t.claim_text, t.made_on) })));
+    if (rows.length < Math.max(pool.limit, JUDGE_SCAN)) break;
+    after = Number(rows.at(-1)!.id);
   }
+  return out;
 }
 
-/** Default retriever: hybrid (tenant-scoped, newer-than-the-take) with the
- *  keyword scan as the error floor. */
-async function defaultEvidence(
-  engine: Engine,
-  claim: string,
-  sourceId?: string,
-  since?: string,
-  embedQuery?: (text: string) => Promise<number[]>,
-): Promise<string> {
-  try {
-    return await hybridEvidence(new Storage(engine), claim, {
-      ...(sourceId ? { sourceId } : {}),
-      ...(since ? { since } : {}),
-      ...(embedQuery ? { embedQuery } : {}),
-    });
-  } catch {
-    return keywordEvidence(engine, claim, sourceId);
-  }
+/** Whether this prompt already answered about the same claim over the same evidence; that answer then counts as today's. */
+async function answeredBefore(engine: Engine, takeId: number, promptVersion: string, signature: (modelId: string) => string): Promise<boolean> {
+  const { rows } = await engine.query<{ id: number; evidence_signature: string; model_id: string }>(
+    "SELECT id, evidence_signature, model_id FROM synth_take_grades WHERE take_id = $1 AND prompt_version = $2", [takeId, promptVersion]);
+  const same = rows.find((g) => g.evidence_signature === signature(g.model_id));
+  if (same === undefined) return false;
+  await engine.query("UPDATE synth_take_grades SET generated_at = now() WHERE id = $1", [same.id]);
+  return true;
 }
 
 export async function gradeTakesPhase(
@@ -1022,8 +1130,11 @@ export async function gradeTakesPhase(
   const llm = resolveLlmFn(opts.llmFn, opts.modelId ? { modelId: opts.modelId } : {});
   const evidenceFn =
     opts.evidenceFn ??
-    ((claim: string, sourceId?: string, since?: string) =>
-      defaultEvidence(engine, claim, sourceId, since, opts.evidenceEmbedQuery));
+    ((claim: string, sourceId?: string, since?: string, own?: TakeOrigin) =>
+      defaultEvidence(engine, claim, {
+        ...(sourceId ? { sourceId } : {}), ...(since ? { since } : {}), ...(own ? { own } : {}), plain: opts.again === true,
+        ...(opts.evidenceEmbedQuery ? { embedQuery: opts.evidenceEmbedQuery } : {}),
+      }));
   // Ensemble path (paid Sonnet): one shared budget + injectable model seam.
   const sonnetFn = useEnsemble ? resolveSonnetFn(opts.sonnetFn) : null;
   const budget = useEnsemble
@@ -1034,66 +1145,41 @@ export async function gradeTakesPhase(
   const autoResolve = opts.autoResolve ?? takeAutoResolveEnabled();
   const autoResolveThreshold = opts.autoResolveThreshold ?? DEFAULT_AUTO_RESOLVE_THRESHOLD;
   const ensembleApplyThreshold = opts.ensembleApplyThreshold ?? DEFAULT_ENSEMBLE_APPLY_THRESHOLD;
-  const autoResolveLabel = opts.autoResolveLabel ?? "memrain:grade_takes";
+  const autoResolveLabel = opts.autoResolveLabel ?? AUTO_RESOLVED_BY;
   const result: GradeTakesResult = {
     takesScanned: 0,
     gradesWritten: 0,
     cacheHits: 0,
     autoApplied: 0,
+    lastId: null,
+    stopped: false,
     errors: [],
   };
+  // The model the wait after an unreadable answer is keyed on: the one `llm` will call.
+  const backoffModel = resolveModel("utility", opts.modelId);
 
-  // Takes old enough to be resolvable, with no grade yet for this prompt
-  // version, oldest first. Status IN ('queued','graded'): a 'graded' take (one
-  // already graded under a DIFFERENT prompt version) is still eligible for a
-  // re-grade under the current version — the age gate + NOT EXISTS keep it
-  // from being re-graded under the SAME version. `accepted`/`rejected` are
-  // operator-terminal and excluded.
-  const { rows: takes } = await engine.query<{
-    id: number;
-    take_key: string;
-    claim_text: string;
-    source_id: string;
-    generated_at: string | Date;
-  }>(
-    // The take's discriminated page/document owner scopes its evidence, so
-    // a take is never graded against another tenant's chunks. generated_at feeds
-    // the evidence retriever's newer-than-the-take date restriction.
-    // Pool (unresolved ACTIVE takes): 'accepted' joins the
-    // eligible statuses because operator-authored fence rows enter as
-    // 'accepted' and are exactly the takes calibration wants judged; only
-    // 'rejected' stays out. A resolved or superseded take is never re-graded.
-    // scope: upstream the documents read is an opt-out check on the take's own source; it only narrows this read
-    `SELECT t.id, t.take_key, t.claim_text, ${takeOwnerSourceSql("t")} AS source_id, t.generated_at
-       FROM synth_takes t
-      WHERE ${takeOwnerSourceSql("t")} IS NOT NULL AND t.status IN ('queued', 'graded', 'accepted')
-        AND t.active
-        AND t.resolved_at IS NULL
-        AND t.generated_at <= now() - ($2 * interval '1 day')
-        -- A claim drawn from a source that has since opted out of model reads is not sent to the judge.
-        AND NOT ${takeSourceOptOutSql("t")}
-        AND NOT EXISTS (
-          SELECT 1 FROM synth_take_grades g
-           WHERE g.take_id = t.id AND g.prompt_version = $1 AND ${currentTakeGradeSql("g", "t")}
-        )
-      ORDER BY t.id ASC
-      LIMIT $3`,
-    [promptVersion, minAgeDays, maxTakes],
-  );
+  const takes = await takesToJudge(engine, {
+    again: opts.again === true, minAgeDays, model: backoffModel, afterId: opts.afterId ?? 0, limit: maxTakes,
+  });
 
   for (const take of takes) {
     result.takesScanned += 1;
+    result.lastId = Number(take.id);
     let evidence: string;
-    // Evidence must postdate the take: pass the take's creation date so the
-    // retriever only surfaces pages written after the claim was made.
-    const sinceIso = (() => {
-      const d = new Date(take.generated_at);
-      return Number.isNaN(d.getTime()) ? undefined : d.toISOString().slice(0, 10);
-    })();
+    const origin: TakeOrigin = { source_ref: take.source_ref, row_num: take.row_num, source_path: take.source_path };
     try {
-      evidence = await evidenceFn(take.claim_text, take.source_id, sinceIso);
+      evidence = await evidenceFn(take.claim_text, take.source_id, take.made_on, origin);
     } catch (e) {
       result.errors.push(`take ${take.id} evidence: ${e instanceof Error ? e.message : String(e)}`);
+      continue;
+    }
+    const question = judgeQuestion(take, evidence);
+    const claimHash = createHash("sha256").update(take.claim_text).digest("hex");
+    // Another due date is another question over the same evidence.
+    const signature = (model: string) => `claim:${claimHash}:${evidenceSignature(take.due ? `due ${take.due}\n${evidence}` : evidence, model)}`;
+    // The same question was answered before: nothing new to buy.
+    if (opts.again && await answeredBefore(engine, take.id, promptVersion, signature)) {
+      result.cacheHits += 1;
       continue;
     }
 
@@ -1115,7 +1201,7 @@ export async function gradeTakesPhase(
           asRetryable(
             await llm({
               system: GRADE_SYSTEM_PROMPT,
-              user: `Claim: ${sanitizeForPrompt(take.claim_text).text}\n\nEvidence:\n${sanitizeForPrompt(evidence).text}`,
+              user: question,
               maxTokens: cap,
             }),
           ),
@@ -1127,7 +1213,7 @@ export async function gradeTakesPhase(
       const borderline = verdict !== null &&
         verdict.confidence >= ENSEMBLE_TRIGGER_BAND[0] && verdict.confidence < ENSEMBLE_TRIGGER_BAND[1];
       if (sonnetFn && budget && borderline) {
-        const ens = await gradeTakeEnsemble(take.claim_text, evidence, {
+        const ens = await gradeTakeEnsemble(question, {
           sonnetFn,
           budget,
           judges,
@@ -1137,6 +1223,7 @@ export async function gradeTakesPhase(
         // spent, nothing to write; the take is re-graded next run). Partial progress.
         if (ens.callsMade === 0) {
           result.errors.push(`take ${take.id} ensemble: budget exhausted before grading`);
+          result.stopped = true;
           break;
         }
         modelId = ens.graderModel;
@@ -1144,8 +1231,6 @@ export async function gradeTakesPhase(
         graderModel = `ensemble:${judgeCount}`;
         ensembleUnanimous = ens.grade?.unanimous ?? false;
         usedEnsemble = true;
-        // Judges ran but none parsed → verdict stays null so the unresolvable
-        // fallback below writes a row (a real spend must not vanish silently).
         verdict = ens.grade
           ? { verdict: ens.grade.verdict, confidence: ens.grade.confidence, reasoning: ens.grade.reasoning }
           : null;
@@ -1154,33 +1239,32 @@ export async function gradeTakesPhase(
       }
     } catch (e) {
       result.errors.push(`take ${take.id} judge: ${e instanceof Error ? e.message : String(e)}`);
+      if (isBudgetRefusal(e)) {
+        result.stopped = true;
+        break;
+      }
       continue;
     }
-    // A verdict the output cap cut in half is not a verdict, and the
-    // unresolvable fallback below must not stand in for one here: that row
-    // memoizes (take_id, prompt_version, evidence_sig), so the take would never
-    // be judged again over a failure the operator can fix by raising the cap.
-    // Report it and leave the take in the pool. (A truncated response that
-    // still parsed a whole verdict object is kept — the answer closed.)
-    if (truncatedNoVerdict) {
-      result.errors.push(
-        `take ${take.id} judge: output truncated at the output cap; not graded, retried next run`,
-      );
+    // No verdict could be read: cut off at the output cap, or not the JSON that was asked for. A row here would
+    // stand for a verdict nobody gave, so the take waits instead (synth-failures.ts) and gives its place to the
+    // next one: 24h, 48h, then it is given up until its claim or the model changes.
+    if (verdict === null) {
+      result.errors.push(`take ${take.id} judge: answer ${truncatedNoVerdict ? "truncated at the output cap" : "unreadable"}; not graded, asked again later`);
+      await phaseFenceCheck();
+      await recordSynthFailure(engine, {
+        docId: judgedId(take.id), phase: "grade_takes", contentHash: claimHash.slice(0, 16), model: backoffModel,
+        kind: truncatedNoVerdict ? "truncated" : "unparseable",
+      });
       // Skipping the write must not skip the budget stop below.
       if (ensembleBudgetHit) break;
       continue;
     }
-    // A parse failure becomes a low-confidence unresolvable row so the operator
-    // sees the failure rather than the take silently disappearing.
-    const v: ParsedVerdict = verdict ?? {
-      verdict: "unresolvable",
-      confidence: 0,
-      reasoning: "judge_output_parse_failed",
-    };
+    const v: ParsedVerdict = verdict;
 
     await phaseFenceCheck();
-    const claimHash = createHash("sha256").update(take.claim_text).digest("hex");
-    const sig = `claim:${claimHash}:${evidenceSignature(evidence, modelId)}`;
+    await clearSynthFailure(engine, judgedId(take.id), "grade_takes");
+    // Answered, edited, given another deadline or taken out while the judge was asked: the verdict is about what it was.
+    const same = (take: string) => `${countedTakeSql(take)} AND ${takeUnansweredSql(take)} AND ${takeRevisionSql(take)}`;
     try {
       // The judge quotes its evidence, and evidence is corpus text.
       const { reasoning } = await guardFields(engine, `take:${take.id}`, null, "take grade", { reasoning: v.reasoning });
@@ -1188,11 +1272,11 @@ export async function gradeTakesPhase(
         `INSERT INTO synth_take_grades
            (take_id, prompt_version, evidence_signature, verdict, confidence, reasoning, model_id, grader_model, judge_count)
          SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9 FROM synth_takes t
-          WHERE t.id = $1 AND t.claim_text = $10 AND t.active AND t.resolved_at IS NULL
+          WHERE t.id = $1 AND ${same("t")} = $10
             AND ${takeOwnerSourceSql("t")} = $11
          ON CONFLICT (take_id, prompt_version, evidence_signature) DO NOTHING
          RETURNING id`,
-        [take.id, promptVersion, sig, v.verdict, v.confidence, reasoning, modelId, graderModel, judgeCount, take.claim_text, take.source_id],
+        [take.id, promptVersion, signature(modelId), v.verdict, v.confidence, reasoning, modelId, graderModel, judgeCount, take.revision, take.source_id],
       );
       if (written.length > 0) result.gradesWritten += 1;
       else result.cacheHits += 1;
@@ -1201,9 +1285,9 @@ export async function gradeTakesPhase(
       // (WHERE status='queued'); 'accepted'/'rejected' are operator-terminal
       // and never downgraded here.
       await engine.query(
-        `UPDATE synth_takes SET status = 'graded' WHERE id = $1 AND status = 'queued' AND active AND resolved_at IS NULL
-           AND claim_text = $2 AND ${takeOwnerSourceSql("synth_takes")} = $3`,
-        [take.id, take.claim_text, take.source_id],
+        `UPDATE synth_takes SET status = 'graded' WHERE id = $1 AND status = 'queued' AND ${same("synth_takes")} = $2
+           AND ${takeOwnerSourceSql("synth_takes")} = $3`,
+        [take.id, take.revision, take.source_id],
       );
       // Gated auto-resolve: apply the verdict to the take's resolution tuple.
       // Eligibility: the gate is ON, a NEW grade row was
@@ -1225,7 +1309,7 @@ export async function gradeTakesPhase(
                 resolvedBy: autoResolveLabel,
                 source: `grade_takes:${promptVersion}`,
               },
-              { onlyIfUnresolved: true, sourceIds: [take.source_id], expectedClaim: take.claim_text },
+              { onlyIfUnresolved: true, sourceIds: [take.source_id], expectedRevision: take.revision },
             );
             if (applied.resolved) result.autoApplied += 1;
           } catch (e) {
@@ -1255,7 +1339,8 @@ export async function gradeTakesPhase(
  * update only lands if the take's source page or document belongs to one of those
  * tenants, so a caller can never touch a take that isn't theirs (a cross-tenant
  * take_key is a silent no-op). An empty scope updates nothing; `undefined`
- * leaves it unscoped (admin/internal). Returns whether a row was actually updated.
+ * leaves it unscoped (admin/internal). `queuedOnly` leaves a take somebody
+ * answered already as it is. Returns whether a row was actually updated.
  */
 /** Review statuses a take may be moved into by an operator action. */
 export const TAKE_REVIEW_STATUSES = ["accepted", "rejected"] as const;
@@ -1265,7 +1350,7 @@ export async function setTakeStatus(
   take_key: string,
   status: string,
   sourceIds?: string[],
-  opts: { holderAllowList?: string[]; excludeDiary?: boolean } = {},
+  opts: { holderAllowList?: string[]; excludeDiary?: boolean; queuedOnly?: boolean } = {},
 ): Promise<{ updated: boolean }> {
   // Validate at the function boundary too, not just the dispatch handler — any
   // non-MCP caller (CLI, a future internal path) gets the same guarantee that
@@ -1284,7 +1369,7 @@ export async function setTakeStatus(
   const { rows } = await engine.query<{ take_key: string }>(
     // Only a standing take: a retired one, or the memo of a scan that found none, is no belief to review.
     `UPDATE synth_takes SET status = $1
-       WHERE take_key = $2 AND active${sourceFilter}
+       WHERE take_key = $2 AND active${opts.queuedOnly ? " AND status = 'queued'" : ""}${sourceFilter}
      RETURNING take_key`,
     params,
   );

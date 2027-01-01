@@ -4,6 +4,8 @@
  * status on top. The push client is covered in folder_push.test.ts.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from "bun:test";
+import { splitOwnText } from "../src/core/own-text.ts";
+import { outsideTables } from "../src/core/fence-carry.ts";
 import { runMigrationsSwitched } from "./helpers/collections.ts";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -17,7 +19,9 @@ import { applyVersionPrune, planVersionPrune } from "../src/core/page-version-pr
 import { assertImportFits, lastImport } from "../src/core/cut-text.ts";
 import { getSource } from "../src/core/sources.ts";
 import { addFolderSource, folderFileSummary, getFolderSource, upsertFolderFile } from "../src/core/folder-source.ts";
+import { EXTRACT_FORMATS_REVISION } from "../src/core/file-extract.ts";
 import { folderMassDelete, syncFolderSource } from "../src/core/folder-sync.ts";
+import { forgetKinds } from "../src/core/kinds.ts";
 import { folderSlug, isExcluded, isIncluded } from "../src/core/folder-files.ts";
 import { runFolder, runSourcesAdd } from "../src/commands/folder.ts";
 import { revertMigration } from "../src/core/migrate.ts";
@@ -143,12 +147,70 @@ describe("folder sync (PGLite)", () => {
 
   // Value: protects=skip by stat and by hash; fails_when=a rescan rewrites unchanged files or retries an unsupported
   // one; why_new=new; seam=none
+  it("gives a file the added kind of its folder, and any other file stays a note", async () => {
+    const engine = storage.engine();
+    const root = folder("kinds", { "contracts/a.md": "# A\n\nText.", "people/b.md": "# B\n\nText." });
+    const id = "kinds";
+    await addFolderSource(engine, { root, id });
+    await engine.query(`INSERT INTO page_kinds (name, label_one, label_many, nature, folders) VALUES ('contract', 'Contract', 'Contracts', 'page', ARRAY[$1])`, [folderSlug(id, "contracts/a.md").replace(/\/a$/, "")]);
+    forgetKinds(engine);
+    await sync(id);
+    const types = await engine.query("SELECT slug, type FROM pages WHERE source_id = $1 ORDER BY slug", [id]);
+    await engine.query("DELETE FROM page_kinds");
+    forgetKinds(engine);
+    expect(types.rows.map(r => (r as { type: string }).type)).toEqual(["contract", "note"]);
+  });
+
+  // Value: protects=only a move the owner saw changes the kind of a stored page; fails_when=every import gives the kind again;
+  // why_new=an edited file took the kind with moves off, or lost it with the kind; seam=none
+  it("leaves a stored page the kind it has when its file changes, whatever the kinds are by then", async () => {
+    const engine = storage.engine();
+    const root = folder("kept", { "contracts/a.md": "# A\n\nText." });
+    const id = "kept";
+    await addFolderSource(engine, { root, id });
+    await sync(id);
+    const typeAfterEdit = async (text: string) => {
+      forgetKinds(engine);
+      writeFileSync(join(root, "contracts/a.md"), text);
+      expect((await sync(id)).updated).toBe(1);
+      return (await engine.query<{ type: string }>("SELECT type FROM pages WHERE source_id = $1", [id])).rows.map(r => r.type);
+    };
+    await engine.query(`INSERT INTO page_kinds (name, label_one, label_many, nature, folders) VALUES ('contract', 'Contract', 'Contracts', 'page', ARRAY[$1])`, [folderSlug(id, "contracts/a.md").replace(/\/a$/, "")]);
+    expect(await typeAfterEdit("# A\n\nSecond text.")).toEqual(["note"]);
+    await engine.query("UPDATE pages SET type = 'contract' WHERE source_id = $1", [id]);
+    await engine.query("DELETE FROM page_kinds");
+    expect(await typeAfterEdit("# A\n\nThird text, longer.")).toEqual(["contract"]);
+  });
+
   it("skips unchanged files, a touched file with the same bytes, and a failure whose file did not change", async () => {
     const before = (await pageVersions(storage, "folders/docs/a-md")).length;
     utimesSync(join(tmp, "docs", "a.md"), new Date(), new Date(Date.now() + 5_000));
     const r = await sync("docs");
     expect(r).toMatchObject({ created: 0, updated: 0, unchanged: 3, failed: 0, failed_unchanged: 1, status: "ok" });
     expect((await pageVersions(storage, "folders/docs/a-md")).length).toBe(before);
+  });
+
+  // Value: protects=the cost of an update that reads files better: a stored file is written, and embedded, only once it changes; fails_when=the
+  // change check takes what the reader makes of a file, or the revision that reads refused files again is raised for it; why_new=new; seam=none
+  it("leaves the text an older release read from a file until the file changes", async () => {
+    // "Привет" in the Windows code page, and what it was read as before.
+    const bytes = [0xCF, 0xF0, 0xE8, 0xE2, 0xE5, 0xF2];
+    const root = folder("older", { "a.txt": new Uint8Array(bytes) });
+    await quietly(() => runSourcesAdd({ kind: "folder", path: root, id: "older", storage }));
+    await sync("older");
+    const slug = "folders/older/a-txt";
+    await storage.engine().query(`UPDATE pages SET markdown_body = '??????' WHERE slug = $1`, [slug]);
+    const before = (await pageVersions(storage, slug)).length;
+    expect(await sync("older")).toMatchObject({ updated: 0, unchanged: 1 });
+    utimesSync(join(root, "a.txt"), new Date(), new Date(Date.now() + 5_000));
+    expect(await sync("older")).toMatchObject({ updated: 0, unchanged: 1 });
+    expect(await live(slug)).toBe("??????");
+    expect((await pageVersions(storage, slug)).length).toBe(before);
+    expect(EXTRACT_FORMATS_REVISION).toBe(2);
+
+    writeFileSync(join(root, "a.txt"), new Uint8Array([...bytes, 0x21]));
+    expect(await sync("older")).toMatchObject({ updated: 1 });
+    expect(await live(slug)).toBe("Привет!");
   });
 
   // Value: protects=edits, renames with history and deletions; fails_when=an edit is missed, a rename loses
@@ -355,6 +417,7 @@ for (const engine of storageEngines(process.env["MEMRAIN_TEST_POSTGRES_URL"])) d
   const before = LIMITS.map((k) => process.env[k]);
   const chars = (n: number) => { process.env.MEMRAIN_FILE_EXTRACT_MAX_CHARS = String(n); };
   const text = `${"abc def ".repeat(24)}tail`;
+  const TAKES = "## Takes\n\n<!--- memrain:takes:begin -->\n| # | claim | kind | who | weight | since | source |\n|---|-------|------|-----|--------|-------|--------|\n| 1 | It will rain | take | owner | 0.5 |  |  |\n<!--- memrain:takes:end -->";
   let db: Awaited<ReturnType<typeof engine.open>>;
   beforeAll(async () => { db = await engine.open(); }, 60_000);
   afterAll(async () => { await db.close(); });
@@ -373,10 +436,16 @@ for (const engine of storageEngines(process.env["MEMRAIN_TEST_POSTGRES_URL"])) d
     return { file: join(root, "memo.txt"), slug: `folders/${id}/memo-txt` };
   }
 
+  /** Somebody's words in place of the file's. A note below the file's text is no such edit: every import carries it along (own_text.test.ts). */
+  const correct = async (slug: string, id: string, to = "My handwritten correction") => {
+    const p = (await getPageExact(db.storage, slug))!;
+    return putPage(db.storage, { slug, type: "note", title: p.title!, source_id: id, written_by: "owner", compiled_truth: p.compiled_truth, markdown_body: p.markdown_body.replace("abc def", to) });
+  };
+
   // Value: protects=what a person or an app wrote on such a page; fails_when=a longer part or the whole file is written
   // over it, or the file is passed over without a word; seam=none
   for (const [kind, edit] of Object.entries({
-    text: (slug: string, id: string) => appendPage(db.storage, { slug, content: "My handwritten correction", source_id: id, written_by: "owner" }),
+    text: (slug: string, id: string) => correct(slug, id),
     title: async (slug: string, id: string) => putPage(db.storage, { slug, type: "note", title: "My own title", source_id: id, written_by: "owner", compiled_truth: (await page(id)).compiled_truth }),
     property: async (slug: string, id: string) => putPage(db.storage, { slug, type: "note", title: "memo.txt", source_id: id, written_by: "some-app", compiled_truth: { ...(await page(id)).compiled_truth, status: "checked" } }),
   })) it(`keeps an edited ${kind} through every later import, and says which file was held back`, async () => {
@@ -407,7 +476,7 @@ for (const engine of storageEngines(process.env["MEMRAIN_TEST_POSTGRES_URL"])) d
 
   it("keeps the edit when the file is renamed", async () => {
     const { file, slug } = await partly("edit-moved");
-    await appendPage(db.storage, { slug, content: "My handwritten correction", source_id: "edit-moved", written_by: "owner" });
+    await correct(slug, "edit-moved");
     renameSync(file, file.replace("memo.txt", "memo-2.txt"));
     // The renamed file holds nothing the page did not get, so there is nothing to report either.
     expect(await run("edit-moved")).toMatchObject({ failed: 0, renamed: 1 });
@@ -431,8 +500,8 @@ for (const engine of storageEngines(process.env["MEMRAIN_TEST_POSTGRES_URL"])) d
   it("keeps the edit after the file was renamed and the page's history pruned", async () => {
     const id = "edit-pruned";
     const { file, slug } = await partly(id);
-    await appendPage(db.storage, { slug, content: "one correction", source_id: id, written_by: "owner" });
-    await appendPage(db.storage, { slug, content: "My handwritten correction", source_id: id, written_by: "owner" });
+    await correct(slug, id, "one correction");
+    await correct(slug, id);
     renameSync(file, file.replace("memo.txt", "memo-2.txt"));
     expect(await run(id)).toMatchObject({ failed: 0, renamed: 1 });
     const e = db.storage.engine();
@@ -450,7 +519,7 @@ for (const engine of storageEngines(process.env["MEMRAIN_TEST_POSTGRES_URL"])) d
   for (const renamed of [false, true]) it(`keeps an edit of which a prune left only the restore${renamed ? ", also after a rename" : ""}`, async () => {
     const id = `edit-restored-${renamed}`;
     const { file, slug } = await partly(id);
-    for (const n of ["one", "two"]) await appendPage(db.storage, { slug, content: `correction ${n}`, source_id: id, written_by: "owner" });
+    for (const n of ["one", "two"]) await correct(slug, id, `correction ${n}`);
     await deletePage(db.storage, slug, "owner", id);
     await restorePage(db.storage, slug, "owner", id);
     if (renamed) renameSync(file, file.replace("memo.txt", "memo-2.txt"));
@@ -501,7 +570,7 @@ for (const engine of storageEngines(process.env["MEMRAIN_TEST_POSTGRES_URL"])) d
     it(`takes ${what} on a page whose imported version is gone as ${held ? "a reason to hold the file" : "no reason to hold it"}`, async () => {
       const id = `lost-${what.replace(/[^a-z]+/gi, "-").toLowerCase()}`;
       const { file, slug } = await partly(id);
-      const edit = () => appendPage(db.storage, { slug, content: "My handwritten correction", source_id: id, written_by: "owner" });
+      const edit = () => correct(slug, id);
       const gone = [1];
       if (what.startsWith("an edit") && held) await edit();
       if (what === "an edit behind a deletion and a restore") {
@@ -509,7 +578,7 @@ for (const engine of storageEngines(process.env["MEMRAIN_TEST_POSTGRES_URL"])) d
         await restorePage(db.storage, slug, "owner", id);
         gone.push(2, 3);
       }
-      if (what === "Memrain's own table") await appendPage(db.storage, { slug, content: "## Takes", source_id: id, written_by: "takes_add" });
+      if (what === "Memrain's own table") await appendPage(db.storage, { slug, content: TAKES, source_id: id, written_by: "takes_add" });
       if (what === "an edit an import replaced later") {
         await edit();
         await revertPage(db.storage, slug, 1, "owner", id);
@@ -529,7 +598,13 @@ for (const engine of storageEngines(process.env["MEMRAIN_TEST_POSTGRES_URL"])) d
       chars(400);
       writeFileSync(file.replace("memo.txt", "memo-2.txt"), `${text} and more`);
       expect(await run(id)).toMatchObject(held ? { failed: 1, updated: 0, failures: [{ code: "page_edited" }] } : { failed: 0, updated: 1 });
-      expect((await moved(id)).markdown_body).toEqual(held ? expect.stringContaining("My handwritten correction") : `${text} and more`);
+      const { rest, notes } = splitOwnText((await moved(id)).markdown_body);
+      if (held) expect(rest).toContain("My handwritten correction");
+      else {
+        expect(outsideTables(rest)?.trimEnd()).toBe(`${text} and more`);
+        // With the imported versions gone, nothing tells a correction from the file's own earlier words.
+        expect(notes).toBe("");
+      }
       if (held) {
         await deletePage(db.storage, `folders/${id}/memo-2-txt`, "owner", id);
         expect(await run(id)).toMatchObject({ failed: 0, failed_unchanged: 0 });
@@ -543,7 +618,7 @@ for (const engine of storageEngines(process.env["MEMRAIN_TEST_POSTGRES_URL"])) d
   it("does not hold a page whose file was sent whole, whatever was pruned after it", async () => {
     const slug = "folders/whole/sent-txt";
     await putPage(db.storage, { slug, type: "note", markdown_body: "all of it", compiled_truth: { truncated: false }, source_id: "default", written_by: "webhook:laptop" });
-    for (const n of [1, 2]) await appendPage(db.storage, { slug, content: `edit ${n}`, source_id: "default", written_by: "owner" });
+    for (const n of [1, 2]) await putPage(db.storage, { slug, type: "note", markdown_body: `all of it, edit ${n}`, compiled_truth: { truncated: false }, source_id: "default", written_by: "owner" });
     await lose(slug, [2]);
     expect(await lastImport(db.storage.engine(), slug)).toMatchObject({ cut: false, edited: true });
     await assertImportFits(db.storage.engine(), slug, { text: "all of it, changed", cut: false });

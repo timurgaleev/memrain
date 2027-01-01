@@ -159,6 +159,14 @@
     "migrations-down/281_folder_stopped_alert.down.sql": "e695472efe583045922d78f3d9904ae91d96f89bfa1d3f08e5608e97211ea24b",
     "migrations-down/283_batch_job_price.down.sql": "7370fb071b8fb67cb393eb084334e36daac4b8c8dc6618d8dc19ef0383e83b54",
     "migrations-down/284_capture_order.down.sql": "2de4aceeca4bfda1b31bd4dabdeec020db82bb144c6d9416c49cf87c5098b107",
+    "migrations-down/286_admin_sign_ins.down.sql": "2d71fa388dd392d7601900d0ce8816ff449f1a2aebac885c40a836d228b195be",
+    "migrations-down/288_page_kinds.down.sql": "3569c95e0ea8034d9584822439cd66f03ee20029a6d973ed91dbf4c15326f364",
+    "migrations-down/289_request_log_callers.down.sql": "2a3f4beebbd415df03c77a7b3cabdf12cba3fb24d50a23e3fe7d2519cf04f0ea",
+    "migrations-down/290_agent_policy_approval.down.sql": "70d3ee419e7f6d475e4381aa2efd4ce524c53781412c9d3a9bb7968927bef4c9",
+    "migrations-down/291_agent_ledger_corrections.down.sql": "bdbd0981bed5421f88829d3ccae1a4e7ec22b25a250e94aa5f6ee33cfb8f377c",
+    "migrations-down/292_tool_list.down.sql": "4e715a50f8da70866bcd56f6bf2333ab4a59838391a3267ac9e8b156c81fabae",
+    "migrations-down/293_learned_items_shown.down.sql": "28e3d79e5087b81878eb86be4eb6134d823d74677e2d88a3396c4e0a1108336e",
+    "migrations-down/294_overnight_results.down.sql": "87f171a9024379c4c253df722263fcf534509fb979b76a1ac6d1cd15954e54d0",
     "migrations/001_initial.sql": "610bb290437c2d8b97087bdebe4b64671366fa156f4cdc1ec5f990ec6b0adda0",
     "migrations/002_entities.sql": "edf63a3cdaae551203ae0dd80112be404eb629e0c67a12c2f48f5c1a082aaab5",
     "migrations/003_cycle_snapshots.sql": "6705ff58a7a2bcc28f39ff20608cb2bad5a92ef20e69d205f395da4b34c67e98",
@@ -435,6 +443,14 @@
     "migrations/280_webhook_link_copy.sql": "eb8cec1335a2974dffc42fb082b480d8a00f6af8005e8ff79f71a86b6062da5c",
     "migrations/281_folder_stopped_alert.sql": "4e2ee4ad6b4905d699f26b54d08ecaea501eb65795412b161acfa03b1c5d64a1",
     "migrations/283_batch_job_price.sql": "52a6083c1c50a298008ae0233bd7b29faca1a04150b761fe2bbb88598bde36db",
-    "migrations/284_capture_order.sql": "9ade365e32b0b54ce62500c3fa1fb7758325bb57910afaaca731099e06c649cd"
+    "migrations/284_capture_order.sql": "9ade365e32b0b54ce62500c3fa1fb7758325bb57910afaaca731099e06c649cd",
+    "migrations/286_admin_sign_ins.sql": "70850959458edc3c1dbb51b4d55dee5ec3c64e3dc1f01af46ce2e13d8da622a4",
+    "migrations/288_page_kinds.sql": "dfcfd3bf7794ec27d2ae0a751ea4ab3bcd477dc5418cdf53137b136d48cc374d",
+    "migrations/289_request_log_callers.sql": "96bdbe4c84cf4d00cc3d6c8c640960c810d3493f2220045671b5e530057a55d7",
+    "migrations/290_agent_policy_approval.sql": "dc1c574adb7292d440999cbde8f158fa4548cdcc3ddc49eafce379890d73c912",
+    "migrations/291_agent_ledger_corrections.sql": "e791ca106a71819c837aa15f3caafa19d513ef1e686319272a87f251ad7b310f",
+    "migrations/292_tool_list.sql": "5fc21f9d5a5ea47ccce59544cf5546448d3888309bcaaecc61c8cbd13ab81d6c",
+    "migrations/293_learned_items_shown.sql": "63f43614c74aaf723973d08911df0341145ef342405e08dd8b9f5dd01d2e1100",
+    "migrations/294_overnight_results.sql": "ab8ad1a73bc869f2f49ae895cd3aec5e6b23e7e2462a206fcb27aa825ae8ad8b"
   }
 }

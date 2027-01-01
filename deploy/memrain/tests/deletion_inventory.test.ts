@@ -41,6 +41,7 @@ const PAGE_COLUMNS: Record<string, Disposition> = {
   "page_aliases.slug": { kind: "cascade" },
   "facts_window_reads.slug": { kind: "cascade" },
   "facts_page_cuts.slug": { kind: "cascade" },
+  "answer_evidence.slug": { kind: "cascade" },
   "links.source_slug": { kind: "cascade" },
   "timeline_events.slug": { kind: "cascade" },
   "timeline_events.event_slug": { kind: "cascade" },

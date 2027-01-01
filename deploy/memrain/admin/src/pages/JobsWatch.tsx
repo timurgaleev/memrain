@@ -18,6 +18,7 @@ interface Job {
   finished_at: string | null;
 }
 interface Count { status: string; n: number }
+interface Day { kind: string; worked: number; failed: number; reasons: Array<{ error_code: string; n: number }> }
 
 const statusBadge = (s: string) =>
   s === "succeeded" ? "success" : s === "failed" ? "error" : s === "running" ? "write" : "read";
@@ -33,13 +34,19 @@ function openText(counts: readonly Count[]): string {
   return open.length === 0 ? "None failed, none wait" : open.map((c) => `${fmtInt(c.n)} ${jobStateName(c.status).toLowerCase()}`).join(", ");
 }
 
+/** "96 worked, 2 failed (It took too long.)"; with more than one reason each says how many runs it stopped. */
+function dayText(d: Day): string {
+  const why = d.reasons.map((r) => `${d.reasons.length > 1 ? `${fmtInt(r.n)}: ` : ""}${jobErrorText(r.error_code)}`).join(" ");
+  return [d.worked > 0 ? `${fmtInt(d.worked)} worked` : "", d.failed > 0 ? `${fmtInt(d.failed)} failed${why ? ` (${why})` : ""}` : ""].filter(Boolean).join(", ");
+}
+
 /**
  * The runs behind the tasks, on the Tasks page. `kind` (from `#jobs/<kind>`) narrows the counts and the list to one
  * kind of work. `shown`: the page was opened for this part, so it is open and scrolled to; `ready` says that what
  * stands above it has loaded and will not move it any more.
  */
 export function JobsWatchPage({ kind = null, shown = true, ready = true }: { kind?: string | null; shown?: boolean; ready?: boolean }) {
-  const state = useAsync<{ counts: Count[]; recent: Job[]; kinds?: string[] }>(
+  const state = useAsync<{ counts: Count[]; recent: Job[]; kinds?: string[]; day?: Day[] }>(
     (signal) => api.jobsWatch(signal, kind), [kind], { intervalMs: 15000 },
   );
   const kinds = [...new Set([...(state.data?.kinds ?? []), ...(kind ? [kind] : [])])].sort();
@@ -61,6 +68,16 @@ export function JobsWatchPage({ kind = null, shown = true, ready = true }: { kin
 
   return (
     <>
+      {state.data?.day && state.data.day.length > 0 && (
+        <section aria-label="The last 24 hours">
+          <h2 className="section-title">The last 24 hours</h2>
+          <div className="panel">
+            <ul className="list-plain m-0">
+              {state.data.day.map((d) => <li key={d.kind}><strong>{workName(d.kind)}</strong>: <span>{dayText(d)}</span></li>)}
+            </ul>
+          </div>
+        </section>
+      )}
       <h2 className="section-title" ref={part}>
         Runs that failed or wait{" "}
         <InfoTip label="Runs that failed or wait">

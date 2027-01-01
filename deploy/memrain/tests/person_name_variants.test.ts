@@ -6,6 +6,9 @@ import { resolveSlugs } from "../src/core/slug-resolve.ts";
 import { registerSource } from "../src/core/sources.ts";
 import { nameVariantMatch } from "../src/core/name-variants.ts";
 import { dispatchTool } from "../src/mcp/dispatch.ts";
+import { junkPatternsOn } from "./helpers/junk-patterns.ts";
+
+junkPatternsOn();
 
 it("does not mistake the first name for a preserved surname or discard conflicting patronymics", () => {
   expect(nameVariantMatch("Alice Smithh", "Alice Smith")).toBeNull();

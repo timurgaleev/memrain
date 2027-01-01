@@ -7,7 +7,8 @@ import { appIdEnd, fmtAgo, fmtInt, fmtKnownUsd, fmtUsd } from "../lib/format.ts"
 import { tellApart, tellSpendersApart } from "../lib/labels.ts";
 import { advancedHref } from "../lib/features.ts";
 import { modelName } from "../lib/model-name.ts";
-import { workName } from "../lib/work-names.ts";
+import { addEvent } from "../lib/live-feed.ts";
+import { jobErrorText, workName } from "../lib/work-names.ts";
 import { capUse, paidOff, unknownCost } from "../admin-types.ts";
 import type {
   AdminTimeseries, AgentSpendRow, AgentUsageRow, FeedEvent, FullStats, HealthBody, HealthIndicators, JobsWatch, SpendReport, Stats,
@@ -41,6 +42,8 @@ function fmtUsdFine(n: number): string {
   return `$${Number(n.toPrecision(2))}`;
 }
 
+const RESULT: Record<string, { tone: string; label: string }> = { success: { tone: "success", label: "Done" }, running: { tone: "write", label: "Running" } };
+
 const sum = (xs: number[]) => xs.reduce((a, b) => a + b, 0);
 
 function useFeed() {
@@ -53,8 +56,7 @@ function useFeed() {
     es.onmessage = (e) => {
       try {
         const evt = JSON.parse(e.data) as FeedEvent;
-        if (evt.kind === "job") return;
-        setEvents((prev) => [evt, ...prev].slice(0, 100));
+        setEvents((prev) => addEvent(prev, evt));
       } catch { /* ignore a malformed frame */ }
     };
     es.onerror = () => setSse(es.readyState === EventSource.CLOSED ? "disconnected" : "connecting");
@@ -236,8 +238,9 @@ export function StatusPage() {
                   <dt>Waiting</dt><dd>{fmtInt(jobCount("pending"))}</dd>
                   <dt>Failed, still on record</dt><dd className={jobCount("failed") > 0 ? "error-text" : undefined}>{fmtInt(jobCount("failed"))}</dd>
                   <dt>Last failure</dt>
-                  <dd className="ellipsis" title={lastFail?.last_error ?? undefined}>{lastFail ? <a href="#jobs">{workName(lastFail.kind)}, {fmtAgo(lastFail.finished_at ?? lastFail.created_at, now)}</a> : "none recent"}</dd>
+                  <dd className="ellipsis">{lastFail ? <a href="#jobs">{workName(lastFail.kind)}, {fmtAgo(lastFail.finished_at ?? lastFail.created_at, now)}</a> : "none recent"}</dd>
                 </dl>
+                {lastFail?.error_code && <p className="muted small">{jobErrorText(lastFail.error_code)}</p>}
               </>
             );
           }}
@@ -271,7 +274,7 @@ export function StatusPage() {
         {visibleEvents.length === 0 ? (
           <div className="empty-note">
             {sse === "connected"
-              ? "Nothing since you opened this page. Calls show up here as they happen."
+              ? "Nothing since you opened this page. Calls and background tasks show up here as they happen."
               : sse === "connecting" ? "Connecting to the live feed…" : "Live feed disconnected. It reconnects on its own."}
           </div>
         ) : (
@@ -281,10 +284,10 @@ export function StatusPage() {
               <tbody>
                 {visibleEvents.map((e, i) => (
                   <tr key={`${e.timestamp}:${i}`}>
-                    <th scope="row" title={e.agent}>{agentName(e.agent)}</th>
-                    <td data-label="What it did" title={e.operation}>{workName(e.operation)}</td>
-                    <td data-label="Took" className="num">{fmtInt(e.latency_ms)} ms</td>
-                    <td data-label="Result"><span className={`badge badge-${e.status === "success" ? "success" : "error"}`}>{e.status === "success" ? "Done" : "Failed"}</span></td>
+                    <th scope="row" title={e.agent}>{e.kind === "job" ? "Background task" : agentName(e.agent)}</th>
+                    <td data-label="What it did" title={e.operation}>{e.kind === "job" && e.operation === "other" ? "Other work" : workName(e.operation)}</td>
+                    <td data-label="Took" className="num">{e.phase === "start" ? "—" : `${fmtInt(e.latency_ms)} ms`}</td>
+                    <td data-label="Result"><span className={`badge badge-${RESULT[e.status]?.tone ?? "error"}`}>{RESULT[e.status]?.label ?? "Failed"}</span></td>
                     <td data-label="When" className="muted">{fmtAgo(e.timestamp, now)}</td>
                   </tr>
                 ))}

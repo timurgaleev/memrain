@@ -37,6 +37,7 @@ import { liveEdgeSql } from "../links.ts";
 import { linkDiarySql } from "../links-privacy.ts";
 import { pageRowFilterClauses, type PageFilters } from "./filters.ts";
 import { identifierCandidates, isNameLikeIdentifier } from "./title-arm.ts";
+import { namedTypes, pageKinds, type Kinds } from "../kinds.ts";
 
 /** Linked pages read per entity (the entity page itself is extra). */
 export const ENTITY_ANCHOR_MAX = 10;
@@ -44,6 +45,8 @@ export const ENTITY_ANCHOR_MAX = 10;
 export const ENTITY_ANCHOR_WEIGHT = 1.0;
 
 export const ENTITY_TYPES = ["person", "company", "organization", "project"];
+/** The types whose pages a query can name: the shipped ones and every added kind of person, company or thing. */
+export const anchorTypes = (kinds: Kinds): string[] => [...new Set([...ENTITY_TYPES, ...namedTypes(kinds)])];
 
 /** Default OFF; `MEMRAIN_ENTITY_ANCHOR=1` turns the list on. */
 export function entityAnchorEnabled(raw: string | undefined = process.env["MEMRAIN_ENTITY_ANCHOR"]): boolean {
@@ -85,7 +88,7 @@ function containsRun(haystack: string[], needle: string[]): boolean {
 export async function namedEntity(engine: Engine, query: string, opts: EntityAnchorOptions = {}): Promise<string | null> {
   const candidates = identifierCandidates(query).filter(isNameLikeIdentifier);
   if (candidates.length === 0) return null;
-  const params: unknown[] = [candidates, ENTITY_TYPES];
+  const params: unknown[] = [candidates, anchorTypes(await pageKinds(engine))];
   const scope = andSourceScope("p.source_id", opts.sourceIds, params);
   const rows = (await engine.query<{ slug: string; ident_title: string; ident_leaf: string }>(
     `SELECT p.slug, ${identSql("COALESCE(p.title, '')")} AS ident_title, ${identSql("regexp_replace(p.slug, '^.*/', '')")} AS ident_leaf

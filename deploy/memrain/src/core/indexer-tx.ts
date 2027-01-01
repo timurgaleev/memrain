@@ -18,6 +18,7 @@
 import { isDeepStrictEqual } from "node:util";
 import {
   storedEntityIds,
+  writeMentions,
   type ExtractedEntity,
 } from "./entities.ts";
 import type { Engine } from "./engine/interface.ts";
@@ -132,7 +133,7 @@ export interface DocumentWrite {
   beforeCommit?: (tx: Engine) => Promise<void>;
   /** The writer's trust tier; lowers the stored tier, never raises it. Unset keeps it. */
   trustTier?: TrustTier;
-  /** Runs last inside the transaction, once the document row exists; gets its stored source. */
+  /** Runs after the chunks inside the transaction, once the document row exists; gets its stored source. */
   afterWrite?: (tx: Engine, sourceId: string | null) => Promise<void>;
 }
 
@@ -142,6 +143,9 @@ export interface IndexTxResult {
   embeddings: number;
   entities: number;
 }
+
+/** Rows one insert carries; a long file is a few statements, not one per chunk. */
+const CHUNK_INSERT_BATCH = 200;
 
 /**
  * Atomically write a document + its chunks + per-chunk entity mentions
@@ -327,10 +331,6 @@ export async function writeDocumentTransaction(
       );
     }
 
-    // Bump the live-model generation clock so the query cache knows the
-    // corpus changed (migration 025).
-    await bumpDocumentClock(tx);
-
     // Read the AUTHORITATIVE source back from the row we just upserted — NOT the
     // raw doc.sourceId. On reindex the upsert keeps the prior source via
     // COALESCE($6, documents.source_id), so the stored value is the only correct
@@ -355,71 +355,76 @@ export async function writeDocumentTransaction(
       [...kept],
     ]);
 
-    for (let i = 0; i < chunks.length; i++) {
-      const ch = chunks[i];
-      if (!ch) continue;
-      const cid = `${doc.documentId}_c${i}`;
-      if (kept.has(cid)) {
-        if (ch.embedding) embeddingsWritten++;
-        entitiesWritten += ch.entities.length;
-        continue;
-      }
+    const embModel = doc.embeddingModel ?? "unknown";
+    const fresh: Array<{ id: string; ch: ChunkWrite; index: number }> = [];
+    chunks.forEach((ch, index) => {
+      const id = `${doc.documentId}_c${index}`;
+      if (ch.embedding) embeddingsWritten++;
+      entitiesWritten += ch.entities.length;
+      if (!kept.has(id)) fresh.push({ id, ch, index });
+    });
+    for (let at = 0; at < fresh.length; at += CHUNK_INSERT_BATCH) {
+      const batch = fresh.slice(at, at + CHUNK_INSERT_BATCH);
       await tx.query(
         `INSERT INTO chunks
            (id, document_id, chunk_index, content, start_line, end_line,
             symbol_name, symbol_type, parent_symbol_path, doc_comment, language,
             symbol_name_qualified, source_id, chunk_source, contextual_tier, contextual_embedded)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::text[], $10, $11, $12, $13, $14, $15, $16)`,
+         SELECT id, $2, chunk_index, content, start_line, end_line,
+                symbol_name, symbol_type, parent_symbol_path, doc_comment, language,
+                symbol_name_qualified, $3, chunk_source, contextual_tier, contextual_embedded
+           FROM jsonb_to_recordset($1::text::jsonb) AS c(
+                id text, chunk_index int, content text, start_line int, end_line int,
+                symbol_name text, symbol_type text, parent_symbol_path text[], doc_comment text, language text,
+                symbol_name_qualified text, chunk_source text, contextual_tier text, contextual_embedded boolean)`,
         [
-          cid,
+          JSON.stringify(batch.map(({ id, ch, index }) => ({
+            id,
+            chunk_index: index,
+            // Chunk body is raw file content (markdown or code) — sanitize NUL /
+            // lone surrogates here at the choke point so one bad file can't
+            // abort the tx with "invalid byte sequence for encoding UTF8: 0x00".
+            content: wellFormForText(ch.text),
+            start_line: ch.startLine ?? null,
+            end_line: ch.endLine ?? null,
+            symbol_name: ch.symbolName ?? null,
+            symbol_type: ch.symbolType ?? null,
+            // Empty / absent chain → NULL (never `{}`), so the column is always
+            // either NULL or a non-empty TEXT[]. Mirrors migration 028, which
+            // preserves NULL and casts existing scalars to 1-element arrays.
+            parent_symbol_path: ch.parentSymbolPath?.length ? ch.parentSymbolPath : null,
+            // Doc comments come from the same raw file content as the body —
+            // same sanitization, same reason.
+            doc_comment: ch.docComment == null ? null : wellFormForText(ch.docComment),
+            language: ch.language ?? null,
+            symbol_name_qualified: ch.symbolNameQualified ?? null,
+            chunk_source: ch.chunkSource ?? null,
+            contextual_tier: ch.contextualTier ?? null,
+            contextual_embedded: ch.contextualTier === "deterministic" || ch.contextualTier === "llm",
+          }))),
           doc.documentId,
-          i,
-          // Chunk body is raw file content (markdown or code) — sanitize NUL /
-          // lone surrogates here at the choke point so one bad file can't
-          // abort the tx with "invalid byte sequence for encoding UTF8: 0x00".
-          wellFormForText(ch.text),
-          ch.startLine ?? null,
-          ch.endLine ?? null,
-          ch.symbolName ?? null,
-          ch.symbolType ?? null,
-          // Empty / absent chain → NULL (never `{}`), so the column is always
-          // either NULL or a non-empty TEXT[]. Mirrors migration 028, which
-          // preserves NULL and casts existing scalars to 1-element arrays.
-          ch.parentSymbolPath && ch.parentSymbolPath.length > 0
-            ? [...ch.parentSymbolPath]
-            : null,
-          // Doc comments come from the same raw file content as the body —
-          // same sanitization, same reason.
-          ch.docComment == null ? null : wellFormForText(ch.docComment),
-          ch.language ?? null,
-          ch.symbolNameQualified ?? null,
           // Mirror the parent doc's authoritative source (migration 058) — NULL
           // stays NULL so unclassified docs don't freeze to 'default'.
           effSource,
-          ch.chunkSource ?? null,
-          ch.contextualTier ?? null,
-          ch.contextualTier === "deterministic" || ch.contextualTier === "llm",
         ],
       );
-
-      if (ch.embedding) {
-        const embModel = doc.embeddingModel ?? "unknown";
+      const vectors = batch.filter(({ ch }) => ch.embedding);
+      if (vectors.length > 0) {
         await tx.query(
           `INSERT INTO embeddings (chunk_id, vector, model, embedding_signature, input_hash)
-           VALUES ($1, $2${vectorCast}, $3, $4, $5)`,
+           SELECT chunk_id, vector${vectorCast}, $5, signature, input_hash
+             FROM unnest($1::text[], $2::text[], $3::text[], $4::text[]) AS e(chunk_id, vector, signature, input_hash)`,
           [
-            cid,
-            JSON.stringify(ch.embedding),
+            vectors.map(({ id }) => id),
+            vectors.map(({ ch }) => JSON.stringify(ch.embedding)),
+            vectors.map(({ ch }) => embeddingSignature(embModel, ch.embedding!.length)),
+            vectors.map(({ ch }) => ch.embeddingInputHash ?? null),
             embModel,
-            embeddingSignature(embModel, ch.embedding.length),
-            ch.embeddingInputHash ?? null,
           ],
         );
-        embeddingsWritten++;
       }
-
-      entitiesWritten += await persistEntitiesViaTx(tx, cid, ch.entities);
     }
+    await writeMentions(tx, fresh.map(({ id, ch }) => ({ chunkId: id, entities: ch.entities })));
 
     // Same transaction as the chunks: a code document whose edges did not land
     // keeps its previous chunks and mtime, so the next sweep retries it.
@@ -427,6 +432,10 @@ export async function writeDocumentTransaction(
       await insertCodeEdges(tx, opts.codeEdges);
     }
     await doc.afterWrite?.(tx, effSource);
+    // The query cache learns here that the corpus changed (migration 025). Last,
+    // because every document writer updates this one row and holds it until its
+    // commit: taken earlier, a long file made all the others wait for it.
+    await bumpDocumentClock(tx);
   }), BULK_RETRY_OPTS);
 
   return {
@@ -658,31 +667,4 @@ async function adoptLegacyDocuments(
     await tx.query("UPDATE documents SET source_id = $2 WHERE id = $1", [doc.documentId, kept]);
   }
   return { owner: kept, lifecycle };
-}
-
-async function persistEntitiesViaTx(
-  tx: Engine,
-  chunkId: string,
-  entities: readonly ExtractedEntity[],
-): Promise<number> {
-  if (entities.length === 0) return 0;
-  const ids = await storedEntityIds(tx, entities);
-  let count = 0;
-  for (const [i, e] of entities.entries()) {
-    const eid = ids[i]!;
-    await tx.query(
-      `INSERT INTO entities (id, type, name)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (id) DO NOTHING`,
-      [eid, e.type, e.name],
-    );
-    await tx.query(
-      `INSERT INTO entity_mentions (chunk_id, entity_id, surface_form)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (chunk_id, entity_id) DO NOTHING`,
-      [chunkId, eid, e.surfaceForm],
-    );
-    count++;
-  }
-  return count;
 }

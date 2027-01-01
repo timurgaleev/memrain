@@ -347,6 +347,30 @@ describe("embed backfill", () => {
     expect(marked.rows[0]?.contextual_embedded).toBe(true);
   });
 
+  it("stops after two requests in a row without an answer, and a later run picks up the rest", async () => {
+    await writeDocumentTransaction(
+      storage,
+      { documentId: "doc_md_more", sourcePath: "/notes/more.md", title: "more", frontmatter: {}, embeddingModel: "det" },
+      Array.from({ length: 6 }, (_, i) => ({ text: `further markdown chunk number ${i}`, entities: [] })),
+    );
+    const noAnswer = () => Object.assign(new Error("no answer in time"), { name: "TimeoutError" });
+    let calls = 0;
+    const silent = async (): Promise<number[]> => {
+      calls++;
+      throw noAnswer();
+    };
+    await expect(runEmbedBackfill(storage.engine(), { embed: silent, concurrency: 1 })).rejects.toThrow("no answer in time");
+    expect(calls).toBe(2);
+
+    // One slow request between answers is that request's own.
+    calls = 0;
+    const slowNowAndThen = (t: string): Promise<number[]> => (++calls % 2 === 1 ? Promise.reject(noAnswer()) : detEmbed(t));
+    const r = await runEmbedBackfill(storage.engine(), { embed: slowNowAndThen, concurrency: 1 });
+    expect(r).toMatchObject({ candidates: 8, embedded: 4, failed: 4 });
+
+    expect(await runEmbedBackfill(storage.engine(), { embed: detEmbed })).toMatchObject({ embedded: 4, failed: 0 });
+  });
+
   it("counts per-chunk embed failures without aborting the run", async () => {
     let n = 0;
     const flaky = (t: string) => {

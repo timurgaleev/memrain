@@ -3,9 +3,13 @@
  * odp) packages: the ZIP is opened by `zip.ts`, the XML parts are walked by
  * `xml.ts`. Only body text is read: no headers, footers, comments, speaker
  * notes, formulas or deleted tracked changes. Sheets and slides are headed
- * `## Sheet: <name>` and `## Slide <n>`.
+ * `## Sheet: <name>` and `## Slide <n>`. An Excel number is written as its
+ * format shows it when that is a date, a time or a percentage
+ * (number-format.ts), and SmartArt as a nested list (smartart.ts).
  */
 import { ExtractFailure, MAX_ARCHIVE_PART_BYTES, StopWalk, type TextBudget } from "./budget.ts";
+import { cellFormats, type NumberFormat, renderNumber } from "./number-format.ts";
+import { smartArtLines } from "./smartart.ts";
 import { attr, walkXml, type XmlHandler } from "./xml.ts";
 import type { ZipArchive } from "./zip.ts";
 
@@ -164,17 +168,41 @@ function readOnce(h: Required<XmlHandler>): XmlHandler {
   };
 }
 
+/** Most bytes unpacked from a part the document reads without: cell styles, a SmartArt diagram. */
+const MAX_EXTRA_PART_BYTES = 4 * 1024 * 1024;
+
+/** What `read` gives, or undefined when its part is damaged or too large: the rest of the document is still read. */
+function extra<T>(read: () => T): T | undefined {
+  try {
+    return read();
+  } catch (e) {
+    if (e instanceof ExtractFailure && e.code !== "timeout") return undefined;
+    throw e;
+  }
+}
+
+/** Writes the SmartArt diagram that a `relIds` element of the part `from` shows, one item per line. */
+function pushSmartArt(zip: ZipArchive, from: string, attrs: string, budget: TextBudget): void {
+  const lines = extra(() => {
+    const path = relationships(zip, relsPathFor(from), dirOf(from), budget).get(attr(attrs, "dm", true) ?? "");
+    const xml = path === undefined ? undefined : zip.readText(path, MAX_EXTRA_PART_BYTES);
+    return xml === undefined ? [] : smartArtLines(xml, budget);
+  });
+  for (const line of lines ?? []) budget.push(`${line}\n`);
+}
+
 function docx(zip: ZipArchive, budget: TextBudget): number {
   const main = mainPart(zip, budget) ?? "word/document.xml";
   let inCell = 0;
   // `w:tabs` lists tab stops in paragraph properties; only a `w:tab` in a run is a tab.
   let inTabStops = 0;
   walkXml(requiredPart(zip, main), readOnce({
-    open: (name) => {
+    open: (name, attrs) => {
       if (name === "tc") inCell++;
       else if (name === "tabs") inTabStops++;
       else if (name === "tab" && inTabStops === 0) budget.push("\t");
       else if (name === "br" || name === "cr") budget.push(inCell > 0 ? " " : "\n");
+      else if (name === "relIds") pushSmartArt(zip, main, attrs, budget);
     },
     close: (name) => {
       if (name === "tabs") {
@@ -341,14 +369,43 @@ class RowWriter {
   }
 }
 
+/** The number format of each cell style, by the style index a cell names (`s`). */
+function xlsxFormats(zip: ZipArchive, workbookDir: string, rels: Map<string, string>, budget: TextBudget): Array<NumberFormat | undefined> {
+  const path = [...rels.values()].find((p) => p.endsWith("styles.xml")) ?? `${workbookDir}styles.xml`;
+  const xml = extra(() => zip.readText(path, MAX_EXTRA_PART_BYTES));
+  if (xml === undefined) return [];
+  const custom = new Map<number, string>();
+  const styles: number[] = [];
+  let list = "";
+  walkXml(xml, {
+    open: (name, attrs) => {
+      if (name === "numFmts" || name === "cellXfs") {
+        list = name;
+      } else if (name === "numFmt" && list === "numFmts") {
+        const code = attr(attrs, "formatCode");
+        if (code !== undefined) custom.set(Number(attr(attrs, "numFmtId")), code);
+      } else if (name === "xf" && list === "cellXfs") {
+        styles.push(Number(attr(attrs, "numFmtId") ?? 0));
+      }
+    },
+    close: (name) => {
+      if (name === list) list = "";
+    },
+  }, budget);
+  return cellFormats(styles, custom);
+}
+
 function xlsx(zip: ZipArchive, budget: TextBudget): number {
   const workbook = mainPart(zip, budget) ?? "xl/workbook.xml";
   const dir = dirOf(workbook);
   const rels = relationships(zip, relsPathFor(workbook), dir, budget);
   const strings = sharedStrings(zip, dir, rels, budget);
+  const formats = xlsxFormats(zip, dir, rels, budget);
   const sheets: Array<{ name: string; path: string | undefined }> = [];
+  let date1904 = false;
   walkXml(requiredPart(zip, workbook), {
     open: (name, attrs) => {
+      if (name === "workbookPr") date1904 = /^(?:1|true)$/.test(attr(attrs, "date1904") ?? "");
       if (name !== "sheet") return;
       const id = attr(attrs, "id", true);
       sheets.push({ name: attr(attrs, "name") ?? `Sheet ${sheets.length + 1}`, path: id ? rels.get(id) : undefined });
@@ -367,14 +424,14 @@ function xlsx(zip: ZipArchive, budget: TextBudget): number {
     budget.push(`## Sheet: ${sheet.name}\n\n`);
     const rows = new RowWriter(budget);
     let row = new Row(budget);
-    let cell: { type: string; col: number; value: CappedText } | null = null;
+    let cell: { type: string; col: number; style: number; value: CappedText } | null = null;
     let inValue = 0;
     walkXml(xml, {
       open: (name, attrs) => {
         if (name === "row") {
           row = new Row(budget);
         } else if (name === "c") {
-          cell = { type: attr(attrs, "t") ?? "n", col: columnOf(attr(attrs, "r")), value: new CappedText(budget.limits.maxChars, budget) };
+          cell = { type: attr(attrs, "t") ?? "n", col: columnOf(attr(attrs, "r")), style: Number(attr(attrs, "s") ?? 0), value: new CappedText(budget.limits.maxChars, budget) };
         } else if (name === "v" || name === "t") {
           inValue++;
         }
@@ -384,7 +441,9 @@ function xlsx(zip: ZipArchive, budget: TextBudget): number {
           inValue = Math.max(0, inValue - 1);
         } else if (name === "c" && cell) {
           const raw = cell.value.text();
-          const value = cell.type === "s" ? (strings[Number.parseInt(raw, 10)] ?? "") : cell.type === "b" ? (raw === "1" ? "TRUE" : "FALSE") : raw;
+          const value = cell.type === "s" ? (strings[Number.parseInt(raw, 10)] ?? "")
+            : cell.type === "b" ? (raw === "1" ? "TRUE" : "FALSE")
+            : cell.type === "n" ? renderNumber(raw, formats[cell.style], date1904) : raw;
           row.place(cell.col, value.replace(/[\t\n\r]+/g, " "));
           cell = null;
         } else if (name === "row") {
@@ -425,8 +484,9 @@ function pptx(zip: ZipArchive, budget: TextBudget): number {
     parts++;
     budget.push(`## Slide ${parts}\n\n`);
     walkXml(xml, readOnce({
-      open: (name) => {
+      open: (name, attrs) => {
         if (name === "br") budget.push("\n");
+        else if (name === "relIds") pushSmartArt(zip, path, attrs, budget);
       },
       close: (name) => {
         if (name === "p") budget.push("\n");

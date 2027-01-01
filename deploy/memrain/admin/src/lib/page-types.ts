@@ -23,9 +23,15 @@ const words = (type: string): string => {
   return s === "" ? type : s[0]!.toUpperCase() + s.slice(1);
 };
 
-export const typeName = (type: string | null): string => (type === null ? "Page" : NAMES[type]?.[0] ?? words(type));
+/** What the owner calls a kind (Features, Kinds of pages), learnt from the numbers of the page list. */
+let ownNames: Readonly<Record<string, readonly [string, string]>> = {};
+export const learnNames = (names: typeof ownNames | undefined): void => { ownNames = names ?? {}; };
+
+export const typeName = (type: string | null): string => (type === null ? "Page" : ownNames[type]?.[0] ?? NAMES[type]?.[0] ?? words(type));
 export const typeNames = (type: string | null): string => {
   if (type === null) return "Without a type";
+  const own = ownNames[type]?.[1];
+  if (own !== undefined) return own;
   const w = NAMES[type]?.[1] ?? words(type);
   return NAMES[type] || w.endsWith("s") ? w : `${w}s`;
 };
@@ -34,7 +40,7 @@ export const typeNames = (type: string | null): string => {
 export const isMeeting = (p: { type: string | null; slug: string; connector?: string | null }): boolean =>
   p.type === "meeting" || p.connector === "voicenotes" || p.slug.startsWith("voicenotes/") || (p.type === "connector-meeting" && !/\/part-\d{3,}$/.test(p.slug));
 /** What a page is called, by its type and where it came from. */
-export const pageName = (p: { type: string | null; slug: string; connector?: string | null }): string => (isMeeting(p) ? "Meeting" : typeName(p.type));
+export const pageName = (p: { type: string | null; slug: string; connector?: string | null }): string => typeName(isMeeting(p) ? "meeting" : p.type);
 
 /** The service that recorded a meeting, by its own name. */
 export function recorderName(service: string | null): string {
@@ -47,7 +53,7 @@ export const MEETING_RECORDERS = ["voicenotes", "teams_transcripts", "fireflies"
 export const typeFilter = (choice: string): Record<string, string> =>
   choice === "" ? {} : choice === "meeting" ? { kind: "meeting" } : groupTitle(choice) !== null ? { group: choice.slice(GROUP.length) } : { type: typeOf(choice), kind: "other" };
 
-export interface Numbers { types: Array<{ type: string | null; pages: number }>; total: number; facts: number }
+export interface Numbers { types: Array<{ type: string | null; pages: number }>; /** What the owner calls a type, where it is not the usual name; absent from an older server. */ names?: Record<string, [one: string, many: string]>; total: number; facts: number }
 export interface NumberGroup { title: string; pages: number; /** What the page list's menu calls these pages: the one type they have, or the whole group. */ choice: string }
 
 const GROUPS: ReadonlyArray<readonly [title: string, types: readonly string[]]> = [

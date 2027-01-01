@@ -1575,6 +1575,7 @@ pre.copy-value {
 .hold-pick { position: absolute; left: 0; top: var(--space-3); width: 18px; height: 18px; margin: 0; accent-color: var(--accent); }
 .hold-pickable:first-child .hold-pick { top: 2px; }
 .hold-why { margin: 0; font-size: var(--fs-sm); color: var(--text-primary); }
+.conflict-side-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); margin-top: var(--space-2); }
 .hold-changes { margin: 0; padding-left: var(--space-5); font-size: var(--fs-sm); overflow-wrap: anywhere; }
 .hold-changes ins { text-decoration: none; }
 
@@ -2426,6 +2427,10 @@ fieldset.feature-items { border-width: 0; padding-inline: 0; }
 .feature-panel .feature-items > li:last-child { padding-bottom: 0; }
 .feature-panel .feature-item-name { font-weight: 500; }
 .feature-item-foot { margin-top: 6px; font-size: var(--fs-xs); }
+.question-form { display: grid; gap: var(--space-2); justify-items: start; margin-bottom: var(--space-3); }
+.question-form input { width: 100%; }
+.question-text { overflow-wrap: anywhere; font-weight: 500; }
+.question-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-2); }
 @media (max-width: 1100px) {
   .feature-page { grid-template-columns: minmax(0, 1fr); grid-template-areas: "switch" "text" "side"; grid-template-rows: none; row-gap: var(--space-5); }
   .feature-switch:empty, .feature-side:empty { display: none; }
@@ -2562,6 +2567,7 @@ fieldset.feature-items { border-width: 0; padding-inline: 0; }
 .feed-list, .feed-results, .blocker-list { list-style: none; margin: var(--space-2) 0 0; padding: 0; display: grid; gap: var(--space-2); }
 .feed-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .feed-label { flex: 1 1 240px; min-width: 0; overflow-wrap: anywhere; }
+.feed-found { overflow-wrap: anywhere; }
 .blocker-list { list-style: disc; padding-left: var(--space-5); gap: var(--space-1); }
 .choice-list { border: 0; margin: var(--space-2) 0 0; padding: 0; display: grid; gap: var(--space-2); }
 .choice-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); min-height: 44px; }
@@ -2616,6 +2622,13 @@ fieldset.feature-items { border-width: 0; padding-inline: 0; }
 .line-list > li:first-child { border-top: 0; }
 .line-list > li > :first-child { flex: 1 1 240px; min-width: 0; }
 .line-sub { display: block; margin-top: 2px; }
+/* What apps may do: a skill opens under its line; a new rule reads back as the sentence it will be. */
+.line-list > li > .skill-open { flex: 1 1 100%; min-width: 0; display: grid; gap: var(--space-3); padding-bottom: var(--space-2); }
+.skill-open > * { margin: 0; }
+.skill-text { max-height: 420px; overflow: auto; margin: 0; padding: var(--space-3); background: var(--bg-primary); border: 1px solid var(--border); border-radius: var(--radius); }
+.rule-form { padding-bottom: var(--space-4); }
+.rule-form > .checkbox-label, .rule-form > .rule-preview { flex: 1 1 100%; }
+.rule-preview { font-size: var(--fs-md); line-height: 1.5; overflow-wrap: anywhere; }
 /* The answers to one promise, on Home and in the list of them. */
 .promise-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-2); }
 .promise-actions > [role="status"]:empty { margin-right: calc(-1 * var(--space-2)); }

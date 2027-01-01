@@ -15,3 +15,14 @@ export function supersededValidUntilSql(newDateParam: number): string {
                WHEN valid_until IS NULL THEN GREATEST(CURRENT_DATE, valid_from)
                ELSE LEAST(valid_until, GREATEST(CURRENT_DATE, valid_from)) END`;
 }
+
+/** The rows that hold on `day` (an SQL date): begun, and not over yet. One rule for the value shown and for values that disagree. */
+export function holdsOnSql(day: string, alias = ""): string {
+  const at = alias === "" ? "" : `${alias}.`;
+  return `COALESCE(${at}valid_from, '-infinity'::date) <= ${day} AND COALESCE(${at}valid_until, 'infinity'::date) > ${day}`;
+}
+
+/** Where a trait's value ends when another follows it: on the day that one begins, also one still to come, and never before its own start. */
+export function followedFromSql(newDateParam: number): string {
+  return `COALESCE(GREATEST($${newDateParam}::date, valid_from), CURRENT_DATE)`;
+}

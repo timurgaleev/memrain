@@ -115,6 +115,9 @@ export function overviewRoute(path: string): Response | null {
       { id: "pk-1", label: "Laptop", device_type: "multiDevice", backed_up: true, created_at: "2026-10-01T09:00:00Z", last_used_at: "2026-11-09T08:00:00Z", created_via: "setup", in_cooldown: false },
     ] });
     case "/admin/api/value": return Response.json({ window_days: 30, state: "complete", rows: [
+      { id: "conversations", label: "Conversations", status: "measured", value: { total: 1240, new_in_window: 64 } },
+      { id: "links", label: "Links", status: "measured", value: { total: 18400, new_in_window: 950 } },
+      { id: "brought_up", label: "Brought up", status: "measured", value: { pages: 73, opened: 21 } },
       { id: "pages", label: "Pages", status: "measured", value: { total: 9120, new_in_window: 310 } },
       { id: "facts", label: "Facts", status: "measured", value: { active: 15340, new_in_window: 820 } },
       { id: "lookups_served", label: "Searches", status: "measured", value: { searches: 1905 } },
@@ -161,10 +164,13 @@ export function overviewRoute(path: string): Response | null {
     { id: 2, at: "2026-11-09T08:00:00Z", event: "passkey.login", outcome: "ok", via: "passkey", client_key: "ip:203.0.113.7", user_agent: "Browser on a laptop" },
     { id: 1, at: "2026-11-08T19:20:00Z", event: "passkey.login_failed", outcome: "fail", reason: "unknown_credential", via: "passkey", client_key: "ip:203.0.113.9", user_agent: "Browser on a phone" },
   ] });
-  if (path === "/admin/api/calibration/profile") return Response.json({ profile: {
-    generated_at: "2026-11-09T02:10:00Z", total_graded: 48, correct: 36, incorrect: 9, partial: 3, unresolvable: 4, accuracy: 0.75,
-    pattern_statements: ["Dates of deliveries were right more often than prices."], bias_tags: ["too sure"], model_id: "claude-haiku",
-  } });
+  if (path === "/admin/api/predictions/summary") return Response.json({
+    counts: { answer: 1, open: 0, resolved: 0, undated: 2497 }, record: { all: { known: 0, right: 0, wrong: 0, partly: 0, accuracy: null, few: true, by_person: 0 }, domains: [], holders: [], sources: [] },
+    statements: [], statements_at: null, statements_source: null, outdated: null, paid: true, judge_again: null,
+  });
+  if (path === "/admin/api/predictions") return Response.json({ next_cursor: null, items: [
+    { id: 1, revision: "r1", claim: "Most teams will keep their notes in one place", holder: null, weight: 0.7, since: "2026-06-01", until: null, quality: null, resolved_at: null, by: null, check: { verdict: "correct", confidence: 0.9, at: "2026-11-08T02:00:00Z" }, page: null, title: "Market report", source_url: null },
+  ] });
   if (path === "/admin/api/eval/candidates") return Response.json({ next_cursor: null, total: 2, labels: { dev: 14, sealed: 6, target: 50 }, capture: { enabled: true, scrub: true }, candidates: [
     { id: 1, captured_at: "2026-11-09T10:00:00Z", tool_name: "search", query: "when does the harbour lease end", scrubbed: true, result_count: 8 },
     { id: 2, captured_at: "2026-11-08T10:00:00Z", tool_name: "query", query: "who signs the vendor contract", scrubbed: false, result_count: 5 },

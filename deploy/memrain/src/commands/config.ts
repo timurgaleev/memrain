@@ -235,6 +235,7 @@ export async function runConfig(opts: ConfigCmdOptions): Promise<number> {
 
 async function write(engine: Parameters<typeof writeSettings>[0], changes: SettingChange[], force = false): Promise<WriteResult[]> {
   const out = await writeSettings(engine, changes, { via: "cli", who: cliActor() }, { env: currentRealEnv(), force });
+  if (out.warning) console.error(`memrain config: ${out.warning}`);
   return out.results;
 }
 

@@ -124,7 +124,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally {
       delete process.env["MEMRAIN_FACTS_EXTRACTION"];
     }
-    expect(selectTickPhases({ inQuiet: false, synthEnabled: false, skipPhases: new Set() })).not.toContain("connector-facts");
+    expect(selectTickPhases({ inQuiet: false, synthPhases: [], skipPhases: new Set() })).not.toContain("connector-facts");
     const { fn, users } = model(oneFact);
     const r = await connectorFactsPhase(storage, { sonnetFn: fn });
     expect(r.ran).toBe(false);
@@ -139,7 +139,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     await account(ACCOUNT_A, "mail", { enabled: true, cap: 1 });
     expect(await connectorFactsScheduled(storage.engine(), { MEMRAIN_FACTS_EXTRACTION: "1" })).toBe(true);
     expect(await connectorFactsScheduled(storage.engine(), {})).toBe(false);
-    expect(selectTickPhases({ inQuiet: false, synthEnabled: false, connectorFactsEnabled: true, skipPhases: new Set() })).toContain("connector-facts");
+    expect(selectTickPhases({ inQuiet: false, synthPhases: [], connectorFactsEnabled: true, skipPhases: new Set() })).toContain("connector-facts");
   });
 
   it("writes private facts under the account's writer and its page, and retention removes them with the page", async () => {

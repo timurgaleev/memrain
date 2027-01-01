@@ -281,7 +281,7 @@ describe("a batch is all-or-nothing and every change is audited", () => {
     const { entries } = await listSettingsAudit(engine, {});
     expect(entries.map((e) => [e.key, e.action, e.via, e.actor, e.old_value, e.new_value, e.apply])).toEqual([
       ["MEMRAIN_ALERT_SOURCE_UNREAD", "set", "admin", "admin", null, "0", "restart"],
-      ["MEMRAIN_SEARCH_MODE", "set", "admin", "admin", "balanced", "aggressive", "restart"],
+      ["MEMRAIN_SEARCH_MODE", "set", "admin", "admin", "balanced", "aggressive", "live"],
     ]);
   });
 

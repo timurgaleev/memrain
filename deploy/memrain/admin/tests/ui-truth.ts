@@ -89,6 +89,24 @@ export async function truthChecks(check: Check, shots: string, ready: () => void
     await sizes(page, "status-cost");
   }, at);
 
+  await check("Truth: a figure of Home that is switched off says so and leads to where it is switched on", "app#overview", async (page) => {
+    await home(page, {
+      value: (r) => r.fulfill({ json: { window_days: 30, state: "complete", rows: [
+        { id: "conversations", label: "Conversations", status: "measured", value: { total: 1240, new_in_window: 64 } },
+        { id: "brought_up", label: "Brought up", status: "measured", value: { pages: 73, opened: null } },
+        { id: "loops_closed", label: "Loops", status: "off", turn_on: "MEMRAIN_LOOPS_EXTRACT" },
+      ] } }),
+    });
+    const did = page.getByRole("region", { name: "What Memrain did in 30 days" });
+    await did.getByText("64 new", { exact: true }).waitFor();
+    await did.getByText("73", { exact: true }).waitFor();
+    assert.equal(await did.getByText("opened afterwards", { exact: false }).count(), 0);
+    await did.getByText("Off", { exact: true }).waitFor();
+    await sizes(page, "home-off");
+    await did.getByRole("link", { name: "Turn on" }).click();
+    await page.waitForURL(/#features\/promises$/);
+  }, at);
+
   await check("Truth: Status does not say no app has a limit when the limits were not read", "app#activity", async (page) => {
     let broken = true;
     await page.route("**/admin/api/agents/spend", (r) => (broken ? down(r) : r.fulfill({ json: { agents: [cap("client-AAAAAA", 90), cap("client-BBBBBB", 50)] } })));
@@ -164,7 +182,7 @@ export async function truthChecks(check: Check, shots: string, ready: () => void
       call(2, "memrain_00000000000000000000000000cccccc", "Phone"), call(1, "memrain_00000000000000000000000000cccccc", "Phone"),
     ] } }));
     await page.reload();
-    await page.getByText("Laptop (id aaaaaa)", { exact: true }).waitFor();
+    await page.locator("tbody").getByText("Laptop (id aaaaaa)", { exact: true }).waitFor();
     assert.deepEqual(await page.locator("tbody th").allTextContents(), ["Laptop (id aaaaaa)", "Laptop (id bbbbbb)", "Laptop (id first-key)", "Phone", "Phone"]);
     await sizes(page, "requests-twins");
   }, at);

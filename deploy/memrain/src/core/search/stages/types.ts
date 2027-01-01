@@ -55,6 +55,12 @@ export interface StageInput {
   graphFloorRatio: number | undefined;
   graphSignalsOn: boolean;
   backlinkBoostOn: boolean;
+  /**
+   * Only the vector arm found candidates. Popularity, freshness and importance
+   * say nothing about the question, and with no word, name or relation to hold
+   * them in place they would lift a well-linked page over the one that answers.
+   */
+  meaningOnly?: boolean;
   rerankWanted: boolean;
   /** Per-signal attribution, only when the caller asked for explain. */
   explainAcc: Map<string, Partial<SearchExplain>> | null;

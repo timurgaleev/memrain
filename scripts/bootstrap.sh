@@ -429,6 +429,8 @@ if [ "$STACK_INGRESS_MODE" = "caddy" ]; then
   # proxy block) keeps auth enforced even if routes are added later.
   # MEMRAIN_ASSUME_PUBLIC below is the primary control — the headers are
   # belt and braces.
+  # encode names the types it compresses: the live feed (text/event-stream)
+  # is not among them, or its first event would wait for the next one.
   cat > "/etc/${STACK_PROJECT}/Caddyfile" <<EOF
 {
 	servers {
@@ -443,6 +445,16 @@ if [ "$STACK_INGRESS_MODE" = "caddy" ]; then
 ${INGRESS_HOST} {
 	request_header Cf-Connecting-Ip {remote_host}
 	header Strict-Transport-Security "max-age=31536000; includeSubDomains"
+	encode zstd gzip {
+		match {
+			header Content-Type text/html*
+			header Content-Type text/css*
+			header Content-Type application/javascript*
+			header Content-Type application/json*
+			header Content-Type image/svg+xml*
+			header Content-Type model/gltf*
+		}
+	}
 	reverse_proxy memrain:18790 {
 		header_up Cf-Connecting-Ip {remote_host}
 	}

@@ -73,15 +73,14 @@ describe("tool surfaces", () => {
     expect(listed).toEqual([...VERB_TOOLS].sort());
   });
 
-  it("show loops_list on the full surface only, and never on the public bearer", () => {
+  it("show loops_list on the full and everyday surfaces, and never on the public bearer", () => {
     const grant = (toolSurface?: "starter" | "verbs"): AuthInfo =>
       ({ token: "t", clientId: "c", scopes: ["read"], sourceId: "default", isPublic: false, ...(toolSurface ? { toolSurface } : {}) });
     const lists = (authInfo: AuthInfo) => visibleToolDefs({ isPublic: false, authInfo }, isPublicMcpToolForbidden).some((t) => t.name === "loops_list");
     expect(lists(grant())).toBe(true);
-    for (const surface of ["starter", "verbs"] as const) {
-      expect(lists(grant(surface))).toBe(false);
-      expect(dispatchRefusal("loops_list", grant(surface))).toEqual({ kind: "tool_surface", surface });
-    }
+    expect(lists(grant("starter"))).toBe(true);
+    expect(lists(grant("verbs"))).toBe(false);
+    expect(dispatchRefusal("loops_list", grant("verbs"))).toEqual({ kind: "tool_surface", surface: "verbs" });
     const pub: AuthInfo = { token: "p", clientId: "public", scopes: ["read"], sourceId: "default", isPublic: true };
     expect(visibleToolDefs({ isPublic: true, authInfo: pub }, isPublicMcpToolForbidden).some((t) => t.name === "loops_list")).toBe(false);
   });

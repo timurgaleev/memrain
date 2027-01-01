@@ -201,7 +201,7 @@ and tombstone history remain intact. Restore/revert reconcile only when
 
 ### Canonical take writes
 
-`takes_add`, `takes_update` and `takes_resolve` edit the takes fence of an
+`takes_add`, `takes_update`, `takes_supersede` and `takes_resolve` edit the takes fence of an
 existing live page. Every call requires `slug` and `expected_version` (integer
 at least 1). The page must satisfy the caller's read/write source grants and
 slug-prefix restrictions; holder permissions apply to previews and writes.
@@ -211,6 +211,7 @@ The static public bearer cannot call these tools.
 |---|---|---|
 | `takes_add` | `claim`, `kind`, `holder` | `weight`, `since`, `until`, `source` |
 | `takes_update` | `row_num` and at least one field to update | `claim`, `kind`, `weight`, `since`, `until`, `source`, `active` |
+| `takes_supersede` | `row_num`, `claim` | `kind`, `holder`, `weight`, `since`, `until`, `source` |
 | `takes_resolve` | `row_num`, `quality` | `evidence`, `value`, `unit` |
 
 Kinds are `fact`, `take`, `bet`, `hunch`, `prediction` or `judgment`; holders are
@@ -223,12 +224,19 @@ its claim clears the old resolution. Grades are bound to the exact claim text;
 editing it preserves earlier grades as history, excludes them from current
 scorecards/calibration and permits a fresh grade. Legacy canonical grades
 without a claim binding remain stored but do not count as current evidence.
+`takes_supersede` strikes the old row, notes `superseded by #N` in its source and
+adds the replacement as a new row; kind and holder carry over and the weight
+defaults to the old one minus 0.1. A row that is retracted or has a result is
+refused. The result adds `superseded_row`. When the old row belongs to somebody
+whose word stands over the caller's, nothing is written and the call is refused
+(`permission_denied`); `takes_add` records the caller's own view beside it.
 `active:false` retracts the row using
 strikethrough and `true` reactivates it. Resolution requires an active row and
 quality `correct`, `incorrect`, `partial` or `unresolvable`; a supplied numeric
-value must be finite. The server supplies the actor and resolution timestamp.
+value must be finite. Evidence, value and unit that are left out keep what a
+person recorded before. The server supplies the actor and resolution timestamp.
 
-All three accept `dry_run`, `plan_hash`, `reason` and `wait_for_index`.
+All four accept `dry_run`, `plan_hash`, `reason` and `wait_for_index`.
 `dry_run:true` is a read-only preview without model calls. The result includes
 `row_num`, `take_key`, version/hash metadata, warnings and a bounded `row_diff`
 (before/after, at most 2,000 code points each). External row text is escaped

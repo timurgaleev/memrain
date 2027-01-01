@@ -65,17 +65,21 @@ client.
 
 ## Which tools ChatGPT sees
 
-`tools/list` returns every Memrain tool to an OAuth caller, each with
-`annotations`: `readOnlyHint: true` on the read tools, and on the others
-`readOnlyHint: false`, `destructiveHint` (true for tools that delete or
-overwrite, such as `page_put`, `page_delete` and `forget_fact`) and `idempotentHint` where it
-holds. ChatGPT asks you to confirm write actions. The list is not narrowed by
-scope: a call the token's scope does not cover is refused with
-`insufficient_scope`, and the operator tools (`stats`, `run_doctor`) with
-`permission_denied`.
+`tools/list` returns the everyday tools this connection may call. Tools its
+scope, its tool set or the server's settings close are left out, and a call to one is
+refused. The other tools come in packs: ChatGPT calls `request_tools` to see
+their names and adds a pack, or single tools, to its list.
 
-Memrain has a `search` tool but no `fetch` tool. Whether a given ChatGPT surface
-(deep research, company knowledge) needs that pair is not verified here.
+Each tool carries `annotations`: `readOnlyHint: true` on the read tools, and on
+the others `readOnlyHint: false`, `destructiveHint` and `idempotentHint`.
+`destructiveHint` is true for tools that take something away, such as
+`page_delete` and `forget_fact`, and false for `page_put`, whose earlier
+versions stay. ChatGPT asks you to confirm write actions.
+
+`search` and `fetch` are the pair deep research and company knowledge read
+with: a search hit's `slug` is the `id` that `fetch` takes, and it returns `id`,
+`title`, `text`, `url` and `metadata`. On a long page `metadata.next_id` reads
+on. Not checked against a live ChatGPT workspace.
 
 ## Verify
 

@@ -24,7 +24,7 @@ import { mirrorPage } from "./page-index.ts";
 import type { OpsCheckResult } from "./doctor-ops.ts";
 import { lockPageSlugs } from "./pages.ts";
 import { restorePageFacts } from "./page-facts.ts";
-import { bumpClock, bumpPageGeneration } from "./generation.ts";
+import { bumpPageGeneration } from "./generation.ts";
 import { OperationError } from "./operation-error.ts";
 import { applyDerivedCleanup, planDerivedCleanup, type DerivedCleanupPlan, type DerivedCleanupResult } from "./synthesis/derived-cleanup.ts";
 
@@ -244,7 +244,6 @@ export async function restorePurgeLeftovers(engine: Engine, exportPath: string, 
         [factIds, exported.purge_id])).rows.length;
       await tx.query(`DELETE FROM fact_purge_receipts WHERE purge_id = $1::uuid`, [exported.purge_id]);
     }
-    await bumpClock(tx);
     return out;
   });
   return { ...restored, mirrors: await rebuildMirrors(engine, list("pages").map((p) => String(p.slug)), mirrorOpts) };

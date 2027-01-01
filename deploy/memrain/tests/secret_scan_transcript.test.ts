@@ -260,6 +260,50 @@ describe("labeled-credential: the label and its value on one line", () => {
   });
 });
 
+describe("labeled-credential: a password piped into sudo, under a heading, or named after it", () => {
+  const PW = ["plum7", "tree"].join("");
+
+  it("a password piped into sudo -S", () => {
+    expect(one(`echo ${PW} | sudo -S apt update`)).toBe("echo <labeled-credential> | sudo -S apt update");
+    expect(one(`echo '${PW}' | sudo -k -S -u root true`)).toBe("echo '<labeled-credential>' | sudo -k -S -u root true");
+    expect(one(`cd /srv && printf '%s\\n' "${PW}" | sudo --stdin systemctl restart app`)).toBe("cd /srv && printf '%s\\n' \"<labeled-credential>\" | sudo --stdin systemctl restart app");
+    expect(one(`{"command": "echo \\"${PW}\\" | sudo -S true"}`)).toBe('{"command": "echo \\"<labeled-credential>\\" | sudo -S true"}');
+  });
+  it("a password alone under a Password heading, with an empty line between or not", () => {
+    for (const heading of ["## Password", "**Password**", "### **Admin password**", "## Password:"]) {
+      expect(one(`${heading}\n\n${PW}\n\nNext`)).toBe(`${heading}\n\n<labeled-credential>\n\nNext`);
+      expect(one(`${heading}\n\`${PW}\``)).toBe(`${heading}\n\`<labeled-credential>\``);
+    }
+  });
+  it("a password named right after it", () => {
+    expect(one(`Use ${PW} (the new password) from today.`)).toBe("Use <labeled-credential> (the new password) from today.");
+    expect(one(`\`${PW}\` (my current password)`)).toBe("`<labeled-credential>` (my current password)");
+  });
+  it("ordinary text near these shapes stays", () => {
+    for (const text of [
+      "echo hello | sudo tee /etc/motd",
+      "echo alice7 | sudo -s tee /etc/owner",
+      "echo $SUDO_PASS | sudo -S apt update",
+      "echo \"$(cat pw.txt)\" | sudo -S apt update",
+      "## Password\n\nRotation is monthly.",
+      "## Password\n\nRequired",
+      "## Password\n\nRotation",
+      "## Password\n\n- step1",
+      "## Password\n\n\nitem1",
+      "## Password reset\n\nversion2",
+      "Open the settings (the new password) page.",
+      "see chapter2 (password rules)",
+      "field2 (password)",
+    ]) {
+      expect(one(text)).toBe(text);
+    }
+  });
+  it("is off outside the transcript lane", () => {
+    const text = `echo ${PW} | sudo -S true\n\n## Password\n\n${PW}\n\n${PW} (the new password)`;
+    expect(one(text, {})).toBe(text);
+  });
+});
+
 describe("the transcript rules are off everywhere else", () => {
   it("a write without transcriptRules keeps cookies, .netrc passwords and split labels", () => {
     const pw = ["Synth", "Netrc98765"].join("");

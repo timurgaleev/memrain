@@ -6,8 +6,10 @@
  *   check     runs the pack lint on it (tools and commands exist, frontmatter,
  *             size), refuses a name or trigger that would shadow a shipped
  *             skill, scans for secrets and for text that tries to steer an
- *             agent past its user, and lists private names (people and
- *             companies the brain knows) it mentions
+ *             agent past its user, lists private names (people and companies
+ *             the brain knows) it mentions, and warns when its own triggers
+ *             and example requests (`examples:`) do not lead to it, or when
+ *             it takes a request from another skill
  *   enable    serves a checked version through list_skills and get_skill;
  *             the version enabled before stays on file. The owner's host CLI
  *             only (`memrain skills enable`): an agent drafts and checks, a
@@ -23,11 +25,13 @@
 import { createHash } from "node:crypto";
 import type { Engine } from "../engine/interface.ts";
 import { OperationError } from "../operation-error.ts";
-import { parseSkillFrontmatter } from "../skillpack/frontmatter.ts";
+import { parseSkillFrontmatter, type SkillFrontmatter } from "../skillpack/frontmatter.ts";
 import { lintSkillText } from "../skillpack/lint.ts";
-import { listSkillCatalog } from "../skillpack/brain-resident.ts";
+import { DEFAULT_SKILLS_DIR, listSkillCatalog } from "../skillpack/brain-resident.ts";
 import { scanSecrets } from "../secret-scan.ts";
-import { normalizeTrigger } from "../skillpack/routing-eval.ts";
+import { containsWords, normalizeTrigger, routeByTriggers, type SkillTriggers } from "../skillpack/routing-eval.ts";
+import { loadPackBenchmark } from "../skillopt/benchmark.ts";
+import { pageKinds, typesOfNature } from "../kinds.ts";
 
 export const SKILL_MAX_BYTES = 16 * 1024;
 export const SKILL_NAME_RE = /^[a-z0-9][a-z0-9-]{1,62}$/;
@@ -106,7 +110,120 @@ export async function servedBrainSkills(engine: Engine, caller: Pick<SkillCaller
   return r.rows.filter((x) => sha(x.body) === x.body_sha).map(({ body_sha: _s, ...x }) => x);
 }
 
-export async function checkSkillText(name: string, body: string, caller: SkillCaller): Promise<CheckReport> {
+export interface SkillSummary {
+  name: string;
+  description: string;
+  /** The version in use, or null while the skill is off. */
+  live: number | null;
+  latest: { version: number; state: Row["state"]; at: string };
+  /** The latest version passed the check and was never in use: the owner has not decided. */
+  waiting: boolean;
+  /** An earlier version was in use before the one that is now. */
+  can_undo: boolean;
+}
+
+/** Skills by name for a page, those that wait for the owner first. `after` is the `next` of the page before. */
+export async function skillSummaries(engine: Engine, opts: { query?: string; after?: string; limit: number }): Promise<{ skills: SkillSummary[]; next: string | null }> {
+  const params: unknown[] = [opts.query ?? ""];
+  let after = "";
+  if (opts.after !== undefined) {
+    const at = /^([01])\.(.+)$/.exec(opts.after);
+    if (at === null || !SKILL_NAME_RE.test(at[2]!)) throw new OperationError("invalid_params", "skills: the cursor is not one this list gave", "Start from the first page.");
+    after = ` AND (rest, name) > ($${params.push(Number(at[1]))}::int, $${params.push(at[2]!)})`;
+  }
+  const rows = (await engine.query<Omit<SkillSummary, "description" | "latest" | "waiting"> & { rest: number; version: number; state: Row["state"]; at: string; body: string }>(
+    `WITH named AS (SELECT DISTINCT ON (s.name) s.name, s.version, s.state, s.created_at::text AS at, s.body, l.version AS live,
+                           CASE WHEN s.state = 'checked' AND s.enabled_at IS NULL THEN 0 ELSE 1 END AS rest
+                      FROM brain_skills s LEFT JOIN brain_skills l ON l.name = s.name AND l.state = 'enabled' ORDER BY s.name, s.version DESC)
+     SELECT n.*, EXISTS (SELECT 1 FROM brain_skills p WHERE p.name = n.name AND p.state = 'checked' AND p.enabled_at IS NOT NULL AND p.version < n.live) AS can_undo
+       FROM named n WHERE ($1::text = '' OR strpos(name, lower($1)) > 0)${after} ORDER BY rest, name LIMIT $${params.push(opts.limit + 1)}`, params)).rows;
+  const page = rows.slice(0, opts.limit);
+  const last = page.at(-1);
+  return {
+    skills: page.map(({ rest, version, state, at, body, ...r }) => ({ ...r, description: (parseSkillFrontmatter(body)?.description ?? "").trim(), latest: { version, state, at }, waiting: rest === 0 })),
+    next: rows.length > opts.limit && last ? `${last.rest}.${last.name}` : null,
+  };
+}
+
+export interface SkillText { name: string; version: number; state: Row["state"]; body: string; report: CheckReport | null; versions: Array<{ version: number; state: Row["state"]; at: string }> }
+
+/** One version of a skill with its check report; the newest when none is named. Null when there is no such skill. */
+export async function skillText(engine: Engine, name: string, version?: number): Promise<SkillText | null> {
+  const versions = (await engine.query<{ version: number; state: Row["state"]; at: string }>(
+    `SELECT version, state, created_at::text AS at FROM brain_skills WHERE name = $1 ORDER BY version DESC`, [name])).rows;
+  const at = version === undefined ? versions[0] : versions.find((v) => v.version === version);
+  if (at === undefined) return null;
+  const row = (await engine.query<{ body: string; report: CheckReport | null }>(`SELECT body, report FROM brain_skills WHERE name = $1 AND version = $2`, [name, at.version])).rows[0]!;
+  return { name, version: at.version, state: at.state, versions, ...row };
+}
+
+/** Every person and company the brain knows, for the private-name check of the owner's own decisions. */
+export async function wholeBrainNames(engine: Engine): Promise<string[]> {
+  const kinds = await pageKinds(engine);
+  return (await engine.query<{ title: string }>(
+    // scope: operator-only the owner's decision on a skill checks names over the whole brain; titles only
+    `SELECT DISTINCT title FROM pages WHERE type = ANY($1::text[]) AND deleted_at IS NULL AND title IS NOT NULL`,
+    [[...typesOfNature(kinds, "person"), ...typesOfNature(kinds, "company")]])).rows.map((r) => r.title);
+}
+
+const EXAMPLES_WANTED = 3;
+/** Triggers and example requests tested, each; a skill is at most 16 KB, a hostile draft is not. */
+const PHRASES_TESTED = 50;
+
+interface RoutedSkill extends SkillTriggers { examples: readonly string[] }
+
+/**
+ * Whether an agent would find this skill, by the words of its triggers: its own
+ * triggers and example requests must lead to it, and the requests the other
+ * skills answer must still lead to them. Warnings only; agents also read the
+ * description. `others` holds skills the caller is served, never another member's own.
+ */
+function routingWarnings(name: string, fm: SkillFrontmatter, others: readonly RoutedSkill[]): CheckReport["warnings"] {
+  const out: CheckReport["warnings"] = [];
+  const triggers = fm.triggers.slice(0, PHRASES_TESTED);
+  const examples = (fm.lists["examples"] ?? []).slice(0, PHRASES_TESTED);
+  if (triggers.length === 0) out.push({ rule: "triggers-missing", detail: "no triggers; the skill can only be found by its description" });
+  if ([fm.description ?? "", ...triggers, ...examples].some((t) => /\bTODO\b/.test(t))) out.push({ rule: "placeholder-left", detail: "a TODO is left in the description, triggers or examples" });
+  if (examples.length < EXAMPLES_WANTED) out.push({ rule: "examples-few", detail: `${examples.length} example requests; add ${EXAMPLES_WANTED} to 5 under examples: in the frontmatter, worded as the user would say them, so this check can test whether they lead here` });
+  if (triggers.length === 0) return out;
+  const before: SkillTriggers[] = others.filter((s) => s.slug !== name);
+  const all = [...before, { slug: name, triggers }];
+  const missed = (label: string, phrases: readonly string[]) => phrases.flatMap((p, i) => {
+    const r = routeByTriggers(p, all);
+    if (r.kind === "match" && r.slug === name) return [];
+    const rivals = r.kind === "match" ? [r.slug] : r.kind === "ambiguous" ? r.slugs.filter((s) => s !== name) : [];
+    return [`${label} ${i + 1}${rivals.length > 0 ? `, also ${rivals.slice(0, 3).join(", ")}` : ""}`];
+  });
+  for (const [label, phrases, what] of [["trigger", triggers, "trigger"], ["example", examples, "example request"]] as const) {
+    const m = missed(label, phrases);
+    if (m.length > 0) out.push({ rule: "not-found", detail: `${m.length} of ${phrases.length} ${what}${phrases.length === 1 ? "" : "s"} ${m.length === 1 ? "does" : "do"} not lead to this skill (${m.slice(0, 5).join("; ")}); ${label === "example" ? "add a trigger worded like it" : "word it so that only this skill has it"}` });
+  }
+  const mine = triggers.map(normalizeTrigger);
+  const requests = [...loadPackBenchmark(DEFAULT_SKILLS_DIR).cases.map((c) => c.intent), ...others.flatMap((s) => s.examples)];
+  const taken = new Map<string, string>();
+  for (const q of requests) {
+    const words = normalizeTrigger(q);
+    if (!mine.some((t) => containsWords(words, t))) continue;
+    const was = routeByTriggers(q, before);
+    const now = routeByTriggers(q, all);
+    if (was.kind === "match" && (now.kind !== "match" || now.slug !== was.slug) && !taken.has(was.slug)) taken.set(was.slug, q);
+  }
+  for (const [slug, q] of [...taken].slice(0, 3)) out.push({ rule: "takes-requests", detail: `${JSON.stringify(q.slice(0, 120))} leads to ${slug} today and would no longer; make the trigger more specific` });
+  return out;
+}
+
+/** What routes beside a checked skill: the shipped pack and the skills this caller is served. */
+function routedSkills(served: ReadonlyArray<{ name: string; body: string }>): RoutedSkill[] {
+  return [
+    ...listSkillCatalog().skills.map((s) => ({ slug: s.slug, triggers: s.triggers, examples: [] })),
+    ...served.map((s) => {
+      const fm = parseSkillFrontmatter(s.body);
+      return { slug: s.name, triggers: fm?.triggers ?? [], examples: fm?.lists["examples"] ?? [] };
+    }),
+  ];
+}
+
+export async function checkSkillText(name: string, body: string, caller: SkillCaller, served: ReadonlyArray<{ name: string; body: string }> = []): Promise<CheckReport> {
   const errors: CheckReport["errors"] = [];
   const warnings: CheckReport["warnings"] = [];
   const bytes = Buffer.byteLength(body);
@@ -143,6 +260,7 @@ export async function checkSkillText(name: string, body: string, caller: SkillCa
     return false;
   }).slice(0, 20);
   if (privateNames.length > 0) warnings.push({ rule: "private-name", detail: `names ${privateNames.length} person or company the brain knows` });
+  if (fm !== null && bytes <= SKILL_MAX_BYTES) warnings.push(...routingWarnings(name, fm, routedSkills(served)));
   return { ok: errors.length === 0, body_sha: sha(body), errors, warnings, private_names: privateNames };
 }
 
@@ -193,7 +311,7 @@ export async function manageSkill(
       const row = pick(versionArg);
       if (!row) throw new OperationError("not_found", `${tool}: no version ${versionArg ?? ""} of ${name}`, "Draft it first.");
       if (row.state === "enabled" || row.state === "retired") throw new OperationError("conflict", `${tool}: version ${row.version} is ${row.state}`, "Draft a new version to change it.");
-      const report = await checkSkillText(name, row.body, caller);
+      const report = await checkSkillText(name, row.body, caller, await servedBrainSkills(engine, caller));
       await engine.query(`UPDATE brain_skills SET state = $2, report = $3::text::jsonb WHERE id = $1`, [row.id, report.ok ? "checked" : "failed", JSON.stringify(report)]);
       return { ok: true, name, version: row.version, state: report.ok ? "checked" : "failed", report };
     }
@@ -213,14 +331,15 @@ export async function manageSkill(
         if (!row) throw new OperationError("not_found", `${tool}: ${name} has no earlier checked version to roll back to`, "Retire it instead, or draft a fix.");
       }
       if (!row) throw new OperationError("not_found", `${tool}: no version ${versionArg ?? ""} of ${name}`, "Draft and check it first.");
-      if (row.state !== "checked" || !row.report?.ok || row.report.body_sha !== sha(row.body) || row.body_sha !== sha(row.body)) {
+      // A person may put back what was turned off; the text is still the one that passed.
+      if ((row.state !== "checked" && !(args.action === "enable" && row.state === "retired")) || !row.report?.ok || row.report.body_sha !== sha(row.body) || row.body_sha !== sha(row.body)) {
         throw new OperationError("precondition_required", `${tool}: version ${row.version} of ${name} has not passed check`, `Run skills_manage {"action": "check", "name": "${name}", "version": ${row.version}} first.`);
       }
       await engine.transaction(async (tx) => {
         await tx.query(`UPDATE brain_skills SET state = 'checked', shared = false WHERE name = $1 AND state = 'enabled'`, [name]);
         await tx.query(`UPDATE brain_skills SET state = 'enabled', shared = false, enabled_at = now() WHERE id = $1`, [row.id]);
       });
-      return { ok: true, name, version: row.version, state: "enabled", served_by: `get_skill {"slug": "${name}"}` };
+      return { ok: true, name, version: row.version, state: "enabled", served_by: `get_skill {"name": "${name}"}` };
     }
     case "retire": {
       const r = await engine.query(`UPDATE brain_skills SET state = 'retired', shared = false WHERE name = $1 AND state = 'enabled' RETURNING version`, [name]);

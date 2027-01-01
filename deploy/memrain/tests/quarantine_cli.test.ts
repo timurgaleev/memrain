@@ -13,6 +13,9 @@ import { runQuarantine } from "../src/commands/quarantine.ts";
 import { Storage } from "../src/core/storage.ts";
 import { writeDocumentTransaction } from "../src/core/indexer-tx.ts";
 import { deterministicEmbed } from "./det-embed.ts";
+import { junkPatternsOn } from "./helpers/junk-patterns.ts";
+
+junkPatternsOn();
 
 const tmp = mkdtempSync(join(tmpdir(), "memrain-quarantine-test-"));
 const cfgDir = join(tmp, ".memex");

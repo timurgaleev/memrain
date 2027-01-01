@@ -15,7 +15,8 @@
  * transaction too, before the row goes, with a receipt naming the retired ids,
  * and so is what synthesis derived from the page (synthesis/derived-cleanup.ts).
  * An explicit purge of named pages also tombstones their content hashes, so no
- * later write brings the text back.
+ * later write brings the text back, and no importer writes the item again when
+ * it changes (purged-items.ts, which also lets it in again).
  *
  * The autopilot `purge` cycle phase (core/cycle/purge.ts) runs the same helper
  * unscoped with the page TTL (PAGE_SOFT_DELETE_TTL_HOURS, 30 days — longer than
@@ -36,6 +37,7 @@ import { andMemberLineage, assertMemberWritable, currentWriteFence } from "./mem
 import { purgeSecretOriginals } from "./secret-store.ts";
 import { dropRetiredPageFacts } from "./page-facts.ts";
 import { HELD_ORIGIN_SQL } from "./write-gate-row-holds.ts";
+import { purgedWorkMarks } from "./published-works.ts";
 import { applyDerivedCleanup, dropHeldTakes, pageMirrorDocIds, planDerivedCleanup, type DerivedCleanupPlan, type DerivedCleanupResult } from "./synthesis/derived-cleanup.ts";
 
 export interface PurgeDeletedPagesResult {
@@ -132,6 +134,11 @@ async function tombstonePages(tx: Engine, pages: ReadonlyArray<PurgedPage>, purg
      ORDER BY 1, 2, 3`,
     [pages.map((p) => p.slug), pages.map((p) => p.source_id)],
   )).rows.filter((row) => row.h !== null && row.h !== hashBody(""));
+  // A published work is known by its address too: another feed or its link would bring it back with another text.
+  for (const source_id of new Set(pages.map((p) => p.source_id))) {
+    const own = pages.filter((p) => p.source_id === source_id).map((p) => p.slug);
+    for (const { slug, mark } of await purgedWorkMarks(tx, source_id, own)) hashes.push({ source_id, h: mark, slug });
+  }
   // The same lock a write takes before it checks for a tombstone, so no write
   // of this content commits between the check and this insert.
   for (const key of [...new Set(hashes.map((row) => tombstoneLockKey(row.source_id, row.h)))].sort()) {
@@ -484,10 +491,4 @@ export async function purgeDeletedPages(
     }
   }
   return { count: slugs.length, slugs, blocked, ttl_hours: olderThanHours, ...removed, facts_retired: factsRetired, synthesis, tombstoned, secret_originals: secretOriginals };
-}
-
-/** Clear the purge tombstones of `slug` in `sourceId`, so its old text can be written again. Returns how many went. */
-export async function clearPageTombstones(engine: Engine, slug: string, sourceId: string): Promise<number> {
-  const r = await engine.query(`DELETE FROM page_purges WHERE source_id = $1 AND slug = $2 RETURNING 1`, [sourceId, slug]);
-  return r.rows.length;
 }

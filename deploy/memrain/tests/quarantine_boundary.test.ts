@@ -20,6 +20,9 @@ import {
   searchTakes,
 } from "../src/core/synthesis/reads.ts";
 import { deterministicEmbed } from "./det-embed.ts";
+import { junkPatternsOn } from "./helpers/junk-patterns.ts";
+
+junkPatternsOn();
 
 const embedFn = (t: string) => Promise.resolve(deterministicEmbed(t));
 const JUNK = "Checking your browser before accessing example.com. Cloudflare Ray ID: 8badf00d";

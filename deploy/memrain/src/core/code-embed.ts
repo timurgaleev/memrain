@@ -55,6 +55,7 @@ export interface CodeEmbedChunk {
 const LANGUAGE_LABELS: Record<string, string> = {
   typescript: "TypeScript",
   tsx: "TSX",
+  javascript: "JavaScript",
   python: "Python",
   bash: "Bash",
   go: "Go",
@@ -238,13 +239,15 @@ export function vectorIndexFullReason(budget: VectorIndexBudget, newRows: number
  * The cap a code sweep (or a lone `memrain index` of a code file) embeds under:
  * `MEMRAIN_CODE_EMBED_MAX_USD` dollars, and no more new vectors than the
  * database cache still holds. With the dollar cap at 0 nothing is read.
+ * `reservedUsd`: what earlier rounds of the same sweep already took of it.
  */
-export async function codeEmbedCap(engine: Engine, env: NodeJS.ProcessEnv = process.env): Promise<EmbedSpendCap> {
+export async function codeEmbedCap(engine: Engine, env: NodeJS.ProcessEnv = process.env, reservedUsd = 0): Promise<EmbedSpendCap> {
   const maxUsd = codeEmbedMaxUsd(env);
   if (maxUsd <= 0) return new EmbedSpendCap(0);
   const budget = await readVectorIndexBudget(engine);
-  if (budget.headroomRows === null) return new EmbedSpendCap(maxUsd);
+  if (budget.headroomRows === null) return new EmbedSpendCap(maxUsd, { reservedUsd });
   return new EmbedSpendCap(maxUsd, {
+    reservedUsd,
     maxCalls: budget.headroomRows,
     callsReason: vectorIndexFullReason(budget, budget.headroomRows + 1),
   });
@@ -263,13 +266,14 @@ export async function codeEmbedCap(engine: Engine, env: NodeJS.ProcessEnv = proc
  * reserved and `stopReason` says why. A cap of $0 never sends anything.
  */
 export class EmbedSpendCap {
-  private reserved = 0;
+  private reserved: number;
   private calls = 0;
   private stopped: string | null = null;
   private readonly maxCalls: number;
   private readonly callsReason: string;
 
-  constructor(readonly maxUsd: number, limits: { maxCalls?: number; callsReason?: string } = {}) {
+  constructor(readonly maxUsd: number, limits: { maxCalls?: number; callsReason?: string; reservedUsd?: number } = {}) {
+    this.reserved = limits.reservedUsd ?? 0;
     this.maxCalls = limits.maxCalls ?? Number.POSITIVE_INFINITY;
     this.callsReason = limits.callsReason ?? `embedding call limit of ${this.maxCalls} reached`;
   }

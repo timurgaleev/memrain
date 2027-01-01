@@ -62,6 +62,36 @@ export function beta() { return 2; }
     expect(emb.rows[0]?.n).toBe(0);
   });
 
+  it("stamps each text window of a symbol-less file with the lines it holds", async () => {
+    // Blank lines, a trailing one, a paragraph over the window size and one over it without a line break.
+    const lines = Array.from({ length: 400 }, (_, i) => `export * from "./part-${i}/with-a-fairly-long-module-name.ts";${i % 7 === 0 ? "\n" : ""}`);
+    const src = `\n\n${lines.slice(0, 200).join("\n")}\n// ${"word ".repeat(900)}\n\n\n${lines.slice(200).join("\r\n")}\n\n`;
+    const source = src.split(/\r?\n/);
+    const r = await indexCodeDocument(storage, { sourcePath: "src/windows.ts", text: src });
+    const rows = (await storage.raw().query<{ content: string; start_line: number; end_line: number }>(
+      "SELECT content, start_line, end_line FROM chunks WHERE document_id = $1 ORDER BY chunk_index", [r.documentId])).rows;
+    expect(rows.length).toBeGreaterThan(5);
+    const bare = (t: string) => t.replace(/\s+/g, "");
+    for (const row of rows) {
+      const slice = source.slice(row.start_line - 1, row.end_line);
+      expect(bare(slice.join("\n"))).toContain(bare(row.content));
+      // No line more than needed at either end.
+      const [first, last] = [row.content.split("\n")[0]!, row.content.split("\n").at(-1)!];
+      expect(slice[0]).toContain(first.trim());
+      expect(slice.at(-1)).toContain(last.trim());
+    }
+    expect(rows[0]!.start_line).toBe(3);
+    expect(rows.slice(1).every((row, i) => row.start_line >= rows[i]!.end_line)).toBe(true);
+  });
+
+  it("keeps a long function as one chunk over its own lines", async () => {
+    const src = `import { step } from "./step.ts";\n\nexport function long() {\n${"  step();\n".repeat(2_000)}}\n`;
+    const r = await indexCodeDocument(storage, { sourcePath: "src/long.ts", text: src });
+    const rows = (await storage.raw().query<{ symbol_name: string; start_line: number; end_line: number }>(
+      "SELECT symbol_name, start_line, end_line FROM chunks WHERE document_id = $1 AND symbol_type = 'function'", [r.documentId])).rows;
+    expect(rows).toEqual([{ symbol_name: "long", start_line: 3, end_line: 2_004 }]);
+  });
+
   it("a symbol-less file (re-export barrel) still gets fallback chunks", async () => {
     // Pure re-exports: export_statement only — no function/class/method, no
     // import_statement. Pre-fix this produced a ZERO-chunk document (dead to

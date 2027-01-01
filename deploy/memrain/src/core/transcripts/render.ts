@@ -42,10 +42,16 @@ export interface RenderedPart {
   bytes: number;
 }
 
-interface Block {
+/** A message, or a piece of a long one, as its page shows it. */
+export interface TurnBlock {
   messageId: string;
   text: string;
   bytes: number;
+  speaker: string;
+  /** A user turn. */
+  user: boolean;
+  /** Which message of the session it is (a part of); below 0 for a turn only a saved page has (saved-turns.ts). */
+  index: number;
 }
 
 function byteLen(s: string): number {
@@ -149,10 +155,11 @@ export function renderTurn(m: TranscriptMessage, lines: readonly string[] = text
  * is cut at line boundaries (a single overlong line at byte boundaries), and
  * every piece carries the turn header so each part still parses on its own.
  */
-function messageBlocks(m: TranscriptMessage, budget: number): Block[] {
+function messageBlocks(m: TranscriptMessage, index: number, budget: number): TurnBlock[] {
+  const turn = { messageId: m.id, speaker: m.speaker, user: m.role === "user", index };
   const whole = renderTurn(m);
   const wholeBytes = byteLen(whole);
-  if (wholeBytes <= budget) return [{ messageId: m.id, text: whole, bytes: wholeBytes }];
+  if (wholeBytes <= budget) return [{ ...turn, text: whole, bytes: wholeBytes }];
   const headerBytes = byteLen(turnHeader(m));
   const room = Math.max(64, budget - headerBytes - INDENT.length - 1);
   const pieces: string[] = [];
@@ -160,13 +167,13 @@ function messageBlocks(m: TranscriptMessage, budget: number): Block[] {
     if (byteLen(line) <= room) pieces.push(line);
     else pieces.push(...sliceByBytes(line, room));
   }
-  const blocks: Block[] = [];
+  const blocks: TurnBlock[] = [];
   let group: string[] = [];
   let groupBytes = headerBytes;
   const flush = () => {
     if (group.length === 0) return;
     const text = renderTurn(m, group);
-    blocks.push({ messageId: m.id, text, bytes: byteLen(text) });
+    blocks.push({ ...turn, text, bytes: byteLen(text) });
     group = [];
     groupBytes = headerBytes;
   };
@@ -178,6 +185,11 @@ function messageBlocks(m: TranscriptMessage, budget: number): Block[] {
   }
   flush();
   return blocks;
+}
+
+/** Whether a part that goes on with `next` repeats `last`, the block before it. */
+export function overlapRepeats(last: { bytes: number }, next: { bytes: number }, budget: number = PART_BUDGET_BYTES): boolean {
+  return last.bytes * OVERLAP_MAX_SHARE <= budget && last.bytes + TURN_SEPARATOR.length + next.bytes <= budget;
 }
 
 /** Pack blocks into parts at block boundaries, with one block of overlap. */
@@ -192,7 +204,7 @@ export function packBlocks<T extends { bytes: number }>(blocks: readonly T[], bu
       const last = cur[cur.length - 1]!;
       cur = [];
       curBytes = 0;
-      if (last.bytes * OVERLAP_MAX_SHARE <= budget && last.bytes + sep + b.bytes <= budget) {
+      if (overlapRepeats(last, b, budget)) {
         cur.push(last);
         curBytes = last.bytes;
       }
@@ -213,20 +225,29 @@ function jsonbKeyOrder(obj: Record<string, unknown>): Record<string, unknown> {
   return out;
 }
 
+/** The messages of a part's turns between its first and its last, in the page's truth. Left out of search (core/page-index.ts). */
+export const INNER_IDS_KEY = "inner_message_ids";
+
+/** The session's turns as blocks that each fit in a part. */
+export function sessionBlocks(messages: readonly TranscriptMessage[], budget: number = PART_BUDGET_BYTES): TurnBlock[] {
+  return messages.flatMap((m, index) => messageBlocks(m, index, budget));
+}
+
 /**
  * `owner`: whose import this is (the member the source belongs to, null for
  * the brain's owner). Given, and the session shows the user turns are a
  * person's own (`ownerBasis`), each part the owner spoke in carries the
- * speaker_owner marker; omitted, no part does.
+ * speaker_owner marker; omitted, no part does. `blocks`: the turns to write
+ * when they are not just the session's own.
  */
 export function renderSession(
   session: TranscriptSession,
   budget: number = PART_BUDGET_BYTES,
   owner?: { member: string | null },
+  blocks: readonly TurnBlock[] = sessionBlocks(session.messages, budget),
 ): RenderedPart[] {
   const base = sessionBaseSlug(session);
   const title = cleanTitle(session.title);
-  const blocks = session.messages.flatMap((m, index) => messageBlocks(m, budget).map((b) => ({ ...b, index })));
   return packBlocks(blocks, budget).map((part, i) => {
     const body = `${part.map((b) => b.text).join(TURN_SEPARATOR)}\n`;
     const truth: Record<string, unknown> = {
@@ -236,11 +257,12 @@ export function renderSession(
       first_message_id: part[0]!.messageId,
       last_message_id: part[part.length - 1]!.messageId,
     };
+    const inner = part.slice(1, -1).map((b) => b.messageId);
+    if (inner.some((id) => id !== "")) truth[INNER_IDS_KEY] = inner;
     if (session.origin) truth.transcript_origin = session.origin;
     if (session.startedAt !== null) truth.date = utcDate(session.startedAt);
     const marker = owner && session.ownerBasis
-      ? speakerOwnerFromTurns([...new Set(part.map((b) => b.index))].map((n) => session.messages[n]!)
-        .map((m) => ({ label: m.speaker, owner: m.role === "user" })), session.ownerBasis, owner.member)
+      ? speakerOwnerFromTurns([...new Map(part.map((b) => [b.index, { label: b.speaker, owner: b.user }])).values()], session.ownerBasis, owner.member)
       : null;
     if (marker) truth[SPEAKER_OWNER_KEY] = jsonbKeyOrder({ ...marker });
     truth[OUTSIDE_NEUTRALIZED] = 1;

@@ -13,7 +13,7 @@ import { wellFormJsonbValue } from "../well-form.ts";
 import { backoffMs } from "./backoff.ts";
 import { inQuietHours, type QuietWindow } from "./quiet-hours.ts";
 import { TTL_REASON_PREFIX, coalesceEnabled, quotaFor, quotaRefusal } from "./admission.ts";
-import { INGEST_CAPTURE_JOB_KIND } from "./kinds.ts";
+import { CODE_SWEEP_JOB_KIND, INGEST_CAPTURE_JOB_KIND } from "./kinds.ts";
 import type { EnqueueInput, JobRow, JobStatus, JobUsageDelta } from "./types.ts";
 
 interface RawJobRow {
@@ -166,6 +166,8 @@ export interface HandleStalledOptions {
   now?: Date;
   /** Grace past `lock_until` before a row counts as stalled. Default `stallGraceMs()`. */
   graceMs?: number;
+  /** Claims (`id:generation`) to leave alone: their work is done, only saving that is not. */
+  except?: string[];
 }
 
 export interface HandleStalledResult {
@@ -226,14 +228,18 @@ export class Queue {
    * Enqueue under a stable id, giving the id back to a job that died. A row
    * left `failed` or `cancelled` under the id is reset to pending with fresh
    * budgets, as `retry` would; a pending, running or succeeded row is left
-   * alone. A row of another kind under the id is never revived.
+   * alone. A row of another kind under the id is never revived. With
+   * `freshPayload` the revived job runs on this payload, not on the one it died
+   * with: what an older release made of the same bytes. `succeeded`: a row that
+   * succeeded runs again too, because what it stored is gone or not all of it was.
    */
   async enqueueOrRevive(
     input: EnqueueInput,
+    opts: { freshPayload?: boolean; succeeded?: boolean } = {},
   ): Promise<{ job: JobRow; outcome: EnqueueOutcome }> {
     const { job, created } = await this.insert(input);
     if (created) return { job, outcome: "created" };
-    const revived = await this.reset(job.id, input.kind);
+    const revived = await this.reset(job.id, input.kind, opts.freshPayload === true ? input.payload : undefined, opts.succeeded, input.runAt);
     return revived
       ? { job: revived, outcome: "revived" }
       : { job, outcome: "existing" };
@@ -455,8 +461,9 @@ export class Queue {
         WHERE status = 'running'
           AND lock_until IS NOT NULL
           AND lock_until < $1
+          AND id || ':' || claim_generation <> ALL($2::text[])
         ORDER BY lock_until ASC`,
-      [cutoff],
+      [cutoff, opts.except ?? []],
     );
     const result: HandleStalledResult = {
       requeued: 0,
@@ -662,29 +669,31 @@ export class Queue {
     return this.reset(id);
   }
 
-  /** `retry`'s reset, optionally only for a row of `kind`. */
-  private async reset(id: string, kind?: string): Promise<JobRow | null> {
-    const params: unknown[] = [id];
+  /** `retry`'s reset, optionally only for a row of `kind`, and with another payload. */
+  private async reset(id: string, kind?: string, payload?: Record<string, unknown>, succeeded = false, runAt?: Date): Promise<JobRow | null> {
+    const params: unknown[] = [id, payload === undefined ? null : JSON.stringify(wellFormJsonbValue(payload)), runAt ?? null];
     let kindClause = "";
     if (kind !== undefined) {
       params.push(kind);
-      kindClause = "AND kind = $2";
+      kindClause = "AND kind = $4";
     }
     const r = await this.engine.query<RawJobRow>(
       `UPDATE jobs
           SET status = 'pending',
-              next_attempt_at = NOW(),
+              payload = COALESCE($2::text::jsonb, payload),
+              next_attempt_at = COALESCE($3::timestamptz, NOW()),
               started_at = NULL,
               finished_at = NULL,
               retry_count = 0,
               stall_count = 0,
               deferred_count = 0,
               last_error = NULL,
-              progress = CASE WHEN kind = '${INGEST_CAPTURE_JOB_KIND}' 
+              progress = CASE WHEN kind = '${INGEST_CAPTURE_JOB_KIND}'
                 THEN jsonb_build_object('accepted_at', NOW())
+                WHEN kind = '${CODE_SWEEP_JOB_KIND}' THEN NULL
                 ELSE progress END,
               updated_at = NOW()
-        WHERE id = $1 AND status IN ('failed', 'cancelled') ${kindClause}
+        WHERE id = $1 AND status IN ('failed', 'cancelled'${succeeded ? ", 'succeeded'" : ""}) ${kindClause}
         RETURNING ${SELECT_COLS}`,
       params,
     );

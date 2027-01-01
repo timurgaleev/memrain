@@ -24,24 +24,28 @@ export type CurationBoostMap = Record<string, number>;
  * only, install-specific names stay out for privacy). Curated originals
  * outrank entity pages outrank bulk feeds; archived + machine-extracted
  * content is demoted, never hidden. Fallback (no prefix match) is 1.0.
+ *
+ * Above and just below 1.0 the weights are small on purpose: a folder settles a
+ * near tie between equally good hits and never lifts a poor one over a better
+ * hit from a plainer folder. Only what is kept as noise is pushed down hard.
  */
 export const DEFAULT_CURATION_BOOST: CurationBoostMap = {
   // Curated, opinionated, high-signal.
-  "originals/": 1.5,
-  "writing/": 1.4,
+  "originals/": 1.1,
+  "writing/": 1.08,
   // Reusable knowledge frameworks.
-  "concepts/": 1.3,
+  "concepts/": 1.06,
   // Entity pages.
-  "people/": 1.2,
-  "companies/": 1.2,
-  "deals/": 1.2,
+  "people/": 1.04,
+  "companies/": 1.04,
+  "deals/": 1.04,
   // Notes from real meetings.
-  "meetings/": 1.1,
+  "meetings/": 1.02,
   // Ingested third-party content.
-  "media/articles/": 1.1,
-  "media/repos/": 1.1,
+  "media/articles/": 1.02,
+  "media/repos/": 1.02,
   // Bulk / noisy.
-  "daily/": 0.8,
+  "daily/": 0.95,
   "media/x/": 0.7,
   // Chat transcripts — massive, noisy, swamp keyword queries.
   "chat/": 0.5,

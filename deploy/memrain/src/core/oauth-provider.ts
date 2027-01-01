@@ -25,7 +25,7 @@ import type { Engine } from "./engine/interface.ts";
 import { recordAuthEvent } from "./admin-passkey-store.ts";
 import { effectiveReadSourceIds, type PrincipalRef } from "./auth-info.ts";
 import { isTrustTier, trustRank, type TrustTier } from "./trust-tier.ts";
-import { isToolSurface, type ToolSurface } from "../mcp/surface.ts";
+import { isToolList, isToolSurface, newToolList, type ToolList, type ToolSurface } from "../mcp/surface.ts";
 import { memberAccess, memberRequired, throughMember, writeMemberAudit } from "./members.ts";
 import { ACCESS_STATE_COLUMN, collectionReads, parseAccessState, unboundWarningDue, withCollectionReads } from "./collection-access.ts";
 import { AccessModelError, assertLegacyListsWritable, legacyListsFrozen } from "./collection-holders.ts";
@@ -437,6 +437,8 @@ export interface AuthInfo {
   principal?: PrincipalRef;
   /** A narrowed tool menu from the row's tool_surface; absent = full. */
   toolSurface?: "starter" | "verbs" | "lookup";
+  /** Which tools the app is shown first, from the row's tool_list; absent = every core tool. */
+  toolList?: ToolList;
   /** The least trusted tier the credential may read (min_trust); absent = no floor. */
   minTrust?: TrustTier;
   /** The enabled member the credential is bound to. */
@@ -484,6 +486,11 @@ function narrowedSurface(raw: unknown): { toolSurface?: "starter" | "verbs" | "l
   if (raw === undefined || raw === null || raw === "full") return {};
   if (raw === "starter" || raw === "verbs" || raw === "lookup") return { toolSurface: raw };
   throw new InvalidTokenError("Corrupt tool_surface on credential row");
+}
+
+/** A row's tool_list as AuthInfo carries it. It decides only what is shown, so an unknown value is the standard list. */
+function startList(raw: unknown): { toolList?: ToolList } {
+  return isToolList(raw) && raw !== "standard" ? { toolList: raw } : {};
 }
 
 // ---------------------------------------------------------------------------
@@ -612,6 +619,8 @@ export interface GrantSnapshot {
  */
 export interface ClientGrantSnapshot extends GrantSnapshot {
   tool_surface: ToolSurface;
+  /** Which tools the app is shown first. It refuses nothing. */
+  tool_list: ToolList;
   /** USD per day; null when uncapped. */
   budget_usd_per_day: number | null;
   /** The least trusted tier the client may read; null for no floor. */
@@ -640,6 +649,8 @@ export interface GrantChange {
   refreshTtlSeconds?: number | null;
   /** Narrows the tools the client is shown and may call. */
   toolSurface?: ToolSurface;
+  /** Changes which tools it is shown first; what it may call stays. */
+  toolList?: ToolList;
   budgetUsdPerDay?: number | null;
   minTrust?: TrustTier | null;
 }
@@ -801,6 +812,7 @@ const GRANT_FIELDS: (keyof ClientGrantSnapshot)[] = [
   "tenant_mode",
   "scopes",
   "tool_surface",
+  "tool_list",
   "budget_usd_per_day",
   "min_trust",
 ];
@@ -830,12 +842,14 @@ export function grantSnapshot(row: {
 
 export function clientGrantSnapshot(row: Parameters<typeof grantSnapshot>[0] & {
   tool_surface: unknown;
+  tool_list: unknown;
   budget_usd_per_day: unknown;
   min_trust: unknown;
 }): ClientGrantSnapshot {
   return {
     ...grantSnapshot(row),
     tool_surface: isToolSurface(row.tool_surface) ? row.tool_surface : "full",
+    tool_list: isToolList(row.tool_list) ? row.tool_list : "standard",
     budget_usd_per_day: row.budget_usd_per_day == null ? null : Number(row.budget_usd_per_day),
     min_trust: isTrustTier(row.min_trust) ? row.min_trust : null,
   };
@@ -1221,9 +1235,11 @@ export interface VerifierColumns {
   access: boolean;
   /** access_tokens.expires_at (migration 242): a worker token's expiry. */
   expiry: boolean;
+  /** tool_list (migration 292): which tools the app is shown first. */
+  list: boolean;
 }
 
-const ALL_VERIFIER_COLUMNS: VerifierColumns = { members: true, surface: true, floor: true, access: true, expiry: true };
+const ALL_VERIFIER_COLUMNS: VerifierColumns = { members: true, surface: true, floor: true, access: true, expiry: true, list: true };
 
 /** The PAT columns the verifier reads. */
 export function patSelect(cols: VerifierColumns): string {
@@ -1232,7 +1248,8 @@ export function patSelect(cols: VerifierColumns): string {
     (cols.surface ? ", tool_surface" : "") +
     (cols.floor ? ", min_trust" : "") +
     (cols.access ? `, ${ACCESS_STATE_COLUMN}` : "") +
-    (cols.expiry ? ", expires_at" : "");
+    (cols.expiry ? ", expires_at" : "") +
+    (cols.list ? ", tool_list" : "");
 }
 
 export function oauthGrantSelect(cols: VerifierColumns = ALL_VERIFIER_COLUMNS): string {
@@ -1252,7 +1269,8 @@ export function oauthGrantSelect(cols: VerifierColumns = ALL_VERIFIER_COLUMNS): 
               CASE WHEN t.grant_bound THEN e.member_id END AS grant_member_id,
               c.member_id AS client_member_id` : ""}${cols.surface ? `,
               c.tool_surface` : ""}${cols.floor ? `,
-              c.min_trust` : ""}${cols.access ? `,
+              c.min_trust` : ""}${cols.list ? `,
+              c.tool_list` : ""}${cols.access ? `,
               ${ACCESS_STATE_COLUMN}` : ""}
        FROM oauth_tokens t
        LEFT JOIN oauth_clients c ON c.client_id = t.client_id
@@ -1336,6 +1354,7 @@ export function oauthGrantFromRow(
     allowedSources,
     ...(boundSlugPrefixes ? { boundSlugPrefixes } : {}),
     ...narrowedSurface(row.tool_surface),
+    ...startList(row.tool_list),
     ...readFloor(row.min_trust),
     // A person enrolled on a shared connector spends under their own
     // enrollment, capped by it, else by the connector's cap on their own.
@@ -1401,6 +1420,7 @@ export function legacyGrantFromRow(row: Record<string, unknown>): PrincipalGrant
     allowedSources,
     ...(takesHolders && takesHolders.length > 0 ? { takesHolders } : {}),
     ...narrowedSurface(row.tool_surface),
+    ...startList(row.tool_list),
     ...readFloor(row.min_trust),
     budgetUsdPerDay: toCapUsd(row.budget_usd_per_day),
   };
@@ -1580,8 +1600,8 @@ export class OAuthProvider {
       `INSERT INTO oauth_clients
          (client_id, client_secret_hash, client_name, redirect_uris,
           grant_types, scope, token_endpoint_auth_method,
-          client_id_issued_at, source_id, federated_read)
-       VALUES ($1, $2, $3, $4::text[], $5::text[], $6, $7, $8, $9, $10::text[])`,
+          client_id_issued_at, source_id, federated_read, tool_list)
+       VALUES ($1, $2, $3, $4::text[], $5::text[], $6, $7, $8, $9, $10::text[], $11)`,
       [
         clientId,
         secretHash,
@@ -1593,6 +1613,7 @@ export class OAuthProvider {
         now,
         "default",
         ["default"],
+        newToolList(clientName, (client.redirect_uris || []).map(String)),
       ],
     );
 
@@ -1655,9 +1676,9 @@ export class OAuthProvider {
          (client_id, client_secret_hash, client_name, redirect_uris,
           grant_types, scope, token_endpoint_auth_method,
           client_id_issued_at, source_id, federated_read, bound_slug_prefixes,
-          tenant_mode, access_ttl_seconds, refresh_ttl_seconds)
+          tenant_mode, access_ttl_seconds, refresh_ttl_seconds, tool_list)
        VALUES ($1, $2, $3, $4::text[], $5::text[], $6, $7, $8, $9, $10::text[],
-               $11::text[], $12, $13, $14)`,
+               $11::text[], $12, $13, $14, $15)`,
       [
         clientId,
         secretHash,
@@ -1675,6 +1696,7 @@ export class OAuthProvider {
         tenantMode,
         ttls.accessTtlSeconds ?? null,
         ttls.refreshTtlSeconds ?? null,
+        newToolList(name, redirectUris),
       ],
     );
 
@@ -1741,12 +1763,13 @@ export class OAuthProvider {
       client_secret_hash: string | null;
       scope: string | null;
       tool_surface: string | null;
+      tool_list: string | null;
       budget_usd_per_day: unknown;
       min_trust: string | null;
     }>(
       `SELECT source_id, federated_read, bound_slug_prefixes, tenant_mode, grant_revision, grant_types,
               access_ttl_seconds, refresh_ttl_seconds, client_secret_hash, scope,
-              tool_surface, budget_usd_per_day, min_trust
+              tool_surface, tool_list, budget_usd_per_day, min_trust
          FROM oauth_clients
         WHERE client_id = $1 AND deleted_at IS NULL
         FOR UPDATE`,
@@ -1805,6 +1828,7 @@ export class OAuthProvider {
       tenant_mode: change.tenantMode ?? row.tenant_mode,
       scope: scope ?? row.scope,
       tool_surface: change.toolSurface ?? row.tool_surface,
+      tool_list: change.toolList ?? row.tool_list,
       budget_usd_per_day: change.budgetUsdPerDay === undefined ? row.budget_usd_per_day : change.budgetUsdPerDay,
       min_trust: change.minTrust === undefined ? row.min_trust : change.minTrust,
     });
@@ -1858,6 +1882,7 @@ export class OAuthProvider {
                 tool_surface = COALESCE($16::text, tool_surface),
                 budget_usd_per_day = CASE WHEN $17::boolean THEN $18::numeric ELSE budget_usd_per_day END,
                 min_trust = CASE WHEN $19::boolean THEN $20::text ELSE min_trust END,
+                tool_list = COALESCE($21::text, tool_list),
                 grant_revision = grant_revision + 1
           WHERE client_id = $1 AND deleted_at IS NULL
           RETURNING grant_revision
@@ -1886,6 +1911,7 @@ export class OAuthProvider {
         change.budgetUsdPerDay ?? null,
         change.minTrust !== undefined,
         change.minTrust ?? null,
+        change.toolList ?? null,
       ],
     );
     const revision = applied.rows[0]?.revision;
@@ -2004,6 +2030,9 @@ export class OAuthProvider {
     if (change.toolSurface !== undefined && !isToolSurface(change.toolSurface)) {
       reasons.push({ code: "invalid_surface", detail: "tool surface must be full, starter or verbs" });
     }
+    if (change.toolList !== undefined && !isToolList(change.toolList)) {
+      reasons.push({ code: "invalid_surface", detail: "tool list must be standard, everyday or short" });
+    }
     const budget = change.budgetUsdPerDay;
     if (budget !== undefined && budget !== null && (!Number.isFinite(budget) || budget < 0 || budget > 99_999_999.99)) {
       reasons.push({ code: "invalid_budget", detail: "daily budget must be a non-negative USD amount that fits NUMERIC(10,2), or null" });
@@ -2105,11 +2134,12 @@ export class OAuthProvider {
         tenant_mode: unknown;
         scope: unknown;
         tool_surface: unknown;
+        tool_list: unknown;
         budget_usd_per_day: unknown;
         min_trust: unknown;
       }>(
         // scope: operator-only an operator grant write locks one client row by id
-        `SELECT source_id, federated_read, bound_slug_prefixes, tenant_mode, scope, tool_surface,
+        `SELECT source_id, federated_read, bound_slug_prefixes, tenant_mode, scope, tool_surface, tool_list,
                 budget_usd_per_day, min_trust, token_ttl, profile, profile_catalog_version, client_name
            FROM oauth_clients
           WHERE client_id = $1 AND deleted_at IS NULL
@@ -3050,10 +3080,11 @@ export class OAuthProvider {
         scope: string | null;
         budget_usd_per_day: unknown;
         tool_surface: string | null;
+        tool_list: string | null;
         min_trust: string | null;
       }>(
         `SELECT source_id, federated_read, bound_slug_prefixes, tenant_mode, scope, budget_usd_per_day,
-                tool_surface, min_trust
+                tool_surface, tool_list, min_trust
            FROM oauth_clients
           WHERE client_id = $1 AND deleted_at IS NULL
           FOR UPDATE`,
@@ -3679,6 +3710,7 @@ export class OAuthProvider {
         else if (cols.floor && isUndefinedColumnError(err, "min_trust")) cols = { ...cols, floor: false };
         else if (cols.access && isUndefinedRelation(err, "access_state")) cols = { ...cols, access: false };
         else if (cols.expiry && isUndefinedColumnError(err, "expires_at")) cols = { ...cols, expiry: false };
+        else if (cols.list && isUndefinedColumnError(err, "tool_list")) cols = { ...cols, list: false };
         else throw err;
       }
     }

@@ -2,7 +2,8 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import { getPage, putPage } from "../src/core/pages.ts";
 import { carryForwardFences, OUTSIDE_NEUTRALIZED } from "../src/core/fence-carry.ts";
-import { renderFactsFence } from "../src/core/facts-fence.ts";
+import { parseFactsFence, renderFactsFence } from "../src/core/facts-fence.ts";
+import { splitOwnText } from "../src/core/own-text.ts";
 import { upsertTakeRow } from "../src/core/synthesis/takes-fence.ts";
 import { reconcileFactsForPage } from "../src/core/facts-reconcile.ts";
 import { ingestSessions } from "../src/core/transcripts/ingest.ts";
@@ -67,16 +68,26 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(await snapshot()).toEqual(before);
   });
 
-  it.each(["unbalanced", "foreign", "malformed"])("does not treat %s marker edits as proven brain fences", async (kind) => {
+  it.each(["unbalanced", "malformed"])("does not treat %s marker edits as proven brain fences", async (kind) => {
     const s = session(`unsafe-${kind}`);
     const slug = `transcripts/chatgpt/unsafe-${kind}-p1`;
     await ingestSessions(db.storage, [s], { deferMirror: true });
     const old = (await getPage(db.storage, slug))!;
     const invalid = kind === "unbalanced" ? fence.replace(/<!--- memrain:facts:end -->/, "")
-      : kind === "foreign" ? fence.replaceAll("memrain:", "foreign:")
       : fence.replace("| 1 |", "not a table | 1 |");
     await putPage(db.storage, { slug, markdown_body: `${old.markdown_body}\n## Facts\n\n${invalid}\n`, compiled_truth: old.compiled_truth });
     expect((await getPage(db.storage, slug))!.compiled_truth[OUTSIDE_NEUTRALIZED]).toBeUndefined();
+  });
+
+  it("takes a table with foreign markers for somebody's note, not for a fence", async () => {
+    const slug = "transcripts/chatgpt/foreign-p1";
+    await ingestSessions(db.storage, [session("foreign")], { deferMirror: true });
+    const old = (await getPage(db.storage, slug))!;
+    await putPage(db.storage, { slug, markdown_body: `${old.markdown_body}\n${fence.replaceAll("memrain:", "foreign:")}\n`, compiled_truth: old.compiled_truth });
+    const page = (await getPage(db.storage, slug))!;
+    expect(parseFactsFence(page.markdown_body)).toEqual([]);
+    expect(splitOwnText(page.markdown_body).rest.trimEnd()).toBe(old.markdown_body.trimEnd());
+    expect(splitOwnText(page.markdown_body).notes).toContain("foreign:facts:begin");
   });
 });
 

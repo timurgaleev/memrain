@@ -27,13 +27,14 @@ import { Queue } from "../src/core/jobs/queue.ts";
 import { OAuthProvider } from "../src/core/oauth-provider.ts";
 import { pageSourcePath } from "../src/core/page-index.ts";
 import { applyVersionPrune, planVersionPrune } from "../src/core/page-version-prune.ts";
+import { splitOwnText, withoutOwnText } from "../src/core/own-text.ts";
 import { appendPage, deletePage, getPageExact, putPage, renamePage, restorePage, revertPage, type PageRow } from "../src/core/pages.ts";
 import { handleIngestRoute, INGEST_CAPTURE_JOB_KIND, registerIngestCaptureHandler } from "../src/http/ingest.ts";
 import { dispatchTool } from "../src/mcp/dispatch.ts";
 
 const FILES = ["same", "touched", "longer", "changed", "moved", "removed", "grown"] as const;
 type FileState = typeof FILES[number];
-type PageState = "untouched" | "table" | "restored" | "edited" | "deleted" | "renamed";
+type PageState = "untouched" | "table" | "restored" | "edited" | "noted" | "deleted" | "renamed";
 type Start = "released-cut" | "released-whole" | "cut" | "whole";
 type Way = "sync" | "push";
 
@@ -48,6 +49,7 @@ type Way = "sync" | "push";
  * refused  a person moved the page: it is left there, and the file is reported
  * left     the file is reported as gone, its page is as it was
  *
+ * edited: somebody put words in place of the file's; noted: they wrote below its text, which every import carries along.
  * grown: the file got more text behind the first part. A whole page has no such part; for it the file changed.
  */
 const TABLE: Record<Way, Record<Start, string>> = {
@@ -72,6 +74,7 @@ const TABLE: Record<Way, Record<Start, string>> = {
       restored                 stays   stays   whole   new      here    trash   stays
       table                    stays   stays   whole   new      here    trash   stays
       edited                   stays   stays   held    held     here    trash   stays
+      noted                    stays   stays   whole   new      here    trash   stays
       deleted                  trash   trash   trash   new      second  trash   new
       renamed                  stays   stays   stays   refused  second  stays   refused`,
     "whole": `
@@ -79,6 +82,7 @@ const TABLE: Record<Way, Record<Start, string>> = {
       restored                 stays   stays   stays   new      here    trash
       table                    stays   stays   stays   new      here    trash
       edited                   stays   stays   stays   new      here    trash
+      noted                    stays   stays   stays   new      here    trash
       deleted                  trash   trash   trash   new      second  trash
       renamed                  stays   stays   stays   refused  second  stays`,
   },
@@ -102,6 +106,7 @@ const TABLE: Record<Way, Record<Start, string>> = {
       restored                 stays   stays   whole   new      second  left    stays
       table                    stays   stays   whole   new      second  left    stays
       edited                   stays   stays   held    held     second  left    stays
+      noted                    stays   stays   whole   new      second  left    stays
       deleted                  trash   trash   trash   new      second  left    new
       renamed                  stays   stays   stays   refused  second  left    refused`,
     "whole": `
@@ -109,6 +114,7 @@ const TABLE: Record<Way, Record<Start, string>> = {
       restored                 stays   stays   stays   new      second  left
       table                    stays   stays   stays   new      second  left
       edited                   stays   stays   stays   new      second  left
+      noted                    stays   stays   stays   new      second  left
       deleted                  trash   trash   trash   new      second  left
       renamed                  stays   stays   stays   refused  second  left`,
   },
@@ -118,6 +124,7 @@ const TEXT = `${"abc def ".repeat(24)}tail`;
 const PART = TEXT.slice(0, 40);
 const CHANGED = "The file says this now.";
 const EDIT = "My handwritten correction";
+const NOTE = "My own note";
 const WRITTEN = new Date("2026-12-30T10:00:00.000Z");
 const CAP = "MEMRAIN_FILE_EXTRACT_MAX_CHARS"; const MIRROR = "MEMRAIN_PAGE_MIRROR_SYNC";
 const before = { [CAP]: process.env[CAP], [MIRROR]: process.env[MIRROR] };
@@ -185,7 +192,7 @@ for (const engine of storageEngines(process.env["MEMRAIN_TEST_POSTGRES_URL"])) d
       const r = await pushFolder({
         root, sourceId: id, statePath, token, endpoint: "http://test/ingest", rules: { include: [], exclude: [] },
         fetchFn: (async (url: string, init: RequestInit) => {
-          const res = await handleIngestRoute(new Request(url, init), { storage: db.storage, authInfo, allowRequest: () => true, clientIp: "127.0.0.1" });
+          const res = await handleIngestRoute(new Request(url, init), { storage: db.storage, authInfo, allowRequest: () => true });
           if (init.body !== "") sent.push(String(init.body));
           if (res.status === 202) accepted.push(((await res.clone().json()) as { job_id: string }).job_id);
           return res;
@@ -215,12 +222,18 @@ for (const engine of storageEngines(process.env["MEMRAIN_TEST_POSTGRES_URL"])) d
     write("other.txt", "another file");
     return { id, root, slug, write, run, work, sent: () => sent, during: (fn: typeof meanwhile) => { meanwhile = fn; } };
   }
+  /** Words of a person in place of the file's. */
+  const correct = async (t: { slug: string; id: string }, to = EDIT) => {
+    const p = (await page(t.slug))!;
+    await putPage(db.storage, { slug: t.slug, type: p.type, title: p.title!, compiled_truth: p.compiled_truth, markdown_body: p.markdown_body.replace("abc def", to), source_id: t.id, written_by: "owner" });
+  };
   /** What is wrong with one cell of the table; nothing when it is as it should be. */
   async function cell(way: Way, start: Start, state: PageState, file: FileState, want: string): Promise<string[]> {
     const t = await begin(way, start, state === "table");
     const e = db.storage.engine(); const cut = start.endsWith("cut"); const away = `notes/${t.id}`; const next = `folders/${t.id}/memo-2-txt`;
     const by = "owner";
-    if (state === "edited") await appendPage(db.storage, { slug: t.slug, content: EDIT, source_id: t.id, written_by: by });
+    if (state === "edited") await correct(t);
+    if (state === "noted") await appendPage(db.storage, { slug: t.slug, content: NOTE, source_id: t.id, written_by: by });
     if (state === "deleted" || state === "restored") await deletePage(db.storage, t.slug, by, t.id);
     if (state === "restored") await restorePage(db.storage, t.slug, by, t.id);
     if (state === "renamed") expect((await renamePage(db.storage, t.slug, away, { source_id: t.id, written_by: by })).renamed).toBe(true);
@@ -259,12 +272,13 @@ for (const engine of storageEngines(process.env["MEMRAIN_TEST_POSTGRES_URL"])) d
 
     const now = await page(home); const spent = await cost();
     const free = () => must(JSON.stringify(spent) === JSON.stringify(paid), `${JSON.stringify(paid)} became ${JSON.stringify(spent)}`);
-    const text = (p: PageRow | null) => p === null ? null : (outsideTables(p.markdown_body) ?? p.markdown_body).replace(/^> Source file: [^\n]+\n\n/, "").trim();
+    const text = (p: PageRow | null) => p === null ? null : (outsideTables(withoutOwnText(p.markdown_body)) ?? p.markdown_body).replace(/^> Source file: [^\n]+\n\n/, "").trim();
     const same = JSON.stringify([was?.markdown_body, was?.title, was?.compiled_truth]) === JSON.stringify([now?.markdown_body, now?.title, now?.compiled_truth]);
     const holds = (p: PageRow | null, body: string, truncated: boolean | undefined) => {
       must(text(p) === body.trim(), `the page holds ${JSON.stringify(text(p))}`);
       must(p?.compiled_truth.truncated === truncated, `the page says truncated: ${p?.compiled_truth.truncated}`);
       if (state === "table" && want !== "second") must(p?.markdown_body.includes("An added note") === true, "Memrain's table is gone");
+      if (state === "noted" && want !== "second") must(splitOwnText(p?.markdown_body ?? "").notes === NOTE, "the note is gone");
     };
     const quiet = () => must(failures.length === 0, `reported: ${failures[0]?.reason}`);
     const noted = `${PART}\n\n${CUT_NOTE}`;
@@ -297,7 +311,7 @@ for (const engine of storageEngines(process.env["MEMRAIN_TEST_POSTGRES_URL"])) d
         // With another text it would be read for facts again.
         must(there?.markdown_body === was!.markdown_body, `the text became ${there?.markdown_body}`);
         must(there?.title === "memo-2.txt" && there.compiled_truth.truncated === (start === "released-cut" ? undefined : cut), `the page says ${JSON.stringify([there?.title, there?.compiled_truth])}`);
-        must(spent.versions - paid.versions === 2 && spent.embedded - paid.embedded <= 1, `the move cost ${JSON.stringify([paid, spent])}`);
+        must(spent.versions - paid.versions === 2 && spent.embedded - paid.embedded <= (state === "noted" ? 2 : 1), `the move cost ${JSON.stringify([paid, spent])}`);
         must(now === null, "the old page is still there");
       }
       if (way === "sync") {
@@ -328,7 +342,7 @@ for (const engine of storageEngines(process.env["MEMRAIN_TEST_POSTGRES_URL"])) d
           wrong.push(...await cell(way, start, state as PageState, FILES[i]!, want));
         }
       }
-      expect(cells).toBe(start.endsWith("cut") ? 42 : 36);
+      expect(cells).toBe((start.endsWith("cut") ? 7 : 6) * (start.startsWith("released") ? 6 : 7));
       expect(wrong).toEqual([]);
     }, 240_000);
   }
@@ -337,7 +351,7 @@ for (const engine of storageEngines(process.env["MEMRAIN_TEST_POSTGRES_URL"])) d
   // the import is held for good, because that version lost the mark of a safe text when it added the table.
   it("takes the file again after an edited page with a table was deleted", async () => {
     const t = await begin("sync", "released-cut", true);
-    await appendPage(db.storage, { slug: t.slug, content: EDIT, source_id: t.id, written_by: "owner" });
+    await correct(t);
     chars(400);
     expect((await t.run()).failures).toMatchObject([{ path: "memo.txt", code: "page_edited" }]);
     await deletePage(db.storage, t.slug, "owner", t.id);
@@ -352,7 +366,7 @@ for (const engine of storageEngines(process.env["MEMRAIN_TEST_POSTGRES_URL"])) d
   // fails_when=what is left of the history is not taken as a sign of the edit, and the file is written over it.
   for (const start of ["released-cut", "cut"] as const) it(`keeps an edit behind a restore, a note, a move and a prune (${start})`, async () => {
     const t = await begin("sync", start); const e = db.storage.engine();
-    for (const c of ["one", "two"]) await appendPage(db.storage, { slug: t.slug, content: `${EDIT} ${c}`, source_id: t.id, written_by: "owner" });
+    for (const c of ["one", "two"]) await correct(t, `${EDIT} ${c}`);
     await deletePage(db.storage, t.slug, "owner", t.id);
     await restorePage(db.storage, t.slug, "owner", t.id);
     await addTake(t.slug, 5);
@@ -371,7 +385,7 @@ for (const engine of storageEngines(process.env["MEMRAIN_TEST_POSTGRES_URL"])) d
   it("does not count an accepted text as stored before its job says so", async () => {
     const t = await begin("push", "cut");
     chars(400);
-    t.during(() => appendPage(db.storage, { slug: t.slug, content: EDIT, source_id: t.id, written_by: "owner" }));
+    t.during(() => correct(t));
     expect((await t.run()).sent.filter((b) => b.includes("`memo"))).toHaveLength(1);
     t.during(null);
     expect(await t.run()).toMatchObject({ sent: [], failures: [{ path: "memo.txt", reason: expect.stringContaining("was changed after") }] });

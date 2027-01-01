@@ -1,12 +1,13 @@
 /**
  * The owner's review lists and decisions for three opt-in synthesis steps.
  * Every answer is one JSON object. The admin's Approvals page has the first
- * and the last list too; standing questions are managed here only.
+ * and the last list too; saved questions are on the page of the overnight feature.
  *
  *   edge-contradictions list [--limit N]   relationships of one page that cannot both hold (review only)
  *   edge-contradictions dismiss <id>       mark one reviewed
- *   standing list                          the owner's standing questions and pins
- *   standing add|remove <question>         a question deep synthesis asks before concept titles
+ *   standing list                          the owner's saved questions and pins
+ *   standing add|remove <question>         a question the night answers on a page of its own
+ *   standing refresh <question>            answer it again in the next night, also when nothing changed
  *   standing pin|unpin <question>          keep (or release) the answer standing on its page
  *   people candidates [--limit N]          people named in the owner's mail or chat, no page yet
  *   people approve|reject <slug>…          approved ones get a private page (MEMRAIN_PEOPLE_SYNTH)
@@ -19,6 +20,7 @@ import {
   addStandingQuestion,
   listStandingQuestions,
   pinStandingAnswer,
+  refreshStandingQuestion,
   removeStandingQuestion,
   StandingQuestionError,
 } from "../core/synthesis/standing-questions.ts";
@@ -42,7 +44,7 @@ export interface OwnerReviewOptions {
 
 const USAGE: Record<OwnerReviewOptions["cmd"], string> = {
   "edge-contradictions": "usage: memrain edge-contradictions list [--limit N] | dismiss <id>",
-  "standing": "usage: memrain standing list | add|remove|pin|unpin <question>",
+  "standing": "usage: memrain standing list | add|remove|refresh|pin|unpin <question>",
   "people": "usage: memrain people candidates [--limit N] | decisions | approve|reject <slug>...",
 };
 
@@ -66,10 +68,15 @@ async function answer(storage: Storage, opts: OwnerReviewOptions): Promise<unkno
       return await addStandingQuestion(e, need());
     case "standing remove":
       return { removed: await removeStandingQuestion(e, need()) };
+    case "standing refresh": {
+      const q = await refreshStandingQuestion(e, need());
+      if (q === null) throw new UsageError(`not a saved question: ${text}`);
+      return q;
+    }
     case "standing pin":
     case "standing unpin": {
       const q = await pinStandingAnswer(e, need(), opts.sub === "pin");
-      if (q === null) throw new UsageError(`not a standing question: ${text}`);
+      if (q === null) throw new UsageError(`not a saved question: ${text}`);
       return q;
     }
     case "people candidates":

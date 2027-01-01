@@ -284,6 +284,72 @@ describe("ontology write + read round-trip", () => {
   });
 });
 
+describe("who a trait is about", () => {
+  const BOUND: AuthInfo = { ...auth(A), boundSlugPrefixes: ["notes/"] } as AuthInfo;
+  beforeAll(async () => {
+    await putPage(storage, { slug: "people/erik-holm", type: "person", title: "Erik Holm", markdown_body: "Works on the harbour project.", source_id: A });
+    await putPage(storage, { slug: "people/secret-b", type: "person", title: "Secretperson Bee", markdown_body: "Another source's person.", source_id: B });
+    await putPage(storage, { slug: "life/diary/2026-07-09", type: "diary", title: "Hidden Diary", markdown_body: "Private.", source_id: A });
+  });
+
+  // Value: protects=one person is one thing; fails_when=a name is stored as typed beside the page; why_new=people/erik-holm
+  // and Erik Holm were two; seam=none
+  it("a name and a page are the same person, for saving and for reading", async () => {
+    const w = payload(await call("ontology_propose", { entity: "Erik Holm", dimension: "role", value: "engineer", visibility: "world" }, auth(A)));
+    expect([w.entity, w.entity_page]).toEqual(["people/erik-holm", undefined]);
+    for (const entity of ["people/erik-holm", "Erik Holm", "erik-holm"]) {
+      const r = payload(await call("ontology_get", { entity }, auth(A)));
+      expect([entity, r.entity, r.ontology.map((x: any) => x.value)]).toEqual([entity, "people/erik-holm", ["engineer"]]);
+    }
+  });
+
+  it("a misspelt name is kept and said, never guessed", async () => {
+    const w = payload(await call("ontology_propose", { entity: "Erik Holmm", dimension: "role", value: "pilot", visibility: "world" }, auth(A)));
+    expect([w.ok, w.entity, w.entity_page]).toEqual([true, "erik-holmm", false]);
+    expect(w.note).toBe("No page has this name. Did you mean people/erik-holm?");
+  });
+
+  it("a page of another source, or a diary, answers as one that is not there", async () => {
+    const answer = (r: any) => JSON.stringify({ ...r, entity: null });
+    const none = answer(payload(await call("ontology_get", { entity: "people/nobody-x" }, auth(A))));
+    for (const entity of ["people/secret-b", "life/diary/2026-07-09"]) {
+      expect(answer(payload(await call("ontology_get", { entity }, auth(A))))).toBe(none);
+    }
+    expect(JSON.stringify(payload(await call("ontology_get", { entity: "Secretperson Bee" }, auth(A))))).not.toContain("secret-b");
+  });
+
+  it("a client bound to some addresses is not led out of them by a name", async () => {
+    await putPage(storage, { slug: "notes/erik", type: "note", title: "x", markdown_body: "x", source_id: A });
+    const w = payload(await call("ontology_propose", { entity: "notes/erik", dimension: "role", value: "x" }, BOUND));
+    expect(w.entity).toBe("notes/erik");
+    expect((await call("ontology_propose", { entity: "Erik Holm", dimension: "role", value: "thief" }, BOUND)).isError).toBe(true);
+  });
+
+  it("takes an end date, refuses one before the start, and an end alone ends the value", async () => {
+    const say = (args: Record<string, unknown>) => call("ontology_propose", { entity: "people/erik-holm", dimension: "employer", value: "Nordwerk", visibility: "world", ...args }, auth(A));
+    expect((await say({ valid_from: "2024-01-01", valid_to: "2020-01-01" })).isError).toBe(true);
+    expect(payload(await say({ valid_from: "2020-01-01" })).action).toBe("inserted");
+    expect(payload(await say({ valid_to: "2024-01-01" })).action).toBe("ended");
+    const at = async (asof?: string) => payload(await call("ontology_get", { entity: "people/erik-holm", ...(asof ? { asof } : {}) }, auth(A)))
+      .ontology.filter((x: any) => x.dimension === "employer").map((x: any) => x.value);
+    expect([await at("2022-01-01"), await at()]).toEqual([["Nordwerk"], []]);
+  });
+
+  it("what was read out of notes is shown apart, as of the day asked, and only to who may read the note", async () => {
+    const note = (fact: string, value: string, from: string, visibility: string, source = A) => storage.engine().query(
+      `INSERT INTO entity_facts (entity_slug, fact, kind, visibility, slot_dimension, slot_value, slot_value_hash, confidence, source_slug, valid_from, source_id)
+       VALUES ('people/erik-holm', $1, 'fact', $5, 'location', $2, $3, 0.8, 'reports/x', $4::date, $6)`, [fact, value, valueHash(value), from, visibility, source]);
+    await note("Erik lives in Aarhus", "Aarhus", "2021-01-01", "world");
+    await note("Erik moved to Bergen", "Bergen", "2025-01-01", "world");
+    await note("Erik hides in Cadiz", "Cadiz", "2026-01-01", "private");
+    await note("Erik seen in Dover", "Dover", "2026-02-01", "world", B);
+    const learned = async (args: Record<string, unknown>, a?: AuthInfo) => (payload(await call("ontology_get", { entity: "people/erik-holm", ...args }, a)).learned_from_notes ?? []).map((x: any) => x.value);
+    expect(await learned({}, auth(A))).toEqual(["Bergen"]);
+    expect(await learned({ asof: "2022-01-01" }, auth(A))).toEqual(["Aarhus"]);
+    expect(await learned({}, auth(B))).toEqual(["Dover"]);
+  });
+});
+
 describe("scope + operator gates", () => {
   it("a read-scoped token calling ontology_propose is insufficient_scope", async () => {
     const r = await call(

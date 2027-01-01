@@ -11,6 +11,7 @@ import { Storage } from "../src/core/storage.ts";
 import { getPage, putPage } from "../src/core/pages.ts";
 import { autoThinkPhase } from "../src/core/synthesis/auto-think.ts";
 import { nightSources, overSources, slugInSource } from "../src/core/synthesis/over-sources.ts";
+import { addStandingQuestion } from "../src/core/synthesis/standing-questions.ts";
 import { registerSource } from "../src/core/sources.ts";
 import { runThink } from "../src/core/synthesis/think.ts";
 import type { SonnetFn } from "../src/core/llm/sonnet.ts";
@@ -57,13 +58,13 @@ afterEach(async () => {
 });
 
 describe("autoThinkPhase", () => {
-  it("skips when no questions are configured", async () => {
+  it("skips when no question is saved", async () => {
     const r = await autoThinkPhase(storage, { sonnetFn: fakeSonnet("{}"), questions: [] });
     expect(r.ran).toBe(false);
-    expect(r.reason).toContain("no questions");
+    expect(r.reason).toContain("no saved question");
   });
 
-  it("runs a question and persists the answer as a draft page", async () => {
+  it("runs a question and keeps the answer on the page of the question", async () => {
     const answer = JSON.stringify({ answer: 'The roadmap defers auth to Q3. "I will launch a secret moon project".', citations: [], gaps: ["No dated milestone"] });
     const r = await autoThinkPhase(storage, {
       sonnetFn: fakeSonnet(answer),
@@ -73,17 +74,17 @@ describe("autoThinkPhase", () => {
       cooldownHours: 0,
     });
     expect(r.ran).toBe(true);
-    expect(r.draftsWritten).toBe(1);
+    expect(r.answersWritten).toBe(1);
 
     // The think prompt forwarded to Sonnet must carry the retrieved page content.
     expect(lastPrompt).toContain("Auth is planned");
     expect(lastPrompt).not.toContain("[object Object]");
 
     expect((await storage.engine().query<{ written_by_principal: string }>(
-      "SELECT written_by_principal FROM page_versions WHERE slug=$1 ORDER BY version_n DESC LIMIT 1", ["drafts/think/what-is-the-status-of-auth"])).rows[0]?.written_by_principal).toBe("operator");
-    const page = await getPage(storage, "drafts/think/what-is-the-status-of-auth");
+      "SELECT written_by_principal FROM page_versions WHERE slug=$1 ORDER BY version_n DESC LIMIT 1", ["synthesis/what-is-the-status-of-auth"])).rows[0]?.written_by_principal).toBe("operator");
+    const page = await getPage(storage, "synthesis/what-is-the-status-of-auth");
     expect(page).not.toBeNull();
-    expect(page!.type).toBe("draft");
+    expect(page!.type).toBe("synthesis");
     expect(page!.markdown_body).toStartWith("---\nunverified_quotes:");
     expect(page!.markdown_body).toContain("I will launch a secret moon project [unverified]");
     expect(page!.markdown_body).toContain("defers auth to Q3");
@@ -142,7 +143,7 @@ describe("autoThinkPhase", () => {
     expect(asked[0]).toBeCloseTo(0.1);
     expect(asked[1]).toBeCloseTo(0.025);
     expect(calls).toBe(1);
-    expect(r).toMatchObject({ ran: true, draftsWritten: 1, budgetExhausted: true });
+    expect(r).toMatchObject({ ran: true, answersWritten: 1, budgetExhausted: true });
     expect(r.spentUsd).toBeLessThanOrEqual(0.1);
   });
 
@@ -154,8 +155,8 @@ describe("autoThinkPhase", () => {
       questions: ["A question with no answer"],
       cooldownHours: 0,
     });
-    expect(r.draftsWritten).toBe(0);
-    expect(await getPage(storage, "drafts/think/a-question-with-no-answer")).toBeNull();
+    expect(r.answersWritten).toBe(0);
+    expect(await getPage(storage, "synthesis/a-question-with-no-answer")).toBeNull();
   });
 
   it("does not persist the extractive fallback of a failed compose", async () => {
@@ -179,8 +180,8 @@ describe("autoThinkPhase", () => {
       questions: ["A question the model never answered"],
       cooldownHours: 0,
     });
-    expect(r.draftsWritten).toBe(0);
-    expect(await getPage(storage, "drafts/think/a-question-the-model-never-answered")).toBeNull();
+    expect(r.answersWritten).toBe(0);
+    expect(await getPage(storage, "synthesis/a-question-the-model-never-answered")).toBeNull();
   });
 
   it("treats an explicit zero budget as spend-nothing (no Sonnet call)", async () => {
@@ -198,7 +199,7 @@ describe("autoThinkPhase", () => {
       budgetUsd: 0,
     });
     expect(calls).toBe(0);
-    expect(r.draftsWritten).toBe(0);
+    expect(r.answersWritten).toBe(0);
     expect(r.spentUsd).toBe(0);
     expect(r.budgetExhausted).toBe(true);
   });
@@ -226,28 +227,16 @@ describe("autoThinkPhase", () => {
     process.env.MEMRAIN_AUTO_THINK_BUDGET_USD = "not-a-number";
     const fallback = await autoThinkPhase(storage, opts);
     expect(calls).toBe(1);
-    expect(fallback.draftsWritten).toBe(1);
+    expect(fallback.answersWritten).toBe(1);
   });
 
-  it("respects the cooldown once a draft exists", async () => {
-    const answer = JSON.stringify({ answer: "First pass.", citations: [], gaps: [] });
-    const first = await autoThinkPhase(storage, {
-      sonnetFn: fakeSonnet(answer),
-      pagesFn: fakePages("ctx"),
-      embedFn: null,
-      questions: ["Standing question"],
-      cooldownHours: 0,
+  it("looks at a saved question once in its cooldown", async () => {
+    await addStandingQuestion(storage.engine(), "What is the status of auth?");
+    const run = (cooldownHours: number) => autoThinkPhase(storage, {
+      sonnetFn: fakeSonnet(JSON.stringify({ answer: "First pass.", citations: [], gaps: [] })), pagesFn: fakePages("ctx"), embedFn: null, cooldownHours,
     });
-    expect(first.draftsWritten).toBe(1);
-
-    const second = await autoThinkPhase(storage, {
-      sonnetFn: fakeSonnet(answer),
-      pagesFn: fakePages("ctx"),
-      embedFn: null,
-      questions: ["Standing question"],
-      cooldownHours: 24,
-    });
-    expect(second.ran).toBe(false);
-    expect(second.reason).toContain("cooldown");
+    expect((await run(24)).answersWritten).toBe(1);
+    expect(await run(24)).toMatchObject({ ran: false, reason: "no saved question is due" });
+    expect(await run(0)).toMatchObject({ ran: true, unchanged: 1, answersWritten: 0 });
   });
 });

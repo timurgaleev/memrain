@@ -5,14 +5,39 @@ import { __resetPackStateForTests, loadPack } from "../src/mcp/pack-state.ts";
 
 // The session context cap a listing must stay under; LISTING_BUDGET_BYTES keeps 1,000 B of it free.
 const HARD_CAP = 95000;
-// The core listing leaves room for the packs and for new tools (70% of the cap).
-const CORE_CAP = 66500;
+// What every connected app pays in every conversation.
+const CORE_CAP = 40000;
+// One tool may not take the room of five; query, the heaviest, has 30 parameters.
+const TOOL_CAP = 3000;
+// Words about our own machinery: an agent cannot act on them, and they push out when to use the tool.
+const INTERNAL_WORDS = /Bedrock|Titan|Sonnet|pg_trgm|MEMRAIN_|\bFK\b|thin-client|tenant|\bno LLM|zero LLM|internal-only|internal token|static public|public (?:forbidden|bearer|ingress)/i;
+
+/** Every text an agent reads in a tool definition: the tool's own and each parameter's, nested ones too. */
+function textsOf(schema: unknown, path: string, out: Array<[string, string]>): Array<[string, string]> {
+  if (schema === null || typeof schema !== "object") return out;
+  const s = schema as { description?: unknown; properties?: Record<string, unknown>; items?: unknown };
+  if (typeof s.description === "string") out.push([path, s.description]);
+  for (const [name, sub] of Object.entries(s.properties ?? {})) textsOf(sub, `${path}.${name}`, out);
+  return textsOf(s.items, `${path}[]`, out);
+}
 
 afterEach(() => __resetPackStateForTests());
 
 it("keeps the budget 1,000 B under the session context cap", () => {
   expect(LISTING_BUDGET_BYTES).toBe(HARD_CAP - 1000);
-  for (const tool of TOOL_DEFS) expect(tool.description.length, tool.name).toBeLessThanOrEqual(2000);
+});
+
+// Value: protects=no single tool grows unseen, and its text speaks to the agent; fails_when=a tool passes 3,000 B, a parameter text
+// passes 200 characters, or a text names our machinery; why_new=only the whole list had a limit; seam=none
+it("keeps each tool small and its words free of our machinery", () => {
+  for (const tool of TOOL_DEFS) {
+    expect(Buffer.byteLength(JSON.stringify(tool)), tool.name).toBeLessThanOrEqual(TOOL_CAP);
+    for (const [path, text] of textsOf(tool.inputSchema, tool.name, [])) {
+      expect(text.length, path).toBeLessThanOrEqual(200);
+      expect(text, path).not.toMatch(INTERNAL_WORDS);
+    }
+    expect(tool.description, tool.name).not.toMatch(INTERNAL_WORDS);
+  }
 });
 
 it("measures a listing exactly as tools/list serialises it", () => {
@@ -22,8 +47,8 @@ it("measures a listing exactly as tools/list serialises it", () => {
 });
 
 // Value: protects=the default listing stays small enough for every session; fails_when=a tool joins core or grows;
-// why_new=packs replaced the single full-list cap; no_claim=the 70% line itself is a policy choice.
-it("keeps the core listing within 70% of the cap", () => {
+// why_new=packs replaced the single full-list cap; no_claim=the 40 KB line itself is a policy choice.
+it("keeps the core listing under 40 KB", () => {
   const bytes = listingBytes(CORE_TOOLS);
   console.log(`core listing: ${bytes} B (cap ${CORE_CAP})`);
   expect(bytes).toBeLessThanOrEqual(CORE_CAP);

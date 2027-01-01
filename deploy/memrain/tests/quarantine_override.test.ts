@@ -26,6 +26,9 @@ import {
 } from "../src/core/quarantine.ts";
 import { assessContentSanity } from "../src/core/content-sanity.ts";
 import { deterministicEmbed } from "./det-embed.ts";
+import { junkPatternsOn } from "./helpers/junk-patterns.ts";
+
+junkPatternsOn();
 
 const embedFn = (t: string) => Promise.resolve(deterministicEmbed(t));
 

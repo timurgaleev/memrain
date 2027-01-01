@@ -45,6 +45,11 @@ function session(id: string, n: number, filler = 1500, text?: (i: number) => str
   };
 }
 
+/** The conversation after its person took back everything past the first `n` turns. */
+function rewound(long: TranscriptSession, n: number): TranscriptSession {
+  return { ...long, messages: long.messages.slice(0, n), removed: long.messages.slice(n) };
+}
+
 async function count(storage: Storage, sql: string, params: unknown[] = []): Promise<number> {
   const r = await storage.engine().query<{ n: number }>(sql, params);
   return Number(r.rows[0]!.n);
@@ -136,7 +141,7 @@ describe("ingestSessions", () => {
     expect(chunks.rows).toHaveLength(1);
   });
 
-  it("stops between parts once its signal aborts", async () => {
+  it("stops once its signal aborts: a session it wrote is whole, the next one is not begun", async () => {
     const abort = new AbortController();
     const aborting = async (t: string) => {
       abort.abort(new Error("lost its claim"));
@@ -145,14 +150,16 @@ describe("ingestSessions", () => {
     await expect(
       ingestSessions(storage, [session("cut", 60)], { sourceId: "default", embedFn: aborting, signal: abort.signal }),
     ).rejects.toThrow("lost its claim");
-    expect(await liveParts(storage, "transcripts/chatgpt/cut")).toHaveLength(1);
+    const parts = prepareSession(session("cut", 60)).parts;
+    expect(await liveParts(storage, "transcripts/chatgpt/cut")).toHaveLength(parts.length);
+    expect(await chunkCount(storage, parts[1]!.slug, "default")).toBe(0);
     await expect(
       ingestSessions(storage, [session("never", 60)], { sourceId: "default", embedFn, signal: abort.signal }),
     ).rejects.toThrow("lost its claim");
     expect(await liveParts(storage, "transcripts/chatgpt/never")).toHaveLength(0);
   });
 
-  it("soft-deletes the parts a shrunken session no longer has, only in its own source", async () => {
+  it("soft-deletes the parts a rewound session no longer has, only in its own source", async () => {
     const long = session("shrink", 80);
     const first = await ingestSessions(storage, [long], { sourceId: "default", embedFn });
     expect(first.parts_written).toBeGreaterThanOrEqual(3);
@@ -165,8 +172,7 @@ describe("ingestSessions", () => {
       source_id: "other",
     });
 
-    const short = { ...long, messages: long.messages.slice(0, 4) };
-    const r = await ingestSessions(storage, [short], { sourceId: "default", embedFn });
+    const r = await ingestSessions(storage, [rewound(long, 4)], { sourceId: "default", embedFn });
     expect(r.parts_deleted).toBe(first.parts_written - 1);
     expect(await liveParts(storage, "transcripts/chatgpt/shrink")).toEqual([
       "transcripts/chatgpt/shrink-p1",
@@ -316,19 +322,19 @@ describe("ingestSessions", () => {
     expect(await liveParts(storage, "transcripts/chatgpt/next")).toEqual(["transcripts/chatgpt/next-p1"]);
   });
 
-  it("audits the redactions of a session that only partly landed", async () => {
+  it("writes nothing of a session when one of its parts was merged away", async () => {
     await ingestSessions(storage, [session("partial", 20)], { sourceId: "default", embedFn });
     await putPage(storage, { slug: "notes/canon", type: "note", markdown_body: "canonical", source_id: "default" });
     expect((await mergePage(storage, "transcripts/chatgpt/partial-p2", "notes/canon")).merged).toBe(true);
 
-    const edited = session("partial", 20, 1500, (i) => `edited ${i} token ${PAT} ${"padding text ".repeat(110)}`);
+    const edited = { ...session("partial", 20, 1500, (i) => `edited ${i} token ${PAT} ${"padding text ".repeat(110)}`), removed: session("partial", 20).messages };
     const r = await ingestSessions(storage, [edited], { sourceId: "default", embedFn });
-    expect(r).toMatchObject({ sessions_failed: 1, parts_written: 1 });
-    expect((await getPage(storage, "transcripts/chatgpt/partial-p1"))!.markdown_body).toContain("[REDACTED:memex-pat:");
+    expect(r).toMatchObject({ sessions_failed: 1, parts_written: 0 });
+    expect((await getPage(storage, "transcripts/chatgpt/partial-p1"))!.markdown_body).toBe(prepareSession(session("partial", 20)).parts[0]!.body);
     const audit = await storage.engine().query<{ source_ref: string }>(
       `SELECT source_ref FROM ingest_log WHERE source_type = 'secret-redacted'`,
     );
-    expect(audit.rows.map((row) => row.source_ref)).toEqual(["transcripts/chatgpt/partial"]);
+    expect(audit.rows).toEqual([]);
   });
 
   it("splits a 5 MB session into searchable parts with vector coverage", async () => {
@@ -510,19 +516,14 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const slug = prepareSession(long).parts[1]!.slug;
     await ingestSessions(storage, [long], { embedFn });
     const engine = storage.engine();
-    const [query, transaction] = [engine.query.bind(engine), engine.transaction.bind(engine)];
-    let state: "waiting" | "listed" | "saved" = "waiting";
+    const transaction = engine.transaction.bind(engine);
+    let state: "listed" | "saved" = "listed";
     const save = async () => {
       state = "saved";
       if (when === "before") await deletePage(storage, slug, "person");
       const put = await putPage(storage, { slug, markdown_body: "a new note", written_by: "person" });
       expect(await mirrorPage(storage, { slug, title: null, markdown_body: "a new note", content_hash: put.content_hash, source_id: "default" }, { remote: false, embedFn })).toBe(true);
     };
-    const queries = spyOn(engine, "query").mockImplementation((async (sql: string, params?: unknown[]) => {
-      const rows = await query(sql, params);
-      if (state === "waiting" && sql.includes("slug LIKE $3")) state = "listed";
-      return rows;
-    }) as typeof engine.query);
     const transactions = spyOn(engine, "transaction").mockImplementation((async (fn: Parameters<typeof engine.transaction>[0]) => {
       if (state === "listed" && when === "before") await save();
       const done = await transaction(fn);
@@ -530,10 +531,9 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       return done;
     }) as typeof engine.transaction);
     try {
-      const result = await ingestSessions(storage, [session(id, 2)], { embedFn });
+      const result = await ingestSessions(storage, [rewound(long, 2)], { embedFn });
       expect(result.sessions_failed).toBe(0);
     } finally {
-      queries.mockRestore();
       transactions.mockRestore();
     }
     expect(state as string).toBe("saved");
@@ -559,28 +559,30 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const chunks = await chunkCount(storage, slug, "default");
     expect(chunks).toBeGreaterThan(0);
 
-    // The conversation as it was: an edited part takes its text again, somebody else's page never does.
+    // The conversation as it was: an edited part stays as edited while the log says nothing new, somebody else's page is refused.
     const own = kind === "edited" || kind === "restored";
     if (!own) {
       expect((await ingestSessions(storage, [long], { embedFn })).failed).toEqual([{ id: long.id, code: "permission_denied", reason: expect.stringContaining(`“${slug}”`) }]);
     }
-    const result = await ingestSessions(storage, [session(long.id, 2)], { embedFn });
+    const result = await ingestSessions(storage, [rewound(long, 2)], { embedFn });
     expect(result).toMatchObject({ sessions_failed: 0, parts_left: own ? 1 : 0 });
     expect(result.parts_deleted).toBeGreaterThan(0);
     expect((await getPage(storage, slug))?.markdown_body).toBe(page.markdown_body);
     expect(await chunkCount(storage, slug, "default")).toBe(chunks);
     if (own) {
       expect((await ingestSessions(storage, [long], { embedFn })).sessions_failed).toBe(0);
-      expect((await getPage(storage, slug))?.markdown_body).toContain("words about retrieval");
+      expect((await getPage(storage, slug))?.markdown_body).toBe(page.markdown_body);
     }
   });
 
-  // Value: protects=the newer of two imports of one conversation that run at once; fails_when=the older one goes on writing or cleaning
-  // up; why_new=no test ran two imports of one conversation together. `when`: the older one wrote its first part, or listed what to delete.
-  for (const when of ["writing", "cleaning"] as const) for (const newer of [60, 40, 2]) it(`leaves the text of the import that began last (${when}, ${newer} messages)`, async () => {
+  // Value: protects=the newer of two imports of one conversation that run at once; fails_when=the older one goes on writing, or puts
+  // its own text into search; why_new=no test ran two imports of one conversation together.
+  for (const newer of [60, 40, 2]) it(`leaves the text of the import that began last (${newer} messages)`, async () => {
     const storage = db.storage;
-    const id = `dual-${when}-${newer}`;
-    const revised = session(id, newer, 1500, (i) => `revised ${i} ${"words about retrieval ".repeat(68)}`);
+    const id = `dual-${newer}`;
+    const older = session(id, 50, 1400);
+    const removed = [...session(id, 60).messages, ...older.messages];
+    const revised = { ...session(id, newer, 1500, (i) => `revised ${i} ${"words about retrieval ".repeat(68)}`), removed };
     const wanted = prepareSession(revised).parts;
     await ingestSessions(storage, [session(id, 60)], { embedFn });
     let second: Awaited<ReturnType<typeof ingestSessions>> | null = null;
@@ -590,48 +592,42 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       started = true;
       second = await ingestSessions(storage, [revised], { embedFn });
     };
-    const engine = storage.engine();
-    const query = engine.query.bind(engine);
-    const queries = spyOn(engine, "query").mockImplementation((async (sql: string, params?: unknown[]) => {
-      const rows = await query(sql, params);
-      if (when === "cleaning" && sql.includes("slug LIKE $3")) await overtake();
-      return rows;
-    }) as typeof engine.query);
-    let first: Awaited<ReturnType<typeof ingestSessions>>;
-    try {
-      // The older one is long while it writes, short while it cleans up.
-      first = await ingestSessions(storage, [session(id, when === "writing" ? 50 : 2, 1400)], { embedFn: async (t) => {
-        if (when === "writing") await overtake();
-        return embedFn(t);
-      } });
-    } finally { queries.mockRestore(); }
+    const first = await ingestSessions(storage, [{ ...older, removed }], { embedFn: async (t) => {
+      await overtake();
+      return embedFn(t);
+    } });
     expect(await liveParts(storage, `transcripts/chatgpt/${id}`)).toEqual(wanted.map((p) => p.slug).sort());
     for (const part of wanted) {
       expect((await getPage(storage, part.slug))?.markdown_body).toBe(part.body);
       expect(await chunkCount(storage, part.slug, "default")).toBeGreaterThan(0);
     }
-    expect(second).toMatchObject({ sessions_failed: 0, sessions_older: 0 });
-    expect(first).toMatchObject({ sessions_failed: 0, sessions_older: 1, parts_deleted: 0 });
+    const found = await storage.engine().query<{ n: number }>(
+      `SELECT COUNT(*)::int AS n FROM chunks c JOIN documents d ON d.id = c.document_id WHERE d.source_path LIKE $1 AND c.content NOT LIKE '%revised%'`, [`%transcripts/chatgpt/${id}-p%`]);
+    expect(Number(found.rows[0]!.n)).toBe(0);
+    expect(second).toMatchObject({ sessions_failed: 0 });
+    expect(first).toMatchObject({ sessions_failed: 0, mirror_failures: 0 });
   });
 
   // Value: protects=a conversation from a log that was pushed earlier and runs later; fails_when=only imports that overlap are told apart.
-  it("writes nothing for an import accepted before the one that is saved", async () => {
+  it("takes nothing back for an import accepted before the one that is saved", async () => {
     const storage = db.storage;
     const long = session("late", 60);
     const at = (minute: number) => ({ at: `2026-04-02T08:0${minute}:00Z`, id: "job" });
     await ingestSessions(storage, [long], { embedFn, place: at(2) });
-    expect(await ingestSessions(storage, [session("late", 2)], { embedFn, place: at(1) })).toMatchObject({ sessions_older: 1, parts_written: 0, parts_deleted: 0 });
+    expect(await ingestSessions(storage, [rewound(long, 2)], { embedFn, place: at(1) })).toMatchObject({ parts_written: 0, parts_deleted: 0 });
     expect(await liveParts(storage, "transcripts/chatgpt/late")).toHaveLength(prepareSession(long).parts.length);
-    expect(await ingestSessions(storage, [session("late", 2)], { embedFn, place: at(3) })).toMatchObject({ sessions_older: 0, parts_written: 1 });
+    expect(await ingestSessions(storage, [rewound(long, 2)], { embedFn, place: at(3) })).toMatchObject({ parts_written: 1 });
   });
 
   // Value: protects=an operator's cancel of a pushed log; fails_when=only the abort signal stops it, which comes late.
-  it("writes no part once the check of its job fails", async () => {
+  it("writes no part once the check of its job fails, or when it is stopped halfway", async () => {
     const storage = db.storage;
-    let checks = 0;
-    const beforeWrite = async () => { if (++checks > 1) throw new Error("lost its claim on the job"); };
+    const beforeWrite = async () => { throw new Error("lost its claim on the job"); };
     await expect(ingestSessions(storage, [session("claim", 60)], { embedFn, beforeWrite })).rejects.toThrow("lost its claim");
-    expect(await liveParts(storage, "transcripts/chatgpt/claim")).toHaveLength(1);
+    let checks = 0;
+    const signal = { throwIfAborted: () => { if (++checks > 3) throw new Error("stopped"); } } as AbortSignal;
+    await expect(ingestSessions(storage, [session("claim", 60)], { embedFn, signal })).rejects.toThrow("stopped");
+    expect(await liveParts(storage, "transcripts/chatgpt/claim")).toHaveLength(0);
   });
 
   // Value: protects=the normal clean-up; fails_when=the import's own deletion or return of a part counts as somebody else's write.
@@ -641,7 +637,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const parts = prepareSession(long).parts.length;
     for (let i = 0; i < 3; i++) {
       await ingestSessions(storage, [long], { embedFn });
-      expect(await ingestSessions(storage, [session("again", 2)], { embedFn })).toMatchObject({ parts_deleted: parts - 1, parts_left: 0 });
+      expect(await ingestSessions(storage, [rewound(long, 2)], { embedFn })).toMatchObject({ parts_deleted: parts - 1, parts_left: 0 });
       expect(await liveParts(storage, "transcripts/chatgpt/again")).toHaveLength(1);
     }
   });

@@ -12,7 +12,7 @@
 import { loadConfig } from "../core/config.ts";
 import { Storage } from "../core/storage.ts";
 import { withStorage } from "./with-storage.ts";
-import { manageSkill, type SkillAction } from "../core/skills-store/store.ts";
+import { manageSkill, wholeBrainNames, type SkillAction } from "../core/skills-store/store.ts";
 
 const ACTIONS = ["list", "show", "enable", "rollback", "retire"] as const;
 
@@ -53,10 +53,7 @@ export async function runSkills(positional: readonly string[], opts: { version?:
       else console.log(`${name} v${row.version} (${row.state}${row.shared ? ", shared" : ""}) written by ${row.author}\n\nCheck report:\n${JSON.stringify(row.report, null, 2)}\n\n${row.body}`);
       return 0;
     }
-    // The owner's host checks private names over the whole brain.
-    const knownNames = async () => (await e.query<{ title: string }>(
-      `SELECT DISTINCT title FROM pages WHERE type IN ('person', 'company') AND deleted_at IS NULL AND title IS NOT NULL`)).rows.map((r) => r.title);
-    const out = await manageSkill(e, { principal: "host-cli", member: null, owner: true, knownNames }, {
+    const out = await manageSkill(e, { principal: "host-cli", member: null, owner: true, knownNames: () => wholeBrainNames(e) }, {
       action: sub as SkillAction, name, ...(version !== undefined ? { version } : {}), humanApproved: true,
     });
     console.log(opts.json ? JSON.stringify(out, null, 2) : JSON.stringify(out, null, 2));

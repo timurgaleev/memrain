@@ -34,6 +34,7 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { Storage } from "../core/storage.ts";
 import { loadConfig } from "../core/config.ts";
 import type { EmbedFn } from "../core/indexer.ts";
+import { purgedSlugs } from "../core/purged-items.ts";
 import { putPage, validateSlug } from "../core/pages.ts";
 import { syncAttendanceForPage } from "../core/attendance.ts";
 import { mirrorPage } from "../core/page-index.ts";
@@ -73,7 +74,7 @@ export interface CallPage {
 export interface CallPlanEntry {
   file: string;
   slug: string;
-  /** `deleted`: the file's page was imported and later deleted; it is not imported again. */
+  /** `deleted`: the file's page was imported and later deleted or purged; it is not imported again. */
   status: "new" | "unchanged" | "kept" | "deleted" | "error";
   date_from?: CallPage["date_from"];
   redactions?: number;
@@ -284,9 +285,14 @@ async function planCalls(storage: Storage, dir: string, source: string): Promise
   const taken = new Set((await e.query<{ slug: string }>(
     `SELECT slug FROM pages WHERE left(slug, $2) = $1`, [`${CALL_PREFIX}/`, CALL_PREFIX.length + 1],
   )).rows.map(r => r.slug));
+  const purged = await purgedSlugs(e, source);
   for (const b of built) {
     if (b.entry.status !== "new") continue;
     const base = b.entry.slug;
+    if (purged.has(base)) {
+      b.entry = { ...b.entry, status: "deleted" };
+      continue;
+    }
     let slug = base;
     for (let n = 2; taken.has(slug) && n <= MAX_SUFFIX; n++) slug = `${base}-${n}`;
     if (taken.has(slug)) {
@@ -345,7 +351,7 @@ export async function runCallImport(opts: CallImportOptions): Promise<number> {
       };
       const put = await withSecretDisposition("redact", () => putPage(storage, {
         slug: p.entry.slug, type: CALL_PAGE_TYPE, allowAdHocType: true, title: p.page!.title, markdown_body: p.page!.body,
-        compiled_truth: truth, source_id: opts.source, written_by: WRITTEN_BY, outsideText: true, trust_tier: "external",
+        compiled_truth: truth, source_id: opts.source, written_by: WRITTEN_BY, outsideText: true, keepOwnText: true, trust_tier: "external",
         // Create only: a page that appeared at this slug since the preview stops the run.
         expectedVersion: 0,
       }));

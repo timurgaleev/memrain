@@ -70,5 +70,6 @@ Every user-facing document, one line each. New here? Read
 | Doc | What is in it |
 |---|---|
 | [../CONTRIBUTING.md](../CONTRIBUTING.md) | Local checks and test commands |
+| [WHAT-IT-PROTECTS.md](./WHAT-IT-PROTECTS.md) | What Memrain protects against, and what it does not |
 | [../SECURITY.md](../SECURITY.md) | Reporting a vulnerability |
 | [../PRIVACY.md](../PRIVACY.md) | Privacy notice template for your install |

@@ -23,6 +23,7 @@ import { latestEvalSnapshot } from "../eval-snapshot.ts";
 import { gradeMinAgeDays } from "../synthesis/takes.ts";
 import { VERSION } from "../../version.ts";
 import type { Engine } from "../engine/interface.ts";
+import { countOntologyConflicts } from "../ontology-facts.ts";
 import type { AdvisorCollector, AdvisorFinding } from "./types.ts";
 
 /**
@@ -301,6 +302,9 @@ ${orphanExcl.sql}
   },
 };
 
+/** How many conflicts the advice names. */
+const NAMED_CONFLICTS = 5;
+
 /**
  * Chronicle health — two Life-Chronicle signals, both source-scoped to the
  * caller's read scope (never whole-brain: an entity slug is tenant-owned). With
@@ -337,26 +341,17 @@ export const collectChronicle: AdvisorCollector = {
     const findings: AdvisorFinding[] = [];
 
     try {
-      const r = await ctx.engine.query<{ n: number }>(
-        `SELECT count(*)::int AS n FROM (
-           SELECT entity_slug, dimension
-             FROM entity_facts
-            WHERE dimension IS NOT NULL AND forgotten_at IS NULL AND valid_until IS NULL
-              AND (dim_status IS NULL OR dim_status = 'active')
-              AND confidence >= 0.5 AND source_id = ANY($1::text[])
-            GROUP BY entity_slug, dimension
-           HAVING count(DISTINCT value) >= 2 AND count(DISTINCT source_slug) >= 2
-         ) t`,
-        [scope],
-      );
-      const n = Number(r.rows[0]?.n ?? 0);
+      const { total: n, conflicts: named } = await countOntologyConflicts({ engine: () => ctx.engine }, { sourceIds: scope, minConfidence: 0.5, named: NAMED_CONFLICTS });
       if (n > 0) {
         findings.push({
           id: "ontology_conflicts",
           severity: "medium",
-          title: `${n} entity dimension(s) have conflicting current values from multiple sources.`,
-          detail:
-            "Two or more open observations disagree, so entity context can't resolve to one value. Review the disagreements with the ontology_conflicts op.",
+          title: `${n} ${n === 1 ? "trait of a person or company has" : "traits of people or companies have"} different current values in different sources.`,
+          detail: [
+            ...named.map((c) => `${c.entity_slug}, ${c.dimension}: ${[...new Set(c.values.map((v) => `"${v.value}"`))].join(" or ")}.`),
+            ...(n > named.length ? [`${n - named.length} more.`] : []),
+            "Ask which one is right and save it again with confirmed: the others end.",
+          ].join(" "),
           fix_command: "ontology_conflicts",
           collector: "chronicle",
         });

@@ -1,5 +1,8 @@
 import type { FeedEvent, OfficeSnapshot } from "../admin-types.ts";
-import { ROOM_PHRASE, WORKER_LABEL, roomFor, type RoomId } from "./rooms.ts";
+import { daemonLabel } from "../lib/automation.ts";
+import { tellCallersApart } from "../lib/labels.ts";
+import { workName } from "../lib/work-names.ts";
+import { ROOM_PHRASE, roomFor, type RoomId } from "./rooms.ts";
 
 export type CharacterKind = "client" | "worker";
 
@@ -32,6 +35,8 @@ const JOB_LINGER_MS = 3000;
 export const STALE_JOB_MS = 15 * 60_000;
 const CLIENT_WINDOW_MS = 24 * 60 * 60 * 1000;
 const RECENT_CAP = 20;
+// More figures than this hide each other and slow the picture down.
+const MAX_FIGURES = 24;
 const IGNORED_AGENTS = new Set(["admin-panel"]);
 const NEW_APP_LABEL = "New app";
 // A worker this page has no friendly name for; its internal name never reaches the screen.
@@ -45,8 +50,17 @@ function appLabel(name: string): string {
   return chars.length > MAX_LABEL ? `${chars.slice(0, MAX_LABEL - 1).join("")}…` : name;
 }
 
+type Client = OfficeSnapshot["clients"][number];
+
+/** The name of each app; apps that would read the same also show a part of their id. */
+function clientLabels(clients: readonly Client[]): (c: Client) => string {
+  return tellCallersApart(clients, (c) => c.id, (c) => appLabel(c.display_name));
+}
+
 function workerLabel(name: string): string {
-  return WORKER_LABEL[name] ?? WORKER_FALLBACK_LABEL;
+  if (name === "assistant") return "Assistant";
+  const label = daemonLabel(name);
+  return label === name ? WORKER_FALLBACK_LABEL : label;
 }
 
 export function characterKey(kind: CharacterKind, agent: string): string {
@@ -60,12 +74,9 @@ export function eventKey(e: FeedEvent): string {
 
 export function namesFromSnapshot(s: OfficeSnapshot): Map<string, string> {
   const names = new Map<string, string>();
-  for (const [name, label] of Object.entries(WORKER_LABEL)) names.set(characterKey("worker", name), label);
-  for (const w of s.workers) {
-    const key = characterKey("worker", w.name);
-    if (!names.has(key)) names.set(key, WORKER_FALLBACK_LABEL);
-  }
-  for (const c of s.clients) names.set(characterKey("client", c.id), appLabel(c.display_name));
+  for (const w of s.workers) names.set(characterKey("worker", w.name), workerLabel(w.name));
+  const label = clientLabels(s.clients);
+  for (const c of s.clients) names.set(characterKey("client", c.id), label(c));
   return names;
 }
 
@@ -89,13 +100,13 @@ function workerCharacter(w: OfficeSnapshot["workers"][number], now: number): Cha
 }
 
 // Only apps seen in the last day get a figure; older or never-used ones stay out.
-function clientCharacter(c: OfficeSnapshot["clients"][number], now: number): Character | null {
+function clientCharacter(c: Client, label: string, now: number): Character | null {
   const seen = c.last_seen ? Date.parse(c.last_seen) : NaN;
   if (!Number.isFinite(seen) || now - seen > CLIENT_WINDOW_MS) return null;
   return {
     id: characterKey("client", c.id),
     agent: c.id,
-    label: appLabel(c.display_name),
+    label,
     kind: "client",
     enabled: true,
     room: "break_room",
@@ -116,8 +127,9 @@ export function initialState(s: OfficeSnapshot, now: number): OfficeState {
     const worker = workerCharacter(w, now);
     characters.set(worker.id, worker);
   }
+  const label = clientLabels(s.clients);
   for (const c of s.clients) {
-    const client = clientCharacter(c, now);
+    const client = clientCharacter(c, label(c), now);
     if (client) characters.set(client.id, client);
   }
   return { characters, recent: [] };
@@ -161,21 +173,32 @@ export function applySnapshot(
     }
   }
   // Also picks up apps whose live events this page missed.
+  const label = clientLabels(s.clients);
   for (const cl of s.clients) {
     const key = characterKey("client", cl.id);
     const c = characters.get(key);
     if (c) {
-      characters.set(key, { ...c, label: appLabel(cl.display_name) });
+      characters.set(key, { ...c, label: label(cl) });
     } else {
-      const client = clientCharacter(cl, now);
+      const client = clientCharacter(cl, label(cl), now);
       if (client) characters.set(key, client);
     }
   }
   return { characters, recent: st.recent };
 }
 
+// The job in the hands of the worker that runs every kind; null when the server did not name it.
+function jobInHand(c: Character): string | null {
+  return c.agent === "worker" && c.activity !== null && c.activity !== "other" ? workName(c.activity) : null;
+}
+
+function doing(c: Character): string {
+  return c.kind === "worker" && c.room !== "break_room" ? "running" : ROOM_PHRASE[c.room] ?? "busy";
+}
+
 export function describe(c: Character): string {
-  return `${c.label} is ${ROOM_PHRASE[c.room]}`;
+  const job = c.kind === "worker" ? jobInHand(c) : null;
+  return job === null ? `${c.label} is ${doing(c)}` : `${c.label}: ${job}`;
 }
 
 // A switched-off worker can still be finishing a job; say so rather than "off".
@@ -192,7 +215,7 @@ export function applyEvent(
   if (IGNORED_AGENTS.has(e.agent)) return st;
   const isJob = e.kind === "job";
   const key = eventKey(e);
-  const room = roomFor({ kind: isJob ? "job" : "tool", agent: e.agent, operation: e.operation });
+  const room = roomFor({ kind: isJob ? "job" : "tool", agent: e.agent, operation: e.operation, writes: e.writes });
   const prev = st.characters.get(key);
   const base: Character = prev ?? {
     id: key,
@@ -271,9 +294,18 @@ export function tick(st: OfficeState, now: number): OfficeState {
   return changed ? { characters, recent: st.recent } : st;
 }
 
+/** Who gets a figure in the picture: everyone while there is room, else the busy ones and then the latest seen. */
+export function drawn(st: OfficeState): OfficeState {
+  if (st.characters.size <= MAX_FIGURES) return st;
+  const idle = (c: Character) => Number(c.room === "break_room");
+  const first = [...st.characters.values()].sort((a, b) => idle(a) - idle(b) || b.lastSeen - a.lastSeen || a.id.localeCompare(b.id, "en", { numeric: true }));
+  return { ...st, characters: new Map(first.slice(0, MAX_FIGURES).map((c) => [c.id, c])) };
+}
+
 // The name floating over a figure; a busy one also says what kind of work it does.
 export function labelFor(c: Character): string {
-  return c.room === "break_room" ? c.label : `${c.label} · ${ROOM_PHRASE[c.room]}`;
+  if (c.room === "break_room") return c.label;
+  return `${c.label} · ${(c.kind === "worker" ? jobInHand(c) : null) ?? doing(c)}`;
 }
 
 // A figure keeps the same look for as long as its id stays the same. The scene picks

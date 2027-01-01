@@ -1,8 +1,9 @@
 import type { ReactNode } from "react";
 import { nameOf } from "../lib/collections.ts";
-import { fmtAgo } from "../lib/format.ts";
+import { fmtAgo, fmtDate } from "../lib/format.ts";
+import type { ForgettableFact } from "./ForgetFact.tsx";
 import { buildHash } from "../lib/route.ts";
-import { changeText, NOTHING_STORED, rowHoldText, trustMeans, type LinkConflict, type TrustProposal, type WriteGateHold, type WriteGateRowHold } from "../lib/review.ts";
+import { changeText, NOTHING_STORED, rowHoldText, trustMeans, type LinkConflict, type StatementConflict, type StatementSide, type TrustProposal, type WriteGateHold, type WriteGateRowHold } from "../lib/review.ts";
 
 // What a waiting item shows above its answers, in To review.
 // Held text is outside text: it is rendered as text nodes, never as markup.
@@ -123,4 +124,24 @@ export function LinksText({ conflict: l }: { conflict: Pick<LinkConflict, "link_
       <a href={buildHash({ name: "page", param: l.subject_slug })}>Read the page</a>
     </p>
   );
+}
+
+/** What two statements that disagree are about. */
+export const conflictName = (c: StatementConflict) => { const about = c.a.about ?? c.b.about; return about ? slugTitle(about) : "Two statements"; };
+
+/** Both sides, the older first. A fact can be forgotten on the spot; an opinion or a page is corrected where it was written. */
+export function StatementsText({ conflict: c, forget }: { conflict: StatementConflict; forget: (f: ForgettableFact) => ReactNode }) {
+  const side = (s: StatementSide) => (
+    <div key={`${s.kind}:${s.ref}`} className="conflict-side">
+      <blockquote className="hold-excerpt">{s.text}</blockquote>
+      <div className="conflict-side-foot muted small">
+        <span>
+          {s.kind === "take" ? "Opinion" : s.kind === "page" ? "Page" : "Fact"}{s.from && ` from ${fmtDate(s.from)}`}
+          {s.page && <>{" · "}<a href={buildHash({ name: "page", param: s.page })}>{plainName(s.page)}</a></>}
+        </span>
+        {s.kind === "fact" && forget({ id: s.ref, fact: s.text, about: s.about ?? "", page: s.page })}
+      </div>
+    </div>
+  );
+  return <>{side(c.a)}{side(c.b)}</>;
 }

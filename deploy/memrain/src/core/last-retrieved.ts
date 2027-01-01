@@ -17,6 +17,10 @@
  * timeout, blip) is swallowed with a warn — the op result is never affected.
  * Default-on; `MEMRAIN_TRACK_RETRIEVAL=0` opts out (the track-retrieval escape
  * hatch, as a memrain env flag).
+ *
+ * A page the learned note lists (core/learning/learned.ts) also counts every
+ * opening, so "Written overnight" can say how often it was used. The throttle
+ * below is for the time stamp only.
  */
 import type { Engine } from "./engine/interface.ts";
 
@@ -55,12 +59,15 @@ export async function bumpLastRetrievedAt(
   }
   try {
     await engine.query(
-      `UPDATE pages
+      `WITH stamped AS (UPDATE pages
           SET last_retrieved_at = NOW()
         WHERE slug = ANY($1::text[])
           AND deleted_at IS NULL${scopeFilter}
           AND (last_retrieved_at IS NULL
-               OR last_retrieved_at < NOW() - INTERVAL '${THROTTLE}')`,
+               OR last_retrieved_at < NOW() - INTERVAL '${THROTTLE}'))
+       UPDATE learned_items SET opens = opens + 1
+        WHERE kind IN ('page_filled', 'night_page')
+          AND subject_slug IN (SELECT slug FROM pages WHERE slug = ANY($1::text[]) AND deleted_at IS NULL${scopeFilter})`,
       params,
     );
   } catch (err) {

@@ -131,6 +131,7 @@ const SINK_KINDS = ["db_call", "http_call", "file_io", "process_exec"] as const;
 const SINKS_BY_LANGUAGE: Record<string, SinkTable> = {
   typescript: SINKS_TS,
   tsx: SINKS_TS,
+  javascript: SINKS_TS,
   python: SINKS_PY,
   go: SINKS_GO,
 };
@@ -558,7 +559,7 @@ export async function runRecursiveWalk(
     if (bareHop.length === 0) return {
       result: "not_found",
       did_you_mean: input.path ? [] : await suggestSymbols(engine, input.name, lookupScope),
-      readiness: await codeIndexReadiness(engine, opts.sourceIds, "edges"),
+      readiness: await codeIndexReadiness(engine, opts.sourceIds, "edges", opts.lang),
     };
   }
   const scope: WalkScope = { sources, lang: definition?.language ?? await walkLanguage(engine, start.symbol, opts, sources) };
@@ -636,7 +637,7 @@ export async function runRecursiveWalk(
   // A qualified or `exact` start skips disambiguation, so an empty walk cannot
   // tell "no callers" from "graph not built yet" without the readiness state.
   if (depthGroups.length === 0) {
-    result.readiness = await codeIndexReadiness(engine, opts.sourceIds, "edges");
+    result.readiness = await codeIndexReadiness(engine, opts.sourceIds, "edges", opts.lang);
   }
   return result;
 }

@@ -107,9 +107,9 @@ async function token(storage: Storage, name: string, member: string | null): Pro
   await readsExactly(e, { kind: "token", id: name }, ["notes", "default"]);
 }
 
-const RUNS: Array<[string, string, (storage: Storage, question: string, sonnetFn: SonnetFn) => Promise<unknown>]> = [
-  ["auto-think", "drafts/think/", (storage, q, sonnetFn) => autoThinkPhase(storage, { questions: [q], sourceId: "notes", sonnetFn, cooldownHours: 0, embedFn: null })],
-  ["deep synthesis", "synthesis/", (storage, q, sonnetFn) => runDeepSynthPhase(storage, { questions: [q], persistSourceId: "notes", sonnetFn })],
+const RUNS: Array<[string, (slug: string) => boolean, (storage: Storage, question: string, sonnetFn: SonnetFn) => Promise<unknown>]> = [
+  ["auto-think", (slug) => slug.startsWith("synthesis/") && slug.endsWith("-notes"), (storage, q, sonnetFn) => autoThinkPhase(storage, { questions: [q], sourceId: "notes", sonnetFn, cooldownHours: 0, embedFn: null })],
+  ["deep synthesis", (slug) => slug.startsWith("synthesis/") && !slug.endsWith("-notes"), (storage, q, sonnetFn) => runDeepSynthPhase(storage, { questions: [q], persistSourceId: "notes", sonnetFn })],
 ];
 
 /** What each scheduled run put before the model for a page in `notes`, and where a saved answer went. */
@@ -164,8 +164,8 @@ describe("two members, the second reading only their own source", () => {
     expect(await outcome(storage)).toEqual(KEPT);
   });
 
-  it.each(RUNS)("%s: an answer that rests on nothing does not replace the page that stands", async (_name, prefix, run) => {
-    const before = (await pagesOfRuns()).find((p) => p.slug.startsWith(prefix))!;
+  it.each(RUNS)("%s: an answer that rests on nothing does not replace the page that stands", async (_name, mine, run) => {
+    const before = (await pagesOfRuns()).find((p) => mine(p.slug))!;
     // A search that works and finds nothing: one that failed asks no model, and there would be no answer to keep out.
     process.env["MEMRAIN_KEYWORD_ONLY"] = "1";
     await e0("UPDATE entity_facts SET entity_slug = 'people/hidden'");
@@ -176,7 +176,7 @@ describe("two members, the second reading only their own source", () => {
       expect((await pagesOfRuns()).find((p) => p.slug === before.slug)).toEqual(before);
       // With no page to lose, it is stored as it always was.
       await run(storage, "Who waters the plants?", async () => reply("The evidence does not say."));
-      expect((await pagesOfRuns()).filter((p) => p.slug.startsWith(prefix))).toHaveLength(2);
+      expect((await pagesOfRuns()).filter((p) => mine(p.slug))).toHaveLength(2);
     } finally {
       delete process.env["MEMRAIN_KEYWORD_ONLY"];
       await e0("UPDATE entity_facts SET entity_slug = 'people/carol'");
@@ -185,8 +185,8 @@ describe("two members, the second reading only their own source", () => {
     }
   });
 
-  it.each(RUNS)("%s: an answer that read pages but cites none replaces the page that stands", async (_name, prefix, run) => {
-    const slug = (await pagesOfRuns()).find((p) => p.slug.startsWith(prefix) && p.slug.includes("carol"))!.slug;
+  it.each(RUNS)("%s: an answer that read pages but cites none replaces the page that stands", async (_name, mine, run) => {
+    const slug = (await pagesOfRuns()).find((p) => mine(p.slug) && p.slug.includes("carol"))!.slug;
     await e0("UPDATE entity_facts SET entity_slug = 'people/hidden'");
     try {
       await run(storage, QUESTION, async () => reply("Carol now runs the garden project."));
@@ -215,11 +215,11 @@ describe("two members, the second reading only their own source", () => {
     await e0("INSERT INTO collection_grants (collection_id, grantee_kind, grantee_id, actor, via) SELECT collection_id, 'group', 'guests', 'ops', 'cli' FROM sources WHERE id IN ('notes', 'default')");
     const get = async (slug: string, who: string) => (await dispatchTool(storage, { name: "page_get", arguments: { slug } }, { authInfo: as(who) })).content[0]!.text;
     try {
-      const missing = (await get("synthesis/none", "second")).replaceAll("synthesis/none", "<p>");
+      const { suggestion: _hint, ...missing } = JSON.parse((await get("synthesis/none", "second")).replaceAll("synthesis/none", "<p>")) as { suggestion?: string };
       const stayClosed = async () => {
-        for (const slug of built) {
+        for (const slug of [...built, "synthesis/none"]) {
           const { suggestion, ...answer } = JSON.parse((await get(slug, "second")).replaceAll(slug, "<p>")) as { suggestion?: string };
-          expect(answer).toEqual(JSON.parse(missing));
+          expect(answer).toEqual(missing);
           // A hint may name another page they can open, never one built before.
           const named = suggestion?.match(/`([^`]+)`/)?.[1];
           if (named) expect(JSON.parse(await get(named, "second"))).not.toHaveProperty("error");

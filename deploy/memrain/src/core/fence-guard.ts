@@ -23,9 +23,9 @@ import { OperationError } from "./operation-error.ts";
 import { principalTier, tierOfRank, trustRank, type TrustTier } from "./trust-tier.ts";
 
 type Queryable = Pick<Engine, "query">;
-type FenceRow = ParsedFact | ParsedFenceTake;
+export type FenceRow = ParsedFact | ParsedFenceTake;
 
-const KINDS: readonly FenceKind[] = ["facts", "takes"];
+export const KINDS: readonly FenceKind[] = ["facts", "takes"];
 /** Versions read per query, and at most, to find who wrote a row. */
 const HISTORY_BATCH = 50;
 const HISTORY_MAX = 500;
@@ -365,7 +365,7 @@ async function pageWriters(tx: Queryable, slug: string, start: number): Promise<
   return rows.map(r => ({ rank: writerRank(r.written_by, r.written_by_principal), last: Number(r.last) }));
 }
 
-function appendBlock(body: string, kind: FenceKind, block: string): string {
+export function appendBlock(body: string, kind: FenceKind, block: string): string {
   const sep = body === "" || body.endsWith("\n\n") ? "" : body.endsWith("\n") ? "\n" : "\n\n";
   return `${body}${sep}${kind === "facts" ? "## Facts" : "## Takes"}\n\n${block}\n`;
 }

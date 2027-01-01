@@ -16,9 +16,8 @@
 import type { Storage } from "./storage.ts";
 import {
   extractEntities,
-  storedEntityIds,
   TEXT_ENTITY_TYPES,
-  type ExtractedEntity,
+  writeMentions,
 } from "./entities.ts";
 import { phaseFenceCheck } from "./cycle/phase-context.ts";
 
@@ -128,21 +127,20 @@ export async function extractAll(
         // Per-doc transaction — keeps the extract restartable mid-run.
         // Uses Engine.transaction so postgres-js / PGLite both work.
         await db.transaction(async (tx) => {
-          for (const c of chunks.rows) {
-            await tx.query(
-              `DELETE FROM entity_mentions
-                WHERE chunk_id = $1
-                  AND entity_id IN (SELECT id FROM entities WHERE type = ANY($2::text[]))`,
-              [c.id, TEXT_ENTITY_TYPES],
-            );
-            // Only chunk 0 carries the doc-level frontmatter tags; extractEntities
-            // reads `fm["tags"]`, so reconstruct just that field from fm_tags.
-            const fm = c.chunk_index === 0 ? { tags: doc.fm_tags } : {};
-            const ents = extractEntities(c.content, fm);
-            await persistMentionsViaTx(tx, c.id, ents);
-            result.chunks++;
-          }
+          await tx.query(
+            `DELETE FROM entity_mentions
+              WHERE chunk_id = ANY($1::text[])
+                AND entity_id IN (SELECT id FROM entities WHERE type = ANY($2::text[]))`,
+            [chunks.rows.map((c) => c.id), TEXT_ENTITY_TYPES],
+          );
+          // Only chunk 0 carries the doc-level frontmatter tags; extractEntities
+          // reads `fm["tags"]`, so reconstruct just that field from fm_tags.
+          await writeMentions(tx, chunks.rows.map((c) => ({
+            chunkId: c.id,
+            entities: extractEntities(c.content, c.chunk_index === 0 ? { tags: doc.fm_tags } : {}),
+          })));
         });
+        result.chunks += chunks.rows.length;
         result.documents++;
       }
 
@@ -173,28 +171,4 @@ export async function extractAll(
   result.mentionsAfter = after.rows[0]?.c ?? 0;
 
   return result;
-}
-
-async function persistMentionsViaTx(
-  tx: import("./engine/interface.ts").Engine,
-  chunkId: string,
-  entities: readonly ExtractedEntity[],
-): Promise<void> {
-  if (entities.length === 0) return;
-  const ids = await storedEntityIds(tx, entities);
-  for (const [i, e] of entities.entries()) {
-    const eid = ids[i]!;
-    await tx.query(
-      `INSERT INTO entities (id, type, name)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (id) DO NOTHING`,
-      [eid, e.type, e.name],
-    );
-    await tx.query(
-      `INSERT INTO entity_mentions (chunk_id, entity_id, surface_form)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (chunk_id, entity_id) DO NOTHING`,
-      [chunkId, eid, e.surfaceForm],
-    );
-  }
 }

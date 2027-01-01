@@ -35,8 +35,8 @@ import { OPERATIONS, WRITE_SCOPED_TOOLS } from "./operations.ts";
 import { readForceSurfaceEnv, toolOnSurface } from "./surface.ts";
 import { refusedUnderFloor } from "./read-floor.ts";
 import { TOOL_DEFS, type ToolDef } from "./tool_defs.ts";
-import { listedNames, toolPacksEnabled } from "./packs.ts";
-import { loadedPacks, packStateKey } from "./pack-state.ts";
+import { listedNames, startTools, toolPacksEnabled } from "./packs.ts";
+import { loadedItems, packStateKey } from "./pack-state.ts";
 
 const OP_BY_NAME = new Map(OPERATIONS.map((o) => [o.name, o]));
 
@@ -46,7 +46,8 @@ const OP_BY_NAME = new Map(OPERATIONS.map((o) => [o.name, o]));
  * payload/result/logs: vault paths, note snippets) and the advisor/stats
  * dashboards (migrations, embed coverage, whole-brain counts, internal-auth
  * config). They are refused for any authenticated tenant principal
- * (`authInfo !== undefined`), i.e. an OAuth `memrain_at_` caller. The static
+ * (`authInfo !== undefined`), i.e. an OAuth `memrain_at_` caller, except that the
+ * brain owner's own app reads OWNER_HEALTH_TOOLS. The static
  * daily bearer and the trusted-local/internal path (both `authInfo === undefined`)
  * keep full access — they are the operator. `source_health` is deliberately NOT
  * here: it is the per-source (tenant-safe) health view.
@@ -89,6 +90,14 @@ export const OPERATOR_ONLY_TOOLS: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * The operator-only tools the brain owner's own app may read over /mcp, and
+ * only with the `admin` scope and with no folder rule on its reads: counts,
+ * states and advice of the whole brain, no arguments, nothing changed. The
+ * job tools and list_concepts stay closed, they hold other people's text.
+ */
+export const OWNER_HEALTH_TOOLS: ReadonlySet<string> = new Set(["stats", "advisor", "daemons_status", "get_status_snapshot", "run_doctor"]);
+
+/**
  * Tools only the admin panel session reaches (http/admin-tool.ts dispatches
  * them directly). No MCP caller lists or calls them, the internal token
  * included: an agent steered by text it read must not be able to pull a kept
@@ -115,10 +124,13 @@ export const ADMIN_PANEL_ONLY_TOOLS: ReadonlySet<string> = new Set(["reveal_secr
  */
 export const SLUG_PARAMS_BY_WRITE_TOOL: Readonly<Record<string, readonly string[]>> = {
   page_put: ["slug"],
+  // No address of its own: every page of the list is held to the prefixes as the page_put call it becomes.
+  page_put_many: [],
   page_append: ["slug"],
   page_edit: ["slug"],
   takes_add: ["slug"],
   takes_update: ["slug"],
+  takes_supersede: ["slug"],
   takes_resolve: ["slug"],
   page_rename: ["from", "to"],
   page_delete: ["slug"],
@@ -142,6 +154,7 @@ const OWNER_ONLY_TOOLS: Readonly<Record<string, { foldersClose: boolean }>> = {
   learned: { foldersClose: true },
   propose_jobs: { foldersClose: true },
   first_session: { foldersClose: false },
+  page_kinds_change: { foldersClose: false },
 };
 
 /** What the owner-only tools ask about a caller. */
@@ -186,7 +199,7 @@ export interface CallerContext {
   /** False only when the internal token is configured and was not sent. */
   internalAuthOk?: boolean;
   authInfo?: AuthInfo;
-  /** Read by whoever lists tools (readOwnerGate); absent = the owner-only tools are left to dispatch. */
+  /** Read by whoever lists tools (readOwnerGate); absent = the owner-only tools are left to dispatch and the health tools are refused. */
   ownerGate?: OwnerGate;
 }
 
@@ -219,31 +232,35 @@ export function ingressRefusal(
  * owner-only and the caller is not the owner.
  */
 export const SOURCE_WRITE_TOOLS: ReadonlySet<string> = new Set([
-  "loops_update", "correct", "page_put", "page_append", "page_edit", "page_rename", "page_delete", "page_restore", "page_revert", "index",
+  "loops_update", "correct", "page_put", "page_put_many", "page_append", "page_edit", "page_rename", "page_delete", "page_restore", "page_revert", "index",
   "link", "unlink", "add_tag", "remove_tag", "put_raw_data", "add_fact", "forget_fact", "add_timeline_event", "ontology_propose", "log_ingest",
-  "set_take_status", "takes_add", "takes_update", "takes_resolve",
+  "set_take_status", "takes_add", "takes_update", "takes_supersede", "takes_resolve",
 ]);
 
 /**
  * The per-credential gates dispatch applies before any handler runs, in the
  * order dispatch reports them. The operator path (`authInfo === undefined`)
- * passes every one.
+ * passes every one. `ownerGate` is given for a call over /mcp only; without it
+ * the health tools stay refused, the owner's credential included.
  */
 export function dispatchRefusal(
   name: string,
   authInfo: AuthInfo | undefined,
+  ownerGate?: OwnerGate,
   failClosed: boolean = tenantFailClosedEnabled(),
 ): ToolRefusal | null {
   if (authInfo === undefined) return null;
   const writeDenied =
     isNoSourceSentinel(effectiveWriteSourceIdForIngress(authInfo, { failClosed: failClosed || SOURCE_WRITE_TOOLS.has(name) }));
   if (writeDenied && WRITE_SCOPED_TOOLS.has(name)) return { kind: "no_write_source" };
-  if (OPERATOR_ONLY_TOOLS.has(name)) return { kind: "operator_only" };
-  const scope = OP_BY_NAME.get(name)?.scope;
+  const ownerHealth = ownerGate?.owner === true && authInfo.isPublic !== true && OWNER_HEALTH_TOOLS.has(name);
+  if (OPERATOR_ONLY_TOOLS.has(name) && !ownerHealth) return { kind: "operator_only" };
+  const scope = ownerHealth ? "admin" : OP_BY_NAME.get(name)?.scope;
   const requiredScope = scope ?? "read";
   if (!hasScope(authInfo.scopes ?? [], requiredScope)) {
     return { kind: "insufficient_scope", requiredScope };
   }
+  if (ownerHealth && ownerGate.folderRules) return { kind: "folder_rules" };
   const bound = authInfo.boundSlugPrefixes;
   if (
     bound &&
@@ -284,7 +301,7 @@ export function toolRefusal(
   ctx: CallerContext,
   forbidPublic: (name: string) => boolean,
 ): ToolRefusal | null {
-  return ingressRefusal(name, ctx, forbidPublic) ?? forcedSurfaceRefusal(name) ?? packsOffRefusal(name) ?? dispatchRefusal(name, ctx.authInfo) ?? ownerRefusal(name, ctx.ownerGate);
+  return ingressRefusal(name, ctx, forbidPublic) ?? forcedSurfaceRefusal(name) ?? packsOffRefusal(name) ?? dispatchRefusal(name, ctx.authInfo, ctx.ownerGate) ?? ownerRefusal(name, ctx.ownerGate);
 }
 
 /** The `tools/list` answer for this caller: every tool it can actually call. */
@@ -297,7 +314,7 @@ export function visibleToolDefs(
 
 /**
  * The `tools/list` answer: the callable tools above, narrowed by tool packs
- * (mcp/packs.ts) to core plus the packs this credential loaded. It only
+ * (mcp/packs.ts) to its start list plus the packs and tools this credential loaded. It only
  * filters `visibleToolDefs`, so listed is always a subset of callable, and
  * `tools/call` never asks it: a granted tool in an unloaded pack stays
  * callable. With MEMRAIN_MCP_TOOL_PACKS=off it is every callable tool, as
@@ -309,6 +326,8 @@ export function listedToolDefs(
 ): ToolDef[] {
   const callable = visibleToolDefs(ctx, forbidPublic);
   if (!toolPacksEnabled()) return callable;
-  const shown = listedNames(loadedPacks(packStateKey(ctx)));
+  const key = packStateKey(ctx);
+  const start = startTools(ctx.authInfo?.toolList, key !== null && callable.some((t) => t.name === "request_tools"));
+  const shown = listedNames(loadedItems(key), start);
   return callable.filter((t) => shown.has(t.name));
 }

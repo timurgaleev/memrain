@@ -38,10 +38,10 @@ describe("isCanonicalQuery", () => {
 
 describe("curationMultiplierForPath", () => {
   it("applies the default authority weights by prefix (default tier map)", () => {
-    expect(curationMultiplierForPath("originals/note", DEFAULT_CURATION_BOOST)).toBe(1.5);
+    expect(curationMultiplierForPath("originals/note", DEFAULT_CURATION_BOOST)).toBe(1.1);
     expect(curationMultiplierForPath("chat/log", DEFAULT_CURATION_BOOST)).toBe(0.5);
     expect(curationMultiplierForPath("archive/old", DEFAULT_CURATION_BOOST)).toBe(0.5);
-    expect(curationMultiplierForPath("people/alice", DEFAULT_CURATION_BOOST)).toBe(1.2);
+    expect(curationMultiplierForPath("people/alice", DEFAULT_CURATION_BOOST)).toBe(1.04);
     expect(curationMultiplierForPath("extracts/receipt", DEFAULT_CURATION_BOOST)).toBe(0.3);
   });
   it("is neutral (1.0) off-prefix or for null", () => {

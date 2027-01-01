@@ -13,8 +13,9 @@ import { GraphPage } from "./library/Graph.tsx";
 import { TimelinePage } from "./library/Timeline.tsx";
 import { SpendPage } from "./pages/Spend.tsx";
 import { AgentsPage } from "./pages/Agents";
+import { AgentRulesPage } from "./pages/AgentRules.tsx";
 import { RequestLogPage } from "./pages/RequestLog";
-import { CalibrationPage } from "./pages/Calibration";
+import { PredictionsPage } from "./pages/Predictions.tsx";
 import { GlossaryPage } from "./pages/Glossary.tsx";
 import { ServicesPage } from "./pages/Services.tsx";
 import { EnrollPage } from "./pages/Enroll.tsx";
@@ -288,7 +289,7 @@ export function App() {
         {page === "activity" && <StatusPage />}
         {page === "ask" && <AskPage threadId={route.param} />}
         {page === "office" && <OfficePage />}
-        {page === "search" && <SearchPage query={route.param}><p className="muted small">For apps, the order of results is set under <a href={featureHref("rerank")}>{FEATURE_TEXT.rerank.name}</a> on Features.</p></SearchPage>}
+        {page === "search" && <SearchPage query={route.param}><p className="muted small">For apps, how well a search looks is set under <a href={featureHref("search-mode")}>{FEATURE_TEXT["search-mode"].name}</a> on Features.</p></SearchPage>}
         {page === "meetings" && <MeetingsPage />}
         {page === "pages" && <CountedPages key={route.param} only={route.param} />}
         {page === "page" && <PageViewPage slug={route.param} quote={route.quote ?? null} />}
@@ -297,8 +298,9 @@ export function App() {
         {page === "timeline" && <TimelinePage param={route.param} />}
         {page === "spend" && <SpendPage />}
         {page === "agents" && <AgentsPage />}
+        {page === "agent-rules" && <AgentRulesPage param={route.param} />}
         {page === "log" && <RequestLogPage />}
-        {page === "calibration" && <CalibrationPage />}
+        {page === "predictions" && <PredictionsPage param={route.param} />}
         {page === "glossary" && <GlossaryPage term={route.param} />}
         {page === "security" && <SecurityPage />}
         {page === "notifications" && <NotificationsPage param={route.param} onChange={notificationSummary.reload} />}

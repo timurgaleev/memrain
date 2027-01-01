@@ -143,7 +143,8 @@ describe("reflectionsPhase", () => {
     } finally {
       send.mockRestore();
     }
-    expect(prompts).toHaveLength(2);
+    // The first sort judges each of the six talks; each source then has one Takeaways call.
+    expect(prompts.filter((p) => p.includes("You distil"))).toHaveLength(2);
     expect(prompts.join("")).not.toContain("kim-notes");
     // A page name belongs to one source, so the second source's page carries its id.
     const pages = await e.query<{ slug: string; source_id: string }>(

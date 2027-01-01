@@ -4,8 +4,22 @@ Memrain stores chat history as `conversation` pages under
 `transcripts/<format>/<session>-p<n>`. Each session is redacted for
 credentials, split into parts small enough to embed and extract from, and
 written idempotently: re-importing an unchanged session writes nothing.
-Of two imports of one session that run at the same time, the one that began last stays; the
-other reports it under `sessions_older`.
+A turn that is saved stays when a later copy of the session no longer holds
+it, because tools shorten their own files. One rule decides what goes: a saved
+turn is removed only when its message's id is known and named (you rewound it in Gemini CLI, generated the
+ChatGPT answer anew, or the file has another text for it), or when its whole
+text stands in the file at that place. Everything else stays, even if it then
+stands there twice. A message the file only cuts off keeps its longer saved
+text. A page stored before 2027 knows the ids of its first and last turn only,
+so a turn taken back in the middle of it stays.
+A chat an older release stored without the voice, canvas or queued turns
+described below stays as it is until the conversation goes on.
+A session is written whole or not at all. Of two imports of one session, the
+text of the one that began last stays. One that began earlier and writes later
+only adds turns that were never saved; a pushed log that is sent again counts
+from when it was first sent. A turn that only the later log took back, before
+any import saved it, can come in that way; the next import of that log takes it
+out again.
 Transcripts get rules other writes do not: cookie values after a
 `Cookie:`/`Set-Cookie:` header or a curl `-b`/`--cookie` argument, a `.netrc`
 password, a password label with its value on the same line, the password half
@@ -40,10 +54,11 @@ or the older `session-*.json`), or a directory of session logs. A directory
 of Gemini CLI sessions needs `--format gemini-cli` to pick up the legacy
 `.json` files.
 
-Gemini CLI sessions keep the user and Gemini text turns after the log's own
-edits are applied (`$set`, `$patch`, and `$rewindTo`, which drops the rewound
-turn and everything after it); thinking parts, tool calls and info/error rows
-are left out. A sub-agent session (`kind: "subagent"`, or a file in a folder
+Gemini CLI sessions keep every user and Gemini text turn that was said, also
+those the CLI later replaced with a summary for its model (`$set`, `$patch`);
+the summary itself is left out. `$rewindTo` drops the rewound turn and
+everything after it, unless it stands for a cancelled request. Thinking parts,
+tool calls and info/error rows are left out. A sub-agent session (`kind: "subagent"`, or a file in a folder
 below `chats/`) is imported but never marked as your own words. A session
 file that is a symlink, or that sits under a symlinked folder of the
 `tmp/<project>/chats` tree, is refused. `transcripts push` does not take
@@ -58,8 +73,8 @@ Gemini CLI sessions.
   partial run never makes the next one skip sessions. Releases up to 0.44.0
   dropped what you typed after a slash command (`/ship move the launch`). To
   add it to sessions they imported, run once without `--since`: that reads
-  every session of the path again and also writes over the pages you edited or
-  deleted. A pushed log gets it the next time you push it after the session
+  every session of the path again and also writes the pages you corrected or
+  deleted again. A pushed log gets it the next time you push it after the session
   went on.
 - `--no-embed` writes the pages and leaves search indexing to the cycle's
   `mirror-pages` phase, which indexes and embeds a bounded batch per run.
@@ -95,7 +110,13 @@ than the person typed. User records whose `origin.kind` is
 are skipped, as are `queue-operation` records. Records with `origin.kind`
 `human` or `channel`, an unknown kind, or no `origin` at all (older logs) are
 kept. An AskUserQuestion answer is imported as a user turn, one
-`header → answer` line per answered question.
+`header → answer` line per answered question. So are a prompt typed while
+Claude was busy (a `queued_command` attachment) and the words typed when
+refusing a tool, the latter only when Claude Code itself recorded the refusal.
+
+From a ChatGPT export, what was said by voice is kept under who said it, and a
+canvas document as its text, each time it was written whole. Edits of a passage
+in a canvas and comments on it are left out.
 
 ## Status
 
@@ -150,11 +171,18 @@ The server checks the log the same way `transcripts ingest` does, against the
 token's own write source and slug-prefix grant, and scans it for credentials
 before anything is queued. It answers `202` with a job id. The
 `transcripts_ingest` job then writes the pages. Pushing the same file twice
-reuses the same job. The job records which token queued it (a reference,
+reuses the same job: the answer then says `"queued": false` with that job's
+`status`, and a job that had failed is started again, in its old place among the logs of its
+session. A file whose session was deleted for good and let in again is stored
+again, and so is one whose job left a session out. The job records which token queued it (a reference,
 never the token) and, just before writing, checks that token again as it
 stands then: if it was revoked, its client deleted, or its grant no longer
 covers the `write` scope, the source or the session's slug prefix, the job is
-refused for good and the reason is kept on the job. A token that only reached
+refused for good and the reason is kept on the job. A job whose session could
+not be saved fails too, with the reason, and the next push of that log starts it
+again. A part that search could not take in is tried again by a job of its own,
+and an import that finds its pages unchanged indexes only the parts search does
+not have. A token that only reached
 its expiry while the job waited still counts, as long as its session was not
 revoked. Jobs queued before this check existed name no token and are refused
 the same way; push the log again. No answer carries the log's

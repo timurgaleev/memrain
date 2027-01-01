@@ -8,7 +8,8 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { Storage } from "../src/core/storage.ts";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import { deletePage, PurgedContentError, putPage } from "../src/core/pages.ts";
-import { clearPageTombstones, purgeDeletedPages } from "../src/core/pages-purge.ts";
+import { purgeDeletedPages } from "../src/core/pages-purge.ts";
+import { allowAgain } from "../src/core/purged-items.ts";
 import { dispatchTool } from "../src/mcp/dispatch.ts";
 
 let storage: Storage;
@@ -59,7 +60,7 @@ describe("page purge tombstones", () => {
   it("unpurge clears a page's tombstones so its text can be written again", async () => {
     await deletedPage("notes/secret", "final secret text\n");
     await purgeDeletedPages(storage.engine(), undefined, undefined, { slugs: ["notes/secret"], tombstone: true });
-    expect(await clearPageTombstones(storage.engine(), "notes/secret", "default")).toBe(1);
+    expect(await allowAgain(storage.engine(), "default", "notes/secret")).toBe(1);
     expect((await putPage(storage, { slug: "notes/secret", markdown_body: "final secret text\n" })).created).toBe(true);
   });
 
@@ -68,7 +69,7 @@ describe("page purge tombstones", () => {
     await deletedPage("notes/two", "shared text\n");
     await purgeDeletedPages(storage.engine(), undefined, undefined, { slugs: ["notes/one"], tombstone: true });
     await purgeDeletedPages(storage.engine(), undefined, undefined, { slugs: ["notes/two"], tombstone: true });
-    expect(await clearPageTombstones(storage.engine(), "notes/two", "default")).toBe(1);
+    expect(await allowAgain(storage.engine(), "default", "notes/two")).toBe(1);
     await expect(putPage(storage, { slug: "notes/three", markdown_body: "shared text\n" })).rejects.toBeInstanceOf(PurgedContentError);
   });
 

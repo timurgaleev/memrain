@@ -6,6 +6,7 @@ import { isValidHolder, parseTakesFence, type TakeQuality } from "./takes-fence.
 type TakeFields = { claim: string; kind: string; weight?: number; since?: string; until?: string; source?: string };
 export type TakeFenceMutation =
   | ({ op: "add"; holder: string } & TakeFields)
+  | ({ op: "supersede"; rowNum: number; claim: string; holder?: string } & Partial<TakeFields>)
   | ({ op: "update"; rowNum: number; active?: boolean } & Partial<TakeFields>)
   | { op: "resolve"; rowNum: number; quality: TakeQuality; evidence?: string; value?: number; unit?: string };
 export interface TakeMutationActor {
@@ -16,6 +17,8 @@ export interface TakeMutationActor {
 export interface TakeFencePatch {
   body: string;
   rowNum: number;
+  /** The struck row that `rowNum` replaces. */
+  supersededRow?: number;
   changedRowNums: number[];
   warnings: string[];
 }
@@ -48,6 +51,7 @@ export function validateTakeMutation(mutation: TakeFenceMutation, actor: TakeMut
   if (!mutation || typeof mutation !== "object") invalid("mutation is required");
   textCell(actor.principal, "principal", true, 4000);
   const allowed = mutation.op === "add" ? ["op", "claim", "kind", "holder", "weight", "since", "until", "source"]
+    : mutation.op === "supersede" ? ["op", "rowNum", "claim", "kind", "holder", "weight", "since", "until", "source"]
     : mutation.op === "update" ? ["op", "rowNum", "claim", "kind", "weight", "since", "until", "source", "active"]
     : mutation.op === "resolve" ? ["op", "rowNum", "quality", "evidence", "value", "unit"] : [];
   if (!allowed.length || Object.keys(mutation).some((key) => !allowed.includes(key))) invalid("unknown mutation field");
@@ -59,7 +63,7 @@ export function validateTakeMutation(mutation: TakeFenceMutation, actor: TakeMut
     if (actor.resolvedAt !== undefined && !Number.isFinite(Date.parse(actor.resolvedAt))) invalid("invalid resolution time");
     return;
   }
-  if (mutation.op === "add" || mutation.claim !== undefined) {
+  if (mutation.op !== "update" || mutation.claim !== undefined) {
     textCell(mutation.claim, "claim", true);
     if (/^~~.*~~$/.test(mutation.claim!)) invalid("use active to retract a claim");
   }
@@ -67,7 +71,7 @@ export function validateTakeMutation(mutation: TakeFenceMutation, actor: TakeMut
   if (mutation.weight !== undefined && (typeof mutation.weight !== "number" || !Number.isFinite(mutation.weight) || mutation.weight < 0 || mutation.weight > 1)) invalid("weight must be between 0 and 1");
   for (const key of ["since", "until"] as const) if (mutation[key] !== undefined) dateCell(mutation[key], key);
   if (mutation.source !== undefined) textCell(mutation.source, "source");
-  if (mutation.op === "add") assertHolder(mutation.holder, actor);
+  if (mutation.op === "add" || (mutation.op === "supersede" && mutation.holder !== undefined)) assertHolder(mutation.holder!, actor);
   if (mutation.op === "update") {
     if (mutation.active !== undefined && typeof mutation.active !== "boolean") invalid("active must be boolean");
     if (!Object.entries(mutation).some(([k, v]) => k !== "op" && k !== "rowNum" && v !== undefined)) invalid("update requires a changed field");
@@ -113,6 +117,19 @@ function assertOneFence(body: string): ReturnType<typeof locateFenceMarkers> {
 export function patchTakeFence(body: string, mutation: TakeFenceMutation, actor: TakeMutationActor, storedMaxRow = 0): TakeFencePatch {
   validateTakeMutation(mutation, actor);
   const span = assertOneFence(body);
+  if (mutation.op === "supersede") {
+    const old = span === null ? undefined : parseTakesFence(body).takes.find((take) => take.rowNum === mutation.rowNum);
+    if (!old) invalid("target row is missing or malformed");
+    if (!old.active) invalid(`row ${old.rowNum} is already replaced or retracted`);
+    if (old.resolvedQuality !== undefined) invalid(`row ${old.rowNum} already has a result; add a new take instead`);
+    const { op: _op, rowNum: _row, ...fields } = mutation;
+    // Somebody who changes their mind is a little less sure, unless they say how sure they are.
+    const added = patchTakeFence(body, { kind: old.kind, holder: old.holder, weight: Math.max(0, Math.round((old.weight - 0.1) * 100) / 100),
+      ...Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined)), claim: mutation.claim, op: "add" }, actor, storedMaxRow);
+    const pointer = `superseded by #${added.rowNum}`;
+    const struck = patchTakeFence(added.body, { op: "update", rowNum: old.rowNum, active: false, source: old.source?.trim() ? `${old.source.trim()}; ${pointer}` : pointer }, actor);
+    return { body: struck.body, rowNum: added.rowNum, supersededRow: old.rowNum, changedRowNums: [old.rowNum, added.rowNum], warnings: added.warnings };
+  }
   if (span === null) {
     if (mutation.op !== "add") invalid("takes fence not found");
     const markers = fenceMarkers("takes", "memrain");
@@ -154,9 +171,12 @@ export function patchTakeFence(body: string, mutation: TakeFenceMutation, actor:
     if (!existing!.active) invalid("cannot resolve an inactive take");
     for (const name of RESOLUTION) if (!lower.includes(name)) nextHeader.push(name);
     cells = Array.from({ length: Math.max(cells.length, nextHeader.length) }, (_, i) => cells[i] ?? "");
-    const values = [actor.resolvedAt ?? new Date().toISOString(), mutation.quality, mutation.evidence ?? "",
-      mutation.value === undefined ? "" : String(mutation.value), mutation.unit ?? "", actor.principal];
-    for (const [i, name] of RESOLUTION.entries()) cells[nextHeader.map((c) => c.toLowerCase()).indexOf(name)] = values[i]!;
+    // What is not given stays as it was written; an empty text clears it.
+    const values = [actor.resolvedAt ?? new Date().toISOString(), mutation.quality, mutation.evidence, mutation.value?.toString(), mutation.unit, actor.principal];
+    for (const [i, name] of RESOLUTION.entries()) {
+      const value = values[i];
+      if (value !== undefined) cells[nextHeader.map((c) => c.toLowerCase()).indexOf(name)] = value;
+    }
   } else {
     const since = mutation.since ?? existing?.sinceDate;
     const until = mutation.until ?? existing?.untilDate;

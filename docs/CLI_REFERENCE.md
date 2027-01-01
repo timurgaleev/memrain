@@ -60,8 +60,8 @@ a Docker install). `memrain <command> --help` prints a command's own help where 
 | `index` | free text |  |
 | `init` |  | `--pglite`, `--postgres` |
 | `integrity` |  | `--vault` |
-| `jobs` | `list`, `stats`, `retry`, `cancel`, `show`, `submit`, `progress`, `remove`, `prune`, `smoke` | `--by-kind`, `--dry-run`, `--id`, `--kind`, `--limit`, `--max-retries`, `--older-than-days`, `--payload`, `--priority`, `--status` |
-| `ledger` | `confirm` | `--entries`, `--json`, `--limit`, `--since` |
+| `jobs` | `list`, `stats`, `retry`, `cancel`, `show`, `submit`, `progress`, `remove`, `prune`, `smoke` | `--by-kind`, `--dry-run` (prune), `--id`, `--kind` (list), `--limit` (list), `--max-retries`, `--older-than-days`, `--payload`, `--priority`, `--status` |
+| `ledger` | `confirm` | `--before`, `--counterparty`, `--entries`, `--json`, `--limit`, `--minutes`, `--since`, `--undone` |
 | `lint` | free text | `--dry-run`, `--fix` |
 | `member` | `list`, `show`, `add`, `disable`, `enable`, `remove`, `bind`, `unbind`, `owner` | `--all`, `--clear`, `--client`, `--email`, `--enrollment`, `--name`, `--token` |
 | `mentions` | `pass` | `--apply`, `--expect`, `--json`, `--preview`, `--source` |
@@ -73,7 +73,7 @@ a Docker install). `memrain <command> --help` prints a command's own help where 
 | `page-retype` |  | `--apply`, `--from`, `--json`, `--path-prefix`, `--slugs`, `--source-id`, `--to` |
 | `pages` |  | `--apply`, `--before`, `--expect`, `--export`, `--filter`, `--from`, `--json`, `--keep`, `--limit`, `--preview` |
 | `people` | `candidates`, `decisions`, `approve`, `reject` | `--limit` |
-| `policy` | `list`, `add`, `retire` | `--budget`, `--cap`, `--enforce`, `--json`, `--merchant`, `--note`, `--to`, `--usd` |
+| `policy` | `list`, `add`, `retire`, `preset` | `--budget`, `--cap`, `--enforce`, `--json`, `--merchant`, `--note`, `--to`, `--usd`, `--without-asking` |
 | `purge-leftovers` | `restore` | `--apply`, `--export`, `--from`, `--plan-hash` |
 | `quarantine` | `list`, `clear`, `scan` | `--apply`, `--force`, `--include-flagged`, `--json`, `--limit` |
 | `reconcile-links` |  | `--limit` |
@@ -91,7 +91,7 @@ a Docker install). `memrain <command> --help` prints a command's own help where 
 | `sources` | `list`, `show`, `register`, `update`, `delete`, `owner-only`, `extract-atoms`, `provenance`, `add` | `--apply`, `--boost-weight`, `--collection`, `--description`, `--exclude`, `--id`, `--include`, `--indexed-policy`, `--kind`, `--no-respect-quiet-hours`, `--path`, `--path-prefix`, `--rate-limit-per-minute`, `--respect-quiet-hours`, `--sync-policy` |
 | `speaker` | `backfill` | `--apply`, `--expect`, `--json`, `--preview` |
 | `spend` |  | `--days` |
-| `standing` | `list`, `add`, `remove`, `pin`, `unpin` |  |
+| `standing` | `list`, `add`, `remove`, `refresh`, `pin`, `unpin` |  |
 | `status` |  | `--fast`, `--per-source`, `--quiescent` |
 | `think` | free text | `--anchor`, `--budget`, `--json`, `--k`, `--model`, `--question`, `--rounds`, `--save`, `--since`, `--take`, `--until`, `--with-calibration` |
 | `transcripts` | `ingest`, `status`, `push` | `--apply`, `--dry-run`, `--facts`, `--format`, `--hook-stdin`, `--json`, `--max-cost-usd`, `--no-embed`, `--plan-hash`, `--since`, `--source`, `--token-file`, `--url` |
@@ -101,7 +101,7 @@ a Docker install). `memrain <command> --help` prints a command's own help where 
 | `version` |  | `--json` |
 | `waiting` | `sweep`, `done`, `drop`, `reopen`, `mute`, `unmute`, `judge`, `extract` | `--dry-run`, `--include-closed`, `--json`, `--kind`, `--limit`, `--source`, `--stale`, `--type` |
 | `watch` |  | `--json`, `--max-pages`, `--min-confidence`, `--window-turns` |
-| `works` | `sync` | `--json` |
+| `works` | `sync`, `list`, `add`, `refresh` | `--all` (refresh), `--json`, `--limit` (list), `--query` (list), `--yes` (refresh) |
 | `write-gate` | `list`, `approve`, `reject`, `rows`, `release`, `drop`, `scan` | `--all`, `--documents`, `--dry-run`, `--json` |
 
 ## Usage
@@ -118,7 +118,7 @@ Commands:
   atoms-retire --source-ref DOC --completed-hash HASH16 [--apply --plan-hash HASH64]  preview proven stale atom pages
   purge-leftovers [--apply --plan-hash HASH64 --export FILE]  preview what purged sources left in synthesis and facts
   purge-leftovers restore --from FILE  undo an apply from its export
-  unpurge <slug> [--source ID]  clear a purged page's tombstones so its text can be written again
+  unpurge <slug> [--source ID]  let a purged page in again, its old text and its next import
   erase forgotten --source ID [--fact-ids CSV] [--deleted-pages CSV] [--apply --plan-hash HASH]
   erase chat --owner KEY [--apply]  preview, then delete one owner's chat threads
                                preview explicit database erasure of forgotten facts/deleted pages
@@ -239,6 +239,10 @@ Commands:
                                (switches are read from this env: run it with
                                docker exec inside the serving container)
   works sync [--json]          fetch the MEMRAIN_PUBLISHED_FEEDS feeds now and update the works/ catalog
+  works list [--query <words>] [--limit <n>] [--json]  your stored publications, newest first
+  works add <url> [--json]     put one article or video into the works/ catalog
+  works refresh <slug> [--json]  take a work's new version, also over your own edits
+  works refresh --all [--yes] [--json]  store the full text of works that hold only the first part; shows the price first
   salience [--type T] [--days N] [--limit N]
                                pages ranked by deterministic salience score
   cycle [--phases a,b,c] [--stale-days N]
@@ -370,9 +374,9 @@ Commands:
   auth test <url> --token <token>
                                live MCP smoke: initialize + tools/list + a real stats call
   policy list | add <verb|any> allow|ask|deny [--merchant M] [--to CLASS] [--cap "N CUR"] [--budget "N CUR/day|week|month"]
-         [--enforce] [--note T] | retire <id> [--json]
+         [--enforce] [--without-asking] [--note T] | retire <id> | preset [<name>] [--json]
                                the owner's agent action policy: what agents may do outside the brain
-  ledger [--since 30d] [--entries] [--limit N] [--json] | confirm <action-id>
+  ledger [--since 30d] [--counterparty X] [--entries] [--limit N] [--before ACTION] [--json] | confirm <action-id> [--minutes N] [--undone]
                                outside actions agents recorded: totals by claim basis, or the entries
   value [--json]               what this brain holds and did in 30 days, measured counts only
   skills list | show <name> [--skill-version N] | enable <name> --skill-version N | rollback|retire <name> [--json]
@@ -438,7 +442,7 @@ Commands:
   identity [--member <id>] [--json]   who the brain takes its owner to be, and why
   attendance backfill [--preview | --apply --expect HASH] [--json]
   edge-contradictions list [--limit N] | dismiss <id>   relationships that cannot both hold (review only)
-  standing list | add|remove|pin|unpin <question>   deep synthesis questions; a pinned answer is kept
+  standing list | add|remove|refresh|pin|unpin <question>   saved questions, answered overnight; a pinned answer is kept
   people candidates [--limit N] | decisions | approve|reject <slug>...   private pages for approved people
   mentions pass [--source ID] [--preview | --apply --expect HASH] [--json]  bring gazetteer mention links up to date
                                link people to the stored meeting pages no connector wrote, exact name or email only ($0)

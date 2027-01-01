@@ -29,6 +29,7 @@ import { lowerTier, principalTier, type TrustTier } from "../trust-tier.ts";
 import { narrowOwnerOnlyScope, recordDerivationOrigins } from "../owner-only.ts";
 import { readByOthers } from "../source-readers.ts";
 import { readBrainAccess } from "../caller-access.ts";
+import { ownerSourceSql } from "./enrich-thin.ts";
 import { isolationFor, narrowMemberScope, readMemberSources } from "../member-isolation.ts";
 import { recordLineageRefs } from "../folder-rules.ts";
 import { verifySynthesisText } from "./synthesis-verify.ts";
@@ -107,6 +108,18 @@ export async function readsForPageIn(
   const anyone = isolationFor(await readMemberSources(engine, brain.serves.several), { member: null, owner: false }, undefined, brain.allSources);
   const sourceIds = narrowOwnerOnlyScope(narrowMemberScope(undefined, anyone, brain.allSources), brain, true);
   return { fenceOwnerOnly: true, fenceDiary: true, takesHolders: ["world"], ...(sourceIds !== undefined ? { sourceIds } : {}) };
+}
+
+/**
+ * The same for an answer of the owner's, from the brain's own sources: what a
+ * member keeps in a source of theirs is no part of it, also while nobody but
+ * the owner reads the page.
+ */
+export async function ownerReadsForPageIn(engine: Engine, sourceId: string): ReturnType<typeof readsForPageIn> {
+  const reads = await readsForPageIn(engine, sourceId);
+  // scope: operator-only the names of the brain's own sources, no content
+  const own = await engine.query<{ id: string }>(`SELECT s.id FROM sources s WHERE s.archived IS NOT TRUE AND ${ownerSourceSql("s.id")} ORDER BY s.id`);
+  return { ...reads, sourceIds: own.rows.map((r) => r.id).filter((id) => reads.sourceIds?.includes(id) ?? true) };
 }
 
 /**

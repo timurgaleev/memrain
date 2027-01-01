@@ -100,7 +100,8 @@ export async function adminSystemChecks(check: Check, shots: string): Promise<vo
     await page.getByText("We could not check for problems.", { exact: true }).waitFor();
     assert.equal(await page.getByText("Everything is working.", { exact: false }).count(), 0);
     fails = false;
-    await page.getByRole("button", { name: "Try again" }).click();
+    // The list of items deleted for good failed too and has a button of its own.
+    await page.getByRole("button", { name: "Try again" }).first().click();
     await page.getByText(/^Everything is working\. Last checked /).waitFor();
     assert.equal(await page.getByText("We could not check for problems.", { exact: true }).count(), 0);
   }, { before: setUp });
@@ -155,7 +156,7 @@ export async function adminSystemChecks(check: Check, shots: string): Promise<vo
   } });
 
   await check("The other System pages say what they are for in plain words, and no link leads nowhere", "app#settings", async (page) => {
-    for (const [hash, title] of [["settings", "All settings"], ["log", "Calls by apps"], ["calibration", "Calibration"], ["labelling", "Labelling"], ["activity", "Status"], ["glossary", "Glossary"]] as const) {
+    for (const [hash, title] of [["settings", "All settings"], ["log", "Calls by apps"], ["predictions", "Predictions"], ["labelling", "Labelling"], ["activity", "Status"], ["glossary", "Glossary"]] as const) {
       await page.evaluate((h) => { window.location.hash = h; }, hash);
       await page.locator("main h1").filter({ hasText: title }).waitFor();
       const intro = await page.locator("main .page-intro").innerText();

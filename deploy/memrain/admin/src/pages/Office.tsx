@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
 import { api } from "../api";
 import type { FeedEvent, OfficeSnapshot } from "../admin-types.ts";
 import { PageIntro } from "../components/PageIntro.tsx";
@@ -10,6 +10,7 @@ import { ROOMS, spotFor } from "../office/map.ts";
 import {
   applyEvent,
   applySnapshot,
+  drawn,
   eventKey,
   initialState,
   labelFor,
@@ -42,6 +43,8 @@ type Feed = "connecting" | "connected" | "disconnected";
 
 interface Store {
   state: OfficeState | null;
+  // The part of it that has a figure in the picture.
+  drawn: OfficeState | null;
   // When the first snapshot landed; clients that arrive later walk in from reception.
   loadedAt: number;
   // When the office last had news: a live event, or a snapshot unlike the one before.
@@ -55,7 +58,7 @@ function byLabel(a: Character, b: Character): number {
 }
 
 function useOffice() {
-  const store = useRef<Store>({ state: null, loadedAt: 0, newsAt: 0, wake: null });
+  const store = useRef<Store>({ state: null, drawn: null, loadedAt: 0, newsAt: 0, wake: null });
   const [view, setView] = useState<OfficeState | null>(null);
   const [feed, setFeed] = useState<Feed>("connecting");
   const [error, setError] = useState("");
@@ -63,6 +66,7 @@ function useOffice() {
   const commit = useCallback((next: OfficeState) => {
     if (next === store.current.state) return;
     store.current.state = next;
+    store.current.drawn = drawn(next);
     setView(next);
     store.current.wake?.();
   }, []);
@@ -408,7 +412,7 @@ function useOfficeScene(
       if (!alive || !scene || document.hidden) return;
       const dt = last ? t - last : 0;
       last = t;
-      const st = store.current.state;
+      const st = store.current.drawn;
       const now = Date.now();
       if (st) {
         let replan = st !== seenState || motionChanged;
@@ -488,7 +492,7 @@ function useOfficeScene(
         s.setReducedMotion(reducedMotion);
         // Tags move only when the scene has drawn a new frame, and in the same frame.
         s.onFrame(() => {
-          if (onScreen) placeOverlay(s, overlay.current, layout, store.current.state, Date.now(), size);
+          if (onScreen) placeOverlay(s, overlay.current, layout, store.current.drawn, Date.now(), size);
         });
         const resize = () => {
           size.w = box.clientWidth;
@@ -629,6 +633,7 @@ export function OfficePage() {
   const hostRef = useRef<HTMLDivElement>(null);
   const boxRef = useRef<HTMLDivElement>(null);
   const overlay = useRef<Overlay>({ labels: new Map(), rooms: [], tip: { id: null, el: null }, poke: () => {} });
+  const figures = useMemo(() => view && drawn(view), [view]);
   const { sceneRef, failed } = useOfficeScene(hostRef, boxRef, store, overlay);
   const [tipId, setTipId] = useState<string | null>(null);
   const drag = useRef<{ pointer: number; startX: number; lastX: number; moved: boolean } | null>(null);
@@ -677,11 +682,11 @@ export function OfficePage() {
     const id = under(e);
     setTipId((open) => (e.pointerType !== "mouse" && id !== null && open === id ? null : id));
   };
-  const tipped = tipId ? view?.characters.get(tipId) : undefined;
+  const tipped = tipId ? figures?.characters.get(tipId) : undefined;
 
   useEffect(() => {
-    if (tipId && view && !view.characters.has(tipId)) setTipId(null);
-  }, [tipId, view]);
+    if (tipId && figures && !figures.characters.has(tipId)) setTipId(null);
+  }, [tipId, figures]);
 
   return (
     <>
@@ -690,6 +695,7 @@ export function OfficePage() {
         <InfoTip label="Office">
           Each figure is an app connected to Memrain or one of its own tasks. They walk to the room that
           matches their real work and take a break in between. Only the kind of work is shown, never what is saved in Memrain.
+          The picture has room for 24 figures, the busy ones first; the list names everyone.
         </InfoTip>
       </h1>
       <PageIntro>For showing Memrain at work: a live picture of which apps and tasks are busy right now.</PageIntro>
@@ -720,7 +726,7 @@ export function OfficePage() {
                 {ROOM_ANCHORS.map((r, i) => (
                   <div key={r.id} className="office-room" ref={(el) => { overlay.current.rooms[i] = el; }}>{r.label}</div>
                 ))}
-                <FigureLabels view={view} overlay={overlay} />
+                <FigureLabels view={figures} overlay={overlay} />
                 {tipped && (
                   <div className="office-tip" ref={(el) => { overlay.current.tip.el = el; overlay.current.poke(); }}>
                     {lineFor(tipped)}

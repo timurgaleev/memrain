@@ -11,6 +11,8 @@
  * The env var is read per call (not memoised at import) so tests can flip it.
  */
 import type { Engine } from "./engine/interface.ts";
+import { callerLogEnabled, CALLERS_KEY } from "../http/request-caller.ts";
+import { getRuntimeConfig, isOverlayProjected } from "./runtime-config.ts";
 
 export const REQUEST_LOG_RETENTION_DEFAULT_DAYS = 180;
 const MIN_DAYS = 7;
@@ -83,4 +85,33 @@ export async function purgeRequestLog(
     if (n < BATCH) return { deleted, capped: false };
   }
   return { deleted, capped: true };
+}
+
+/** Whether where calls come from is kept, asked of the database unless the server's environment decides it. */
+async function callersKept(engine: Engine): Promise<boolean> {
+  if (process.env[CALLERS_KEY] !== undefined && !isOverlayProjected(CALLERS_KEY)) return callerLogEnabled();
+  return (await getRuntimeConfig(engine, CALLERS_KEY)) === "1";
+}
+
+/**
+ * Empties where calls came from (http/request-caller.ts) in every row that has it; the rows stay. Asked when the setting
+ * is turned off, before it is turned on again, and by every purge: it may have been turned off on the host, or an earlier
+ * try may have failed. Nothing while the setting is on.
+ */
+export async function forgetCallers(engine: Engine, between?: () => Promise<void>): Promise<number> {
+  for (let emptied = 0, after = 0; ; await between?.()) {
+    if (await callersKept(engine)) return emptied;
+    const r = await engine.query<{ n: string; last: number | null }>(
+      `WITH batch AS (SELECT id FROM mcp_request_log WHERE id > $2 AND client_address_kind IS NOT NULL ORDER BY id LIMIT $1),
+            done AS (UPDATE mcp_request_log l
+                        SET client_address = NULL, client_address_kind = NULL, client_app = NULL, member_id = NULL
+                       FROM batch b WHERE l.id = b.id RETURNING l.id)
+       SELECT count(*)::text AS n, max(id) AS last FROM done`,
+      [BATCH, after],
+    );
+    const n = Number(r.rows[0]?.n ?? 0);
+    emptied += n;
+    if (n < BATCH) return emptied;
+    after = r.rows[0]!.last!;
+  }
 }

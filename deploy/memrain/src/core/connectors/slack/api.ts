@@ -89,6 +89,8 @@ export interface SlackApiMessage {
   latest_reply?: string;
   edited?: { ts?: string };
   files?: Array<{ name?: string; title?: string }>;
+  /** A forwarded message is an attachment with `is_share`; link previews and app cards are the others. */
+  attachments?: Array<{ is_share?: boolean; author_id?: string; author_name?: string; text?: string; fallback?: string; ts?: string | number }>;
   bot_id?: string;
   bot_profile?: { name?: string };
   username?: string;

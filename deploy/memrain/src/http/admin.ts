@@ -16,7 +16,8 @@
  *     travel in the URL path (so it can land in browser history / proxy logs /
  *     Referer) — what contains that exposure is single-use + the 5-minute TTL,
  *     not URL hygiene.
- *   - Cookie sessions are in-memory (Map), so a restart signs everyone out.
+ *   - Cookie sessions are kept by their hash in `admin_sign_ins` (core/admin-sign-ins.ts), so they outlive a restart.
+ *     A store that cannot be read or written means signed out. Magic links are in memory and do not.
  *
  * This increment ships the AUTH routes (`/admin/login`, `/admin/api/issue-magic-link`,
  * `/admin/auth/:nonce`, `/admin/api/sign-out`, `/admin/api/sign-out-everywhere`) + `requireAdmin`. The
@@ -28,7 +29,8 @@ import { resolveClientKey } from "./client-key.ts";
 import { isSameOriginPost } from "./same-origin.ts";
 import { LEGACY_ADMIN_COOKIE, LEGACY_APPROVAL_PARAM, LEGACY_RETURN_TO_COOKIE } from "../core/brand.ts";
 import type { Storage } from "../core/storage.ts";
-import { releaseRecoveryReservations, revokeUnusedSetupLinks, recordAuthEvent } from "../core/admin-passkey-store.ts";
+import { endOtherSignIns, endSignIns, openedWith, readSignIns, saveSignIn, startSignIns } from "../core/admin-sign-ins.ts";
+import { getPasskey, releaseRecoveryReservations, revokeUnusedSetupLinks, recordAuthEvent, sha256Hex } from "../core/admin-passkey-store.ts";
 import {
   cooldownUntil,
   createPasskeyRoutes,
@@ -245,6 +247,8 @@ const EXPIRED_LINK_HTML = `<!DOCTYPE html>
 export interface AdminAuthOptions {
   /** The bootstrap admin token (its sha256 is the stored secret). */
   bootstrapToken: string;
+  /** The server made that token itself at this start: no later start knows it, so it ends no sign-in. */
+  bootstrapGenerated?: boolean;
   /** Public base URL for the minted magic-link (falls back to the request host). */
   publicUrl?: string;
   /**
@@ -260,12 +264,19 @@ export interface AdminAuthOptions {
   consentSourceChoice?: (clientId: string) => Promise<{ editable: boolean; current: string | null; options: string[] } | null>;
   /** Applies the owner's pick before the approval is minted. Throws when the client is no longer eligible. */
   recordConsentSource?: (clientId: string, sourceId: string) => Promise<void>;
-  /** Mounts passkey sign-in (http/admin-passkey.ts). Unset → bootstrap and magic link only. */
+  /** Mounts passkey sign-in (http/admin-passkey.ts) and keeps sign-ins over a restart. Unset → bootstrap and magic link only, in memory. */
   storage?: Storage;
 }
 
 export interface AdminAuth {
-  /** True when the request carries a live admin session cookie. */
+  /** Once per start, before the first request: what an earlier start left is read only when nothing ended it meanwhile. */
+  startSignIns(): Promise<void>;
+  /**
+   * Reads the sign-ins a request carries from the brain; the server calls it before anything asks `requireAdmin`.
+   * False when they cannot be read: the request is then signed out.
+   */
+  admit(req: Request): Promise<boolean>;
+  /** True when the request carries a live admin session cookie, as `admit` last read it. */
   requireAdmin(req: Request): boolean;
   /**
    * Single-use consent for THIS `/authorize` request. A live admin session is
@@ -299,12 +310,22 @@ export interface AdminAuth {
   signGrantPlan(canonical: string): string;
 }
 
+const NOT_SAVED = "Your sign-in could not be saved, so you are not signed in. Try again in a minute.";
+
 const cooldownRefusal = (until: number): Response =>
   Response.json({ error: "cooldown", until: new Date(until).toISOString() }, { status: 403 });
 
 export function createAdminAuth(opts: AdminAuthOptions): AdminAuth {
   const bootstrapHash = createHash("sha256").update(opts.bootstrapToken).digest("hex");
+  const storage = opts.storage;
+  // By the hash of the cookie. With `storage` the brain decides (core/admin-sign-ins.ts) and this is what was last read
+  // of it, with what the person confirmed since.
   const sessions = new Map<string, AdminSession>();
+  const mark = openedWith(opts.bootstrapGenerated ? null : bootstrapHash);
+  /** Counts endings, so that a row read before one is not taken for a sign-in after it. */
+  let endings = 0;
+  /** Counts the times everybody was signed out, so that a sign-in under way then does not outlive it. */
+  let allEnded = 0;
   const nonces = new Map<string, number>(); // nonce → expiresAt
   const consumed = new Set<string>();
   // approval nonce → { fingerprint of the approved request, expiry }
@@ -330,17 +351,73 @@ export function createAdminAuth(opts: AdminAuthOptions): AdminAuth {
     }
   }
 
-  function newSession(ttl: number, kind: SessionKind, cred?: SessionCred): string {
+  /** The cookie value of a new sign-in; null when it cannot be kept, and then nobody is signed in. */
+  async function newSession(ttl: number, kind: SessionKind, cred?: SessionCred): Promise<string | null> {
     const id = randomBytes(32).toString("hex");
     const now = Date.now();
-    sessions.set(id, {
-      since: now,
+    const before = allEnded;
+    if (storage) {
+      try {
+        await saveSignIn(storage.engine(), { idHash: sha256Hex(id), kind, passkeyId: cred?.id ?? null, createdAt: now, expiresAt: now + ttl }, mark);
+      } catch (e) {
+        console.error("[admin] the sign-in could not be saved:", e instanceof Error ? e.message : e);
+        return null;
+      }
+      if (allEnded !== before) {
+        await endSignIns(storage.engine(), [sha256Hex(id)]).catch((e: unknown) => console.error("[admin] ending a sign-in failed:", e instanceof Error ? e.message : e));
+        return null;
+      }
+    }
+    sessions.set(sha256Hex(id), {
       exp: now + ttl,
+      since: now,
       kind,
       reauthUntil: kind === "passkey" ? 0 : now + OPERATOR_FRESH_MS,
       ...(cred ? { cred } : {}),
     });
     return id;
+  }
+
+  /** The hashes of the sign-in cookies a request carries. */
+  const carried = (req: Request): string[] =>
+    [...new Set(COOKIE_NAMES.flatMap((name) => readCookies(req, name)).filter((v) => /^[0-9a-f]{64}$/.test(v)).map(sha256Hex))];
+
+  let ready: Promise<void> | null = null;
+  function startOnce(): Promise<void> {
+    if (!storage) return Promise.resolve();
+    ready ??= startSignIns(storage.engine(), mark).catch((e: unknown) => { ready = null; throw e; });
+    return ready;
+  }
+
+  async function admit(req: Request): Promise<boolean> {
+    const ids = storage ? carried(req) : [];
+    if (!storage || ids.length === 0) return true;
+    try {
+      await startOnce();
+      for (;;) {
+        const before = endings;
+        const rows = new Map((await readSignIns(storage.engine(), ids, mark, Date.now())).map((r) => [r.idHash, r]));
+        const found = new Map<string, AdminSession>();
+        for (const row of rows.values()) {
+          if (sessions.has(row.idHash)) continue;
+          const key = row.passkeyId === null ? null : await getPasskey(storage.engine(), row.passkeyId);
+          if (row.passkeyId !== null && key === null) continue;
+          // Not fresh: what was confirmed before the restart is asked again.
+          found.set(row.idHash, {
+            exp: row.expiresAt, kind: row.kind, reauthUntil: 0, since: row.createdAt,
+            ...(key ? { cred: { id: key.id, createdVia: key.createdVia, initial: key.initial, createdAt: key.createdAt } } : {}),
+          });
+        }
+        if (endings !== before) continue;
+        for (const id of ids) if (!rows.has(id)) sessions.delete(id);
+        for (const [id, session] of found) sessions.set(id, session);
+        return true;
+      }
+    } catch (e) {
+      for (const id of ids) sessions.delete(id);
+      console.error("[admin] sign-ins could not be read:", e instanceof Error ? e.message : e);
+      return false;
+    }
   }
 
   /** Single-use, request-bound consent. Consumes the nonce it accepts. */
@@ -357,7 +434,7 @@ export function createAdminAuth(opts: AdminAuthOptions): AdminAuth {
   function liveSession(req: Request): { id: string; session: AdminSession } | null {
     // Any live one authorizes: a stale cookie from the old Path=/admin scope
     // is sent ahead of the live one and must not shadow it.
-    for (const id of COOKIE_NAMES.flatMap((name) => readCookies(req, name))) {
+    for (const id of carried(req)) {
       const session = sessions.get(id);
       if (session === undefined) continue;
       // The setting is read on every request, so lowering it ends an older session at once.
@@ -387,11 +464,12 @@ export function createAdminAuth(opts: AdminAuthOptions): AdminAuth {
   }
 
   const sessionApi: SessionApi = {
-    create(req, headers, kind, ttlMs, cred) {
-      const id = newSession(ttlMs, kind, cred);
+    async create(req, headers, kind, ttlMs, cred) {
+      const id = await newSession(ttlMs, kind, cred);
+      if (id === null) return false;
       headers.append("Set-Cookie", buildSetCookie(req, id, ttlMs));
       for (const clear of buildLegacyCookieClears(req)) headers.append("Set-Cookie", clear);
-      return id;
+      return true;
     },
     sessionOf: liveSession,
     markReauth(id, untilMs) {
@@ -399,6 +477,8 @@ export function createAdminAuth(opts: AdminAuthOptions): AdminAuth {
       if (s) s.reauthUntil = untilMs;
     },
     deleteForCredential(credentialId) {
+      // Their rows go with the passkey's (migration 286).
+      endings += 1;
       const killed: string[] = [];
       for (const [id, s] of sessions) {
         if (s.cred?.id === credentialId) {
@@ -410,7 +490,6 @@ export function createAdminAuth(opts: AdminAuthOptions): AdminAuth {
     },
   };
 
-  const storage = opts.storage;
   const passkey: PasskeyRoutes | null = storage
     ? createPasskeyRoutes({
         engine: () => storage.engine(),
@@ -461,7 +540,8 @@ export function createAdminAuth(opts: AdminAuthOptions): AdminAuth {
         return Response.json({ error: "Invalid token. Check your terminal output." }, { status: 401 });
       }
       const ttl = sessionTtlMs("bootstrap");
-      const id = newSession(ttl, "bootstrap");
+      const id = await newSession(ttl, "bootstrap");
+      if (id === null) return Response.json({ error: NOT_SAVED }, { status: 503 });
       const headers = new Headers();
       headers.append("Set-Cookie", buildSetCookie(req, id, ttl));
       for (const clear of buildLegacyCookieClears(req)) headers.append("Set-Cookie", clear);
@@ -503,7 +583,16 @@ export function createAdminAuth(opts: AdminAuthOptions): AdminAuth {
       nonces.delete(nonce);
       consumed.add(nonce);
       const ttl = sessionTtlMs("magic");
-      const id = newSession(ttl, "magic");
+      const before = allEnded;
+      const id = await newSession(ttl, "magic");
+      if (id === null) {
+        // Nobody came in with it, so the link still works, unless everybody was signed out meanwhile.
+        if (allEnded === before) {
+          consumed.delete(nonce);
+          nonces.set(nonce, exp);
+        }
+        return new Response(NOT_SAVED, { status: 503, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+      }
       const headers = new Headers({ Location: "/admin/" });
       headers.append("Set-Cookie", buildSetCookie(req, id, ttl));
       for (const clear of buildLegacyCookieClears(req)) headers.append("Set-Cookie", clear);
@@ -620,7 +709,15 @@ export function createAdminAuth(opts: AdminAuthOptions): AdminAuth {
     // yourself out needs no session check or cooldown: it can only take access away.
     if (p === "/admin/api/sign-out" && req.method === "POST") {
       if (!isSameOriginPost(req, url, opts.publicUrl)) return Response.json({ error: "Cross-origin request refused" }, { status: 403 });
-      for (const id of COOKIE_NAMES.flatMap((name) => readCookies(req, name))) sessions.delete(id);
+      const ids = carried(req);
+      try {
+        if (storage && ids.length > 0) await endSignIns(storage.engine(), ids);
+      } catch (e) {
+        console.error("[admin] the sign-out could not be saved:", e instanceof Error ? e.message : e);
+        return Response.json({ error: "not_signed_out" }, { status: 503 });
+      }
+      endings += 1;
+      for (const id of ids) sessions.delete(id);
       const headers = new Headers();
       headers.append("Set-Cookie", buildSetCookie(req, "", 0));
       for (const clear of buildLegacyCookieClears(req)) headers.append("Set-Cookie", clear);
@@ -640,8 +737,19 @@ export function createAdminAuth(opts: AdminAuthOptions): AdminAuth {
         // enough to remove the passkey that runs it.
         const cooldown = sessionCooldown(req);
         if (cooldown !== null) return cooldownRefusal(cooldown);
-        const count = sessions.size;
         const own = liveSession(req);
+        allEnded += 1;
+        nonces.clear();
+        let ended = sessions.size;
+        if (storage) {
+          try {
+            ended = await endOtherSignIns(storage.engine(), own ? [own.id] : [], Date.now()) + (own ? 1 : 0);
+          } catch (e) {
+            console.error("[admin] ending the admin sign-ins failed:", e instanceof Error ? e.message : e);
+            return Response.json({ error: "admin_not_signed_out" }, { status: 503 });
+          }
+        }
+        endings += 1;
         sessions.clear();
         approvals.clear();
         // An unredeemed magic link would otherwise mint a fresh session.
@@ -663,6 +771,17 @@ export function createAdminAuth(opts: AdminAuthOptions): AdminAuth {
             if (own) sessions.set(own.id, own.session);
             return Response.json({ error: "setup_links_left" }, { status: 503 });
           }
+          if (own) {
+            try {
+              await endSignIns(storage.engine(), [own.id]);
+              endings += 1;
+              sessions.delete(own.id);
+            } catch (e) {
+              console.error("[admin] ending this admin sign-in failed:", e instanceof Error ? e.message : e);
+              sessions.set(own.id, own.session);
+              return Response.json({ error: "admin_not_signed_out" }, { status: 503 });
+            }
+          }
           if (revoked > 0) {
             try {
               await recordAuthEvent(storage.engine(), {
@@ -678,7 +797,7 @@ export function createAdminAuth(opts: AdminAuthOptions): AdminAuth {
             }
           }
         }
-        return Response.json({ revoked_sessions: count });
+        return Response.json({ revoked_sessions: ended });
       };
       return passkey ? passkey.exclusive(signOut) : signOut();
     }
@@ -696,6 +815,8 @@ export function createAdminAuth(opts: AdminAuthOptions): AdminAuth {
   const planKey = createHmac("sha256", bootstrapHash).update("memrain grant plan v1").digest();
   const signGrantPlan = (canonical: string): string => createHmac("sha256", planKey).update(canonical).digest("hex");
   return {
+    startSignIns: startOnce,
+    admit,
     requireAdmin,
     consumeAuthorizeApproval,
     handleAuthRoute,

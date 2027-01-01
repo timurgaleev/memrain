@@ -508,12 +508,13 @@ describe("chat turn (P5-C1)", () => {
   // follow-up; fails_when=the model is paid to answer from nothing, a hold stays open or is settled above what was spent.
   it("a failed search ends as search_failed and calls no answer model", async () => {
     await page("mail/anna", "Anna wrote that the garden contract is signed on Friday.");
-    const s = stub((_i, n) => n === 2 ? "When is the garden contract signed?" : answer(["page://mail/anna"]));
+    const s = stub((_i, n) => n === 2 ? "On which day is the garden contract due?" : answer(["page://mail/anna"]));
     const first = await turn(ctx(s.fn), "when is the garden contract signed?");
     expect(first.result.status).toBe("ok");
     const query = failSearch();
     try {
-      const alone = await turn(ctx(s.fn), "when is the garden contract signed?");
+      // Other words than before: the same question is answered from the search cache, without a search.
+      const alone = await turn(ctx(s.fn), "who signs the garden contract?");
       expect(alone.result).toMatchObject({ status: "error", code: "search_failed", answer: "", cost_usd: 0 });
       expect(s.calls).toHaveLength(1);
       // The follow-up's rewrite was paid for and is booked; the answer call never starts.

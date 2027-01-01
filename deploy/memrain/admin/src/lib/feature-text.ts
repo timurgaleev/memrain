@@ -22,8 +22,8 @@ export interface FeatureText {
 
 export type FeatureId =
   | "digest" | "priorities" | "promises" | "replies"
-  | "chat" | "chat-share" | "rerank" | "search-mode" | "contextual"
-  | "connectors" | "facts" | "account-facts" | "people-pages" | "overnight" | "contradictions" | "agent"
+  | "chat" | "chat-share" | "search-mode"
+  | "connectors" | "facts" | "account-facts" | "people-pages" | "overnight" | "conversation-timeline" | "page-kinds" | "contradictions" | "agent"
   | "limit" | "alerts" | "oauth-approval" | "redaction"
   | "daemons" | "local-time" | "cycle" | "embed-gaps";
 
@@ -108,42 +108,18 @@ export const FEATURE_TEXT: Readonly<Record<FeatureId, FeatureText>> = {
     cost: "Free. The answer was already paid for when you asked.",
     off: "No new link can be made, and existing links stop opening.",
   },
-  rerank: {
-    name: "Best match first",
-    purpose: "A second look at the results puts the best match on top.",
+  "search-mode": {
+    name: "Search quality",
+    purpose: "Chooses how much work a search does to find the right page and put it first.",
     what: [
-      "A search first finds the pages that match. With this on, a model reads the top results against the question and sorts them again.",
+      "Basic finds pages by their words and their meaning. Balanced also puts the best match first: a model reads the top results against the question and sorts them again. It follows links between people, companies and projects too. Thorough sorts more results, returns everything it found, however long, and adds a short hidden description to each part of a page that is saved, so a search can find that part by its meaning.",
+      "Balanced suits most. Choose Basic when a search must cost next to nothing, and Thorough when long documents hide the answer. The descriptions are made for pages saved from then on; older pages stay as they are.",
     ],
     example: "A search for \"notice period office\" shows the clause in the lease before the ten mails that only mention the office.",
-    reads: "The question and the text of the top results, which the person searching may read anyway.",
-    sees: "The person or the AI app that searches. Nothing new is stored.",
-    cost: "A little for each search. The price depends on the model, which is chosen on this page.",
-    off: "Searches are faster and cost next to nothing. Results stay in the order the first step gives.",
-  },
-  "search-mode": {
-    name: "Search depth",
-    purpose: "Chooses how much AI a search may use to find the right page.",
-    what: [
-      "Basic finds pages by their words and their meaning, without asking an AI model to judge them. Balanced also sorts the results again and follows links between people, companies and projects. Thorough also rewrites the question in several ways before it searches.",
-      "Start with Basic. Choose Balanced when the right page is found but often too far down. Choose Thorough when you ask in other words than the pages use.",
-    ],
-    reads: "The question and the results.",
-    sees: "You, or the AI app that searches.",
-    cost: "Basic costs less than a cent for a thousand searches. Balanced and Thorough make one or more small AI calls for each search.",
-    off: "There is no off: Basic is the smallest setting.",
-  },
-  contextual: {
-    name: "Search hints",
-    purpose: "Adds a short hidden description to each part of a long document, so a search can find that part by its meaning.",
-    what: [
-      "Memrain searches a long document part by part, and one part on its own can be unclear. An AI model writes one line that says what the part belongs to. The line is used only for searching and is not shown on the page.",
-      "It works on pages saved from now on. For older pages, whoever runs the server has to prepare them again.",
-    ],
-    example: "The passage \"The deadline moves to June\" gets the hint \"From the project plan for the new website\", so a search for the website's deadline finds it.",
-    reads: "The full text of every page that is saved.",
-    sees: "Nobody. The hints only help the search.",
-    cost: "One small AI call for every part of a page that is saved. A large import costs most, so watch the first one.",
-    off: "New pages are saved without hints. Hints already made stay in use.",
+    reads: "The question and the results. For the descriptions, Thorough also reads the full text of every page that is saved.",
+    sees: "You, or the AI app that searches. The descriptions are not shown on the page.",
+    cost: "Basic costs less than a cent for a thousand searches. Balanced and Thorough make one small AI call for each search. Thorough makes one more for every part of a page that is saved, so a large import costs most.",
+    off: "There is no off: Basic is the smallest setting. Descriptions already made stay in use.",
   },
 
   connectors: {
@@ -199,16 +175,42 @@ export const FEATURE_TEXT: Readonly<Record<FeatureId, FeatureText>> = {
   },
   overnight: {
     name: "Overnight insights",
-    purpose: "At night, AI reads what is already saved and writes new pages from it: summaries, recurring themes, outdated opinions.",
+    purpose: "At night, AI reads what was saved and writes down what is worth keeping: takeaways, recurring themes, summaries.",
     what: [
-      "Each of the seven steps has its own switch. Start with one and look at its pages for a week before switching on the next. Only the timeline does not wait for the night: it runs when you save a conversation.",
-      "Every page names its sources and is marked as written by AI. Only Expand short pages changes a page that exists, and the earlier version is kept.",
+      "The main switch starts with one part, Takeaways from recent conversations. Look at its pages for a week, then add other parts in the settings. Switching the main switch off stops every part, and each part keeps its choice for the next time.",
+      "Nothing is paid for twice: a page is written again only when something new was saved about it. Every page names its sources and is marked as written by AI. A page you wrote yourself keeps its words; an addition stands in a section of its own.",
     ],
     example: "Recurring themes notices that three conversations in a month mention the same delivery problem, and writes one page that links to all three.",
     reads: "What is saved in your Memrain. Never pages that are closed to AI.",
     sees: "You, and the AI apps that may read the source the page is saved in.",
-    cost: "Of all features this one can cost the most. Each step stops at its own limit, and all of them stay inside the daily limit.",
-    off: "No new page is written. Existing pages stay.",
+    cost: "Takeaways alone usually cost a few cents a night. Every other part adds its own cost. Each part stops at its own limit, and all of them stay inside the daily limit.",
+    off: "No part runs and no new page is written. Existing pages stay, and so does the choice made for each part.",
+  },
+  "page-kinds": {
+    name: "Kinds of pages",
+    purpose: "Sorts pages into people, meetings, notes and the kinds you need, such as contracts or customers.",
+    what: [
+      "Every page has a kind. You filter the page list by it, and apps use it to find the right page. Some kinds come with Memrain; you add the others and decide what each is called.",
+      "A kind can have folders: a new page saved there gets the kind by itself. Notes that are there already can change with it. Before anything changes, you see how many pages it is and which.",
+    ],
+    example: "We found 120 notes in contracts. Make them a kind of their own? The page list then offers Contracts beside Meetings and People.",
+    reads: "Only the address and the kind of a page.",
+    sees: "You, and the AI apps that may read the pages. Only you change the list.",
+    cost: "Free. Adding or changing a kind starts no paid reading, and no page is written or prepared for search again.",
+    off: "There is nothing to turn off. When a kind is removed, its pages stay with their word.",
+  },
+  "conversation-timeline": {
+    name: "Timeline from conversations",
+    purpose: "Adds what happened, when and with whom to the timeline as soon as you save a conversation.",
+    what: [
+      "An AI model reads the saved conversation once and writes its events down with the date and the people. It does not wait for the night.",
+      "A calendar invitation costs nothing: it becomes one event when the meeting is over.",
+    ],
+    example: "After a call is saved, the timeline has an entry on 3 March: Anna Berg and Mark Lind agreed on the new delivery date.",
+    reads: "Conversations you save, and recordings that arrive. Never pages that are closed to AI.",
+    sees: "You, and the AI apps that may read the source the conversation is saved in.",
+    cost: "One AI call for each conversation saved. All of them stay inside the daily limit.",
+    off: "No new event is added from conversations. The events already on the timeline stay.",
   },
   contradictions: {
     name: "Contradictions to check",

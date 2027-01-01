@@ -7,6 +7,7 @@
  * Untrusted turn text is run through the shared prompt-injection sanitizer and
  * fenced in <turn>…</turn> before the model sees it.
  */
+import { withoutOwnText } from "./own-text.ts";
 import { bodyOptsOut, pageOptOutSql } from "./model-read-opt-out.ts";
 import type { Storage } from "./storage.ts";
 import { createHash } from "node:crypto";
@@ -33,9 +34,9 @@ import { PAGE_MIRROR_PATH_SQL, isSynthesizedPageSlug } from "./page-index.ts";
 import { quarantineFilterFragment } from "./quarantine.ts";
 import {
   assessContentSanity,
-  resolveDisabledPatterns,
   resolveOperatorLiterals,
   resolveSanityThresholds,
+  skippedPatterns,
   sanityGateEnabled,
 } from "./content-sanity.ts";
 import {
@@ -1514,7 +1515,7 @@ async function isQuarantinedPage(
     body: row.markdown_body,
     title: row?.title ?? "",
     extra_literals: resolveOperatorLiterals(),
-    disabled_patterns: resolveDisabledPatterns(),
+    disabled_patterns: skippedPatterns(),
     ...resolveSanityThresholds(),
   }).shouldQuarantine;
 }
@@ -1557,8 +1558,10 @@ async function extractFactsForPageRun(
   const cap = opts.maxBudgetUsd ?? perWriteBudgetUsd();
   const budget = new BudgetTracker(cap, "facts-extract:on-write");
   // A document is read without the header its page adds; its title goes along with every window.
-  const document = opts.type === DOCUMENT_PAGE_TYPE ? documentParts(opts.body) : null;
-  const windows = extractionWindows(opts.slug, document?.text ?? opts.body, opts.maxWindows ?? factsMaxWindows());
+  // A note somebody added is not said by the sender, a speaker or the file. A plain note has nobody it could be laid to.
+  const text = opts.type === "note" ? opts.body : withoutOwnText(opts.body);
+  const document = opts.type === DOCUMENT_PAGE_TYPE ? documentParts(text) : null;
+  const windows = extractionWindows(opts.slug, document?.text ?? text, opts.maxWindows ?? factsMaxWindows());
   const sourceId = opts.sourceId ?? "default";
   const expectedHash = opts.expectedContentHash ?? createHash("sha256").update(opts.body, "utf8").digest("hex");
   const held = () => isQuarantinedPage(storage, opts.slug, sourceId, expectedHash);
@@ -1661,7 +1664,7 @@ async function extractFactsForPageRun(
     declinedRanges.push({ start, end });
     process.stderr.write(`[facts-extract] ${opts.slug}: the model declined chars ${start}-${end}; skipped\n`);
     await writeFactsAbsorbLog(storage.engine(), opts.slug, "model_declined",
-      `chars ${start}-${end} of ${opts.body.length} declined (model=${model})`, sourceId);
+      `chars ${start}-${end} of ${text.length} declined (model=${model})`, sourceId);
   };
 
   let stopped = false;
@@ -1677,7 +1680,7 @@ async function extractFactsForPageRun(
       heldMidway = true;
       break;
     }
-    const start = opts.body.indexOf(window, readThrough);
+    const start = text.indexOf(window, readThrough);
     const windowStart = start < 0 ? readThrough : start;
     const windowEnd = windowStart + Math.min(window.length, EXTRACT_WINDOW_CHARS);
     if (window.slice(0, EXTRACT_WINDOW_CHARS).trim() === "") {
@@ -1699,7 +1702,7 @@ async function extractFactsForPageRun(
       await refusedLog(windowsRun);
       if (windowsRun === 0 && absorbed === null) {
         return {
-          truncated_chars: Math.max(0, opts.body.length - readThrough),
+          truncated_chars: Math.max(0, text.length - readThrough),
           factsWritten: 0,
           factsSkipped: 0,
           factsFailed: 0,
@@ -1775,7 +1778,7 @@ async function extractFactsForPageRun(
   }
   if (windowsRun === 0 && absorbed !== null && absorbed !== "budget_exhausted") {
     return {
-      truncated_chars: Math.max(0, opts.body.length - readThrough),
+      truncated_chars: Math.max(0, text.length - readThrough),
       factsWritten: 0,
       factsSkipped: 0,
       factsFailed: 0,
@@ -1788,7 +1791,7 @@ async function extractFactsForPageRun(
   if (heldMidway || await held()) {
     return { held: true, factsWritten: 0, factsSkipped: facts.length, factsFailed: 0,
       spentUsd: Number(budget.totalSpent().toFixed(6)), absorbed, windowsRun, junkSkipped,
-      truncated_chars: Math.max(0, opts.body.length - readThrough) };
+      truncated_chars: Math.max(0, text.length - readThrough) };
   }
   // A run the cap stopped is marked before its facts land; no mark, no facts
   // (they would hide the unread windows from the backfill).
@@ -1796,7 +1799,7 @@ async function extractFactsForPageRun(
       && !(await markPageCut(storage, { slug: opts.slug, sourceId, contentHash: expectedHash }))) {
     return { factsWritten: 0, factsSkipped: facts.length, factsFailed: facts.length,
       spentUsd: Number(budget.totalSpent().toFixed(6)), absorbed, windowsRun, junkSkipped,
-      truncated_chars: Math.max(0, opts.body.length - readThrough) };
+      truncated_chars: Math.max(0, text.length - readThrough) };
   }
   const attribution = await transcriptAttribution(storage, opts.slug, sourceId);
   const attributedFacts = attribution.agent
@@ -1842,7 +1845,7 @@ async function extractFactsForPageRun(
     absorbed,
     windowsRun,
     junkSkipped,
-    truncated_chars: Math.max(0, opts.body.length - readThrough),
+    truncated_chars: Math.max(0, text.length - readThrough),
     ...(declinedRanges.length ? { declinedRanges } : {}),
   };
 }

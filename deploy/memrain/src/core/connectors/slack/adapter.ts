@@ -797,11 +797,12 @@ class Adapter implements SyncAdapter {
           ...(truncated ? { truncated: true } : {}),
         },
       );
-      if (group && page.loop?.kind === "chat") {
+      for (const loop of [page.loop, page.earlier?.loop]) {
+        if (!group || loop?.kind !== "chat") continue;
         // One signal per message, in time order: which of the others' messages are to the person.
         const toPerson = addressedTo(self, messages, replies);
         const inOrder = [...chat.messages].sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts));
-        page.loop.messages.forEach((m, i) => { m.toMe = m.mine || toPerson.has(inOrder[i]!.id); });
+        loop.messages.forEach((m, i) => { m.toMe = m.mine || toPerson.has(inOrder[i]!.id); });
       }
       return { ...syncItemFromPage(page, version, { enrich: true }), ...await this.messageLink(client, info.id, messages[0]?.ts) };
     } catch (e) {

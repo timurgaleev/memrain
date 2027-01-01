@@ -1,10 +1,13 @@
 import { useId } from "react";
+import { automationApi } from "../api-automation.ts";
 import { Control, LocalTimeLine, MainControl, Needs, featureFacts, type FeatureFacts, type FeatureState } from "../components/FeatureControls.tsx";
+import { SavedQuestions } from "../components/SavedQuestions.tsx";
+import { PageKinds } from "../components/PageKinds.tsx";
 import { PageIntro } from "../components/PageIntro.tsx";
 import { PromiseCounts } from "../components/PromiseCounts.tsx";
-import { advancedHref, countOn, isOn, type Feature } from "../lib/features.ts";
+import { advancedHref, countOn, type Feature } from "../lib/features.ts";
 import { plainLabel } from "../lib/settings.ts";
-import { SearchRankingCard } from "./SearchRanking.tsx";
+import { SearchQualityCard } from "./SearchQuality.tsx";
 
 /** One feature on its own page: its switch, what it does and costs, and every setting it has. */
 export function FeatureDetail({ f, st }: { f: Feature; st: FeatureState }) {
@@ -31,7 +34,9 @@ export function FeatureDetail({ f, st }: { f: Feature; st: FeatureState }) {
             {text("If you turn it off", f.off)}
           </div>
           <div className="feature-side">
-            {f.id === "rerank" && <SearchRankingCard version={`${facts.main && isOn(facts.main.s)}:${st.rerank}`} onSaved={st.refresh} />}
+            {f.id === "search-mode" && <SearchQualityCard st={st} />}
+            {f.id === "overnight" && <SavedQuestions load={automationApi.savedQuestions} send={automationApi.changeQuestion} />}
+            {f.id === "page-kinds" && <PageKinds say={st.say} />}
             {facts.rest.length > 0 && <SettingsPanel f={f} facts={facts} st={st} />}
           </div>
         </div>
@@ -50,10 +55,7 @@ function SwitchPanel({ f, facts, st }: { f: Feature; facts: FeatureFacts; st: Fe
       {main && (
         <div className="feature-head">
           <span className="feature-name">{f.name}</span>
-          {/* Its own card below switches it, with the choice of model. */}
-          {f.id === "rerank"
-            ? <span className={`setting-state state-${isOn(main.s) ? "on" : "off"}`}>{isOn(main.s) ? "On" : "Off"}</span>
-            : <MainControl f={f} row={main} st={st} waiting={facts.waiting} />}
+          <MainControl f={f} row={main} st={st} waiting={facts.waiting} />
         </div>
       )}
       {accounts && <p className="feature-purpose">{accounts}</p>}
@@ -75,7 +77,7 @@ function SettingsPanel({ f, facts, st }: { f: Feature; facts: FeatureFacts; st: 
     <section className="panel feature-panel" aria-labelledby={id}>
       <div className="panel-head">
         <h2 className="panel-title" id={id}>Settings</h2>
-        {switches.length > 0 && <span className="muted small">{countOn(switches)} on</span>}
+        {switches.length > 0 && <span className="muted small">{countOn(switches)} {facts.stopped ? "chosen" : "on"}</span>}
       </div>
       {f.id === "local-time" && <LocalTimeLine settings={st.ctx.settings} />}
       <ul className="feature-items">
@@ -85,13 +87,12 @@ function SettingsPanel({ f, facts, st }: { f: Feature; facts: FeatureFacts; st: 
             <li key={row.s.key}>
               <div className="feature-item">
                 <span className="feature-item-name">{name}</span>
-                <Control row={row} name={name} st={st} />
+                <Control row={row} name={name} st={st} waiting={facts.stopped} />
               </div>
               {row.item.help && <p className="setting-note">{row.item.help}</p>}
               {st.failures[row.s.key] && <p className="setting-error" role="alert">{st.failures[row.s.key]}</p>}
               <p className="feature-item-foot">
                 {row.s.paid && row.item.price && <><span className="feature-cost">{row.item.price(facts.caps)}</span> · </>}
-                {row.item.also && <><a href={advancedHref(row.item.also.key)}>{row.item.also.label}</a> · </>}
                 <a href={advancedHref(row.s.key)} aria-label={`Advanced setting: ${name}`}>Advanced</a>
               </p>
             </li>

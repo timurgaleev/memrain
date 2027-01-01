@@ -11,7 +11,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AuthInfo } from "../src/core/auth-info.ts";
 import { _resetHandlersForTesting, getHandler } from "../src/core/jobs/handlers.ts";
-import type { JobRow } from "../src/core/jobs/types.ts";
+import { UnrecoverableJobError, type JobRow } from "../src/core/jobs/types.ts";
+import { deletePage, getPage } from "../src/core/pages.ts";
+import { purgeDeletedPages } from "../src/core/pages-purge.ts";
+import { allowAgain } from "../src/core/purged-items.ts";
 import { Storage } from "../src/core/storage.ts";
 import { pushEndpoint, resolvePushPath, transcriptPushMaxBytes } from "../src/core/transcripts/push.ts";
 import * as pageIndex from "../src/core/page-index.ts";
@@ -55,7 +58,7 @@ describe("POST /ingest transcript push", () => {
     _resetHandlersForTesting();
   });
 
-  const deps = (auth: AuthInfo) => ({ storage, authInfo: auth, allowRequest: () => true, clientIp: "1.2.3.4" });
+  const deps = (auth: AuthInfo) => ({ storage, authInfo: auth, allowRequest: () => true });
   const jobs = async () =>
     (await storage.engine().query<{ id: string; kind: string; payload: unknown }>(`SELECT id, kind, payload::text AS payload FROM jobs`)).rows;
 
@@ -85,6 +88,27 @@ describe("POST /ingest transcript push", () => {
       `SELECT slug, source_id, type FROM pages`,
     );
     expect(pages.rows).toEqual([{ slug: "transcripts/claude-code/cc-fixture-session-1-p1", source_id: "default", type: "conversation" }]);
+  });
+
+  it("says what became of a log sent before, and sends a failed one to the queue again", async () => {
+    const { auth: laptop } = await mintIngestPat(storage.engine(), { name: "laptop-1" });
+    const push = async () => (await (await handleIngestRoute(pushReq(claudeRaw), deps(laptop))).json()) as Record<string, unknown>;
+    const status = async () => (await storage.engine().query<{ status: string }>(`SELECT status FROM jobs WHERE kind = $1`, [TRANSCRIPTS_INGEST_JOB_KIND])).rows.map((r) => r.status);
+    const first = await push();
+    expect(first).toMatchObject({ queued: true, status: "pending" });
+
+    expect(await push()).toMatchObject({ job_id: first.job_id, queued: false, status: "pending" });
+
+    await runJob(String(first.job_id));
+    await storage.engine().query(`UPDATE jobs SET status = 'succeeded', finished_at = now()`);
+    const stored = await push();
+    expect(stored).toMatchObject({ queued: false, status: "succeeded" });
+    expect(String(stored.message)).not.toContain("queued for ingestion");
+    expect(await status()).toEqual(["succeeded"]);
+
+    await storage.engine().query(`UPDATE jobs SET status = 'failed', last_error = 'the model was away', finished_at = now()`);
+    expect(await push()).toMatchObject({ job_id: first.job_id, queued: true, status: "pending" });
+    expect(await status()).toEqual(["pending"]);
   });
 
   it("takes a log over the capture cap, within its own cap", async () => {
@@ -145,6 +169,117 @@ describe("POST /ingest transcript push", () => {
     const payload = JSON.parse(String((await jobs())[0]!.payload)) as Record<string, unknown>;
     expect("budget_usd_per_day" in payload).toBe(false);
     expect("spend_id" in payload).toBe(false);
+  });
+
+  // Value: protects=a log that failed before an update; fails_when=sent again, it runs on what the older release made of it.
+  it("runs a failed log that is sent again on what this release reads in it", async () => {
+    const { auth: laptop } = await mintIngestPat(storage.engine(), { name: "laptop-1" });
+    const push = async () => (await (await handleIngestRoute(pushReq(claudeRaw), deps(laptop))).json()) as Record<string, unknown>;
+    const id = String((await push()).job_id);
+    const fresh = (await jobs())[0]!.payload;
+    await storage.engine().query(`UPDATE jobs SET payload = jsonb_set(payload, '{sessions,0,messages}', '[]'::jsonb) || '{"sealed_originals": "old"}'::jsonb`);
+    // Not while it still waits: its run may have begun.
+    await push();
+    expect((await jobs())[0]!.payload).not.toEqual(fresh);
+    await storage.engine().query(`UPDATE jobs SET status = 'failed', finished_at = now()`);
+    expect(await push()).toMatchObject({ job_id: id, queued: true });
+    expect(await jobs()).toMatchObject([{ id, payload: fresh }]);
+  });
+
+  // Value: protects=a conversation let in again after it was deleted for good; fails_when=the refused log counts as stored and is never run again.
+  it("fails the job of a conversation that was deleted for good, and stores it once it is let in", async () => {
+    const { auth: laptop } = await mintIngestPat(storage.engine(), { name: "laptop-1" });
+    const push = async () => (await (await handleIngestRoute(pushReq(claudeRaw), deps(laptop))).json()) as Record<string, unknown>;
+    await storage.engine().query(`INSERT INTO page_purges (source_id, content_hash, slug, purge_id) VALUES ('default', 'x', 'transcripts/claude-code/cc-fixture-session-1-p1', gen_random_uuid())`);
+    const id = String((await push()).job_id);
+    await expect(runJob(id)).rejects.toThrow("1 of 1 session(s) not saved: invalid_params");
+    await expect(runJob(id)).rejects.toBeInstanceOf(UnrecoverableJobError);
+    await storage.engine().query(`UPDATE jobs SET status = 'failed', finished_at = now()`);
+    await storage.engine().query(`DELETE FROM page_purges`);
+    expect(await push()).toMatchObject({ job_id: id, queued: true });
+    expect(await runJob(id)).toMatchObject({ parts_written: 1, sessions_failed: 0 });
+  });
+
+  // Value: protects=a conversation let in again after it was stored once; fails_when=its old success answers for it and nothing is stored.
+  it("stores a log again that was stored, deleted for good and let in again", async () => {
+    const { auth: laptop } = await mintIngestPat(storage.engine(), { name: "laptop-1" });
+    const push = async () => (await (await handleIngestRoute(pushReq(claudeRaw), deps(laptop))).json()) as Record<string, unknown>;
+    const slug = "transcripts/claude-code/cc-fixture-session-1-p1";
+    const id = String((await push()).job_id);
+    await runJob(id);
+    await storage.engine().query(`UPDATE jobs SET status = 'succeeded', finished_at = now()`);
+    await deletePage(storage, slug, "person");
+    await purgeDeletedPages(storage.engine(), 0, undefined, { slugs: [slug], tombstone: true });
+    // Deleted for good: it stays out.
+    expect(await push()).toMatchObject({ queued: false, status: "succeeded" });
+    expect(await allowAgain(storage.engine(), "default", slug.replace(/-p1$/, ""))).toBeGreaterThan(0);
+    expect(await push()).toMatchObject({ job_id: id, queued: true, status: "pending" });
+    expect(await runJob(id)).toMatchObject({ parts_written: 1 });
+    await storage.engine().query(`UPDATE jobs SET status = 'succeeded', finished_at = now()`);
+    expect(await push()).toMatchObject({ queued: false, status: "succeeded" });
+  });
+
+  // Value: protects=words only an earlier log has; fails_when=an import older than the saved one writes nothing and counts as stored.
+  it("adds what only an earlier log has when it runs after a newer one of its conversation", async () => {
+    const { auth: laptop } = await mintIngestPat(storage.engine(), { name: "laptop-1" });
+    const line = (uuid: string, text: string) => JSON.stringify({ type: "user", sessionId: "again-1", uuid, timestamp: "2026-04-02T08:00:00Z", message: { role: "user", content: text } });
+    const push = async (log: string) => String(((await (await handleIngestRoute(pushReq(log), deps(laptop))).json()) as Record<string, unknown>).job_id);
+    const [one, two] = [line("a", "alfa words"), line("b", "bravo words")];
+    const both = await push(`${one}\n${two}\n`);
+    const alone = await push(`${one}\n`);
+    await runJob(alone);
+    expect(await runJob(both)).toMatchObject({ parts_written: 1 });
+    expect((await getPage(storage, "transcripts/claude-code/again-1-p1"))!.markdown_body).toContain("bravo words");
+  });
+
+  // Value: protects=words a run left out and still counted as stored; fails_when=that old success answers for the log.
+  it("runs a log again whose job succeeded without saving every session", async () => {
+    const { auth: laptop } = await mintIngestPat(storage.engine(), { name: "laptop-1" });
+    const line = (uuid: string, text: string) => JSON.stringify({ type: "user", sessionId: "left-1", uuid, timestamp: "2026-04-02T08:00:00Z", message: { role: "user", content: text } });
+    const push = async (log: string) => (await (await handleIngestRoute(pushReq(log), deps(laptop))).json()) as Record<string, unknown>;
+    const [one, two] = [line("a", "alfa words"), line("b", "bravo words")];
+    const both = String((await push(`${one}\n${two}\n`)).job_id);
+    await runJob(String((await push(`${one}\n`)).job_id));
+    for (const left of ["sessions_older", "sessions_failed", "sessions_rejected"]) {
+      await storage.engine().query(`UPDATE jobs SET status = 'succeeded', finished_at = now(), result = $2::text::jsonb WHERE id = $1`, [both, JSON.stringify({ sessions: 1, [left]: 1 })]);
+      expect(await push(`${one}\n${two}\n`)).toMatchObject({ job_id: both, queued: true, status: "pending" });
+    }
+    const result = await runJob(both);
+    expect((await getPage(storage, "transcripts/claude-code/left-1-p1"))!.markdown_body).toMatch(/alfa words[\s\S]*bravo words/);
+    await storage.engine().query(`UPDATE jobs SET status = 'succeeded', finished_at = now(), result = $2::text::jsonb WHERE id = $1`, [both, JSON.stringify(result)]);
+    expect(await push(`${one}\n${two}\n`)).toMatchObject({ queued: false, status: "succeeded" });
+  });
+
+  // Value: protects=a later text of a message; fails_when=a failed log that is sent again counts as the newest one.
+  it("does not put an older text back when a failed log is sent again", async () => {
+    const { auth: laptop } = await mintIngestPat(storage.engine(), { name: "laptop-1" });
+    const line = (text: string) => `${JSON.stringify({ type: "user", sessionId: "order-1", uuid: "m", timestamp: "2026-04-02T08:00:00Z", message: { role: "user", content: text } })}\n`;
+    const push = async (log: string) => String(((await (await handleIngestRoute(pushReq(log), deps(laptop))).json()) as Record<string, unknown>).job_id);
+    const old = await push(line("ship Friday"));
+    await storage.engine().query(`UPDATE jobs SET status = 'failed', finished_at = now() WHERE id = $1`, [old]);
+    await runJob(await push(line("ship Friday, not Monday")));
+    expect(await push(line("ship Friday"))).toBe(old);
+    await runJob(old);
+    const text = (await getPage(storage, "transcripts/claude-code/order-1-p1"))!.markdown_body;
+    expect(text.match(/ship .*/g)).toEqual(["ship Friday, not Monday"]);
+  });
+
+  // Value: protects=a saved log in search; fails_when=search could not take a part in and nothing tries again while the cycle is off.
+  it("hands a part that search could not take in to a job of its own", async () => {
+    const { auth: laptop } = await mintIngestPat(storage.engine(), { name: "laptop-1" });
+    const id = String(((await (await handleIngestRoute(pushReq(claudeRaw), deps(laptop))).json()) as Record<string, unknown>).job_id);
+    const mirror = spyOn(pageIndex, "mirrorPage").mockResolvedValue(false);
+    const waiting = async () => (await storage.engine().query<{ status: string; payload: Record<string, unknown> }>(`SELECT status, payload FROM jobs WHERE kind = 'page_mirror'`)).rows;
+    try {
+      expect(await runJob(id)).toMatchObject({ parts_written: 1, mirror_failures: 1 });
+      expect(await waiting()).toMatchObject([{ status: "pending", payload: { slug: "transcripts/claude-code/cc-fixture-session-1-p1", remote: true, spendBy: "laptop-1" } }]);
+      // Once more by then: the same one, not a second.
+      await storage.engine().query(`UPDATE jobs SET status = 'failed' WHERE kind = 'page_mirror'`);
+      expect(await runJob(id)).toMatchObject({ parts_written: 0, mirror_failures: 1 });
+      expect(await waiting()).toMatchObject([{ status: "pending" }]);
+    } finally {
+      mirror.mockRestore();
+    }
   });
 
   it("an aborted transcripts_ingest attempt writes no page", async () => {
@@ -309,6 +444,17 @@ describe("memrain transcripts push", () => {
     expect(headers.authorization).toBe("Bearer mrn_test_token_value");
     expect(lastJson()).toMatchObject({ ok: true, job_id: "ingest:transcript:x:y" });
     expect(JSON.stringify(log.mock.calls)).not.toContain("mrn_test_token_value");
+  });
+
+  it("does not say queued for a log the server has already", async () => {
+    const answer = { job_id: "ingest:transcript:x:y", sessions: 1, parts: 1, queued: false, status: "succeeded", message: "This text was sent before and is stored." };
+    const fetchFn = async () => Response.json(answer, { status: 202 });
+    expect(await runTranscripts({ sub: "push", file: logPath, url: "https://brain.example.com", tokenFile, json: true, pushRoots: roots, fetchFn })).toBe(0);
+    expect(lastJson()).toMatchObject({ ok: true, queued: false, job_status: "succeeded" });
+    expect(await runTranscripts({ sub: "push", file: logPath, url: "https://brain.example.com", tokenFile, pushRoots: roots, fetchFn })).toBe(0);
+    const line = String(log.mock.calls.at(-1)![0]);
+    expect(line).toContain("sent before and is stored");
+    expect(line).not.toContain("queued as");
   });
 
   it("refuses a token file other users can read", async () => {

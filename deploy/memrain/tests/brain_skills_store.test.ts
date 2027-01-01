@@ -11,6 +11,9 @@
 import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import { checkSkillText, manageSkill, servedBrainSkills, type SkillCaller } from "../src/core/skills-store/store.ts";
+import { DEFAULT_SKILLS_DIR, listSkillCatalog } from "../src/core/skillpack/brain-resident.ts";
+import { loadPackBenchmark } from "../src/core/skillopt/benchmark.ts";
+import { routeByTriggers } from "../src/core/skillpack/routing-eval.ts";
 
 setDefaultTimeout(60_000);
 
@@ -41,6 +44,29 @@ describe("skill check", () => {
     expect(ok.private_names).toEqual(["Alice Liddell"]);
   });
 
+  it("warns when the skill would not be found, and still passes it", async () => {
+    const rules = async (body: string) => {
+      const r = await checkSkillText("invoice-routine", body, caller());
+      expect(r.ok).toBe(true);
+      return r.warnings.map((w) => `${w.rule}: ${w.detail}`);
+    };
+    const examples = (...list: string[]) => skill("invoice-routine", "", ["sort my invoices"]).replace("tools:\n", `examples:\n${list.map((x) => `  - "${x}"`).join("\n")}\ntools:\n`);
+    expect(await rules(examples("Please sort my invoices for May", "can you sort my invoices", "Sort my invoices, oldest first"))).toEqual([]);
+    const missed = await rules(examples("Please sort my invoices for May", "Put the bills in order", "Sort my invoices, oldest first"));
+    expect(missed).toEqual(["not-found: 1 of 3 example requests does not lead to this skill (example 2); add a trigger worded like it"]);
+    expect((await rules(skill("invoice-routine", "", ["sort my invoices"])))[0]).toStartWith("examples-few: ");
+    expect((await rules(skill("invoice-routine", "", ["TODO a trigger"]))).join()).toContain("placeholder-left: ");
+    expect((await rules(skill("invoice-routine").replace(/triggers:\n.*\n/, ""))).join()).toContain("triggers-missing: ");
+  });
+
+  it("warns when it takes a request that belongs to a shipped skill", async () => {
+    const shipped = listSkillCatalog().skills;
+    const theirs = loadPackBenchmark(DEFAULT_SKILLS_DIR).cases.find((c) => c.expected_skill !== null && routeByTriggers(c.intent, shipped).kind === "match")!;
+    const r = await checkSkillText("greedy-routine", skill("greedy-routine", "", [theirs.intent]), caller());
+    expect(r.warnings.find((w) => w.rule === "takes-requests")?.detail).toContain(theirs.expected_skill!);
+    expect((await checkSkillText("quiet-routine", skill("quiet-routine"), caller())).warnings.map((w) => w.rule)).not.toContain("takes-requests");
+  });
+
   it("refuses shadowing, unknown tools, secrets and steering", async () => {
     const shadow = await checkSkillText("query", skill("query"), caller());
     expect(shadow.errors.map((e) => e.rule)).toContain("shadows-shipped-skill");
@@ -68,7 +94,9 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       // An agent never puts a version live; the owner does on the host.
       await expect(manageSkill(e, me, { action: "enable", name: "invoice-routine" })).rejects.toThrow("cannot put a skill live");
       expect((await manageSkill(e, me, { action: "check", name: "invoice-routine" })).state).toBe("checked");
-      await manageSkill(e, me, { action: "enable", name: "invoice-routine", humanApproved: true });
+      const live = await manageSkill(e, me, { action: "enable", name: "invoice-routine", humanApproved: true });
+      // The call it names is one get_skill takes: the argument is called name.
+      expect(live.served_by).toBe('get_skill {"name": "invoice-routine"}');
       expect((await servedBrainSkills(e, me)).map((s) => [s.name, s.version])).toEqual([["invoice-routine", 1]]);
 
       // A body edited after its check never goes live.
@@ -105,6 +133,9 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await manageSkill(e, ann, { action: "enable", name: "ann-notes", humanApproved: true });
       expect((await servedBrainSkills(e, ann)).map((s) => s.name)).toEqual(["ann-notes"]);
       expect((await servedBrainSkills(e, bob)).map((s) => s.name)).toEqual([]);
+      // Bob's skill with Ann's trigger: nothing tells Bob that Ann has one.
+      await manageSkill(e, bob, { action: "draft", name: "bob-notes", body: skill("bob-notes", "", ["run the ann-notes routine"]) });
+      expect(JSON.stringify((await manageSkill(e, bob, { action: "check", name: "bob-notes" })).report)).not.toContain("ann-notes");
       await expect(manageSkill(e, bob, { action: "enable", name: "ann-notes", humanApproved: true })).rejects.toThrow("another member");
       expect((await servedBrainSkills(e, caller())).map((s) => s.name)).toEqual([]);
     } finally {

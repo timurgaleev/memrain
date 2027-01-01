@@ -29,7 +29,7 @@
 import type { CodeSymbol } from "./chunkers/code.ts";
 import type { CodeLanguage } from "./chunkers/parsers.ts";
 import type { ExtractedEntity } from "./entities.ts";
-import { getParser, withParsedTree } from "./chunkers/parsers.ts";
+import { getParser, isJsFamily, withParsedTree } from "./chunkers/parsers.ts";
 import type { Node as TSNode } from "web-tree-sitter";
 
 export interface ExtractCodeEntitiesInput {
@@ -46,6 +46,7 @@ export interface ExtractCodeEntitiesInput {
 const CALL_NODE_TYPES: Record<CodeLanguage, ReadonlySet<string>> = {
   typescript: new Set(["call_expression", "new_expression"]),
   tsx: new Set(["call_expression", "new_expression"]),
+  javascript: new Set(["call_expression", "new_expression"]),
   python: new Set(["call"]),
   // Go: `foo()` exposes the callee via the `function` field; a package or
   // receiver call (`pkg.Fn()`, `s.repo.Save()`) is a selector_expression keyed
@@ -68,6 +69,12 @@ const IMPORT_NODE_TYPES: Record<CodeLanguage, ReadonlySet<string>> = {
     "import_specifier",
   ]),
   tsx: new Set([
+    "import_statement",
+    "import_clause",
+    "named_imports",
+    "import_specifier",
+  ]),
+  javascript: new Set([
     "import_statement",
     "import_clause",
     "named_imports",
@@ -311,7 +318,7 @@ export async function extractCodeEntities(
 
       // Bare type-identifier references in TS — e.g. `function f(x: Foo)`.
       if (
-        (language === "typescript" || language === "tsx") &&
+        isJsFamily(language) &&
         node.type === "type_identifier"
       ) {
         push({

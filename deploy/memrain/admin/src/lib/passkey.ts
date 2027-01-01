@@ -70,6 +70,7 @@ const COPY: Record<string, string> = {
   passkey_failed: "That passkey was not accepted. Try again, or use a recovery code.",
   passkey_unconfigured: "Passkey sign-in is not set up on this server yet. The person who runs the server must first give it its public address.",
   credential_exists: "This device already has a passkey for Memrain. Use it to sign in, or pick another device.",
+  sign_in_not_saved: "Your sign-in could not be saved, so you are not signed in. Try again in a minute.",
   slowed: "Too many failed attempts from this network. Wait 15 minutes and try again.",
   rate_limited: "Too many attempts. Wait a few minutes and try again.",
   reauth_required: "Confirm it is you with your passkey, then try again.",

@@ -34,6 +34,7 @@
  * compiled-truth search mirror is refreshed by the next reconcile like any
  * truth edit.
  */
+import { withoutOwnText } from "./own-text.ts";
 import { createHash } from "node:crypto";
 import type { Engine } from "./engine/interface.ts";
 import { lockPageSlugs } from "./pages.ts";
@@ -174,7 +175,7 @@ async function proveMail(engine: Engine, page: StoredPage, truth: Record<string,
   }
   const labels = truth["labels"];
   if (!Array.isArray(labels) || !labels.includes("sent")) return { kind, reason: "no_sent_label" };
-  const senders = mailTurns(page.markdown_body);
+  const senders = mailTurns(withoutOwnText(page.markdown_body));
   if (senders === null || !positive(truth["messages"]) || senders.length !== truth["messages"]) return { kind, reason: "heading_count_mismatch" };
   const own = new Set(ownAddresses(account.account_label, account.config));
   const turns = senders.map((label) => ({ label, owner: own.has(fromAddress(label)) }));
@@ -198,7 +199,7 @@ async function proveTranscript(engine: Engine, page: StoredPage, truth: Record<s
   if (truth["transcript_origin"] === "agent") return { kind, reason: "agent_session" };
   const owner = await transcriptImportOwner(engine, page.source_id);
   if (owner === null) return { kind, reason: "shared_source_unowned" };
-  const speakers = transcriptTurns(page.markdown_body, format);
+  const speakers = transcriptTurns(withoutOwnText(page.markdown_body), format);
   if (speakers === null) return { kind, reason: "turns_unparsed" };
   if (!speakers.includes(OWNER_LABEL)) return { kind, reason: "no_owner_turns" };
   const marker = speakerOwnerFromTurns(speakers.map((label) => ({ label, owner: label === OWNER_LABEL })), "export_user", owner.member);

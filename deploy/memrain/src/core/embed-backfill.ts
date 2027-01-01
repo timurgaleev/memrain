@@ -97,6 +97,8 @@ const DEFAULT_PAGE_SIZE = 500;
  * pause; the row is picked up again by the next backfill run either way.
  */
 const MAX_THROTTLE_RETRIES = 2;
+/** Requests in a row without an answer after which a run stops. */
+const MAX_UNANSWERED = 2;
 /** Base backoff (ms) for the first throttle retry; doubles each attempt. */
 const THROTTLE_BASE_DELAY_MS = 250;
 /**
@@ -600,7 +602,7 @@ function embedInput(row: CandidateRow, code: boolean): string {
  * `onEmbedded`, each per-chunk embed failure `onFailed`; neither aborts the
  * page (one bad row never strands the rest). A failure every row would share
  * (a budget refusal, credentials, access, model config, the database) does:
- * the run throws it. Mirrors the prior single-pass pool, now
+ * the run throws it (`stops`). Mirrors the prior single-pass pool, now
  * scoped to a page so peak memory stays at one page.
  */
 async function embedPage(
@@ -613,6 +615,7 @@ async function embedPage(
   onFailed: () => void,
   onStale: () => void,
   code: boolean,
+  stops: (err: unknown) => boolean,
 ): Promise<void> {
   let next = 0;
   const total = page.length;
@@ -630,7 +633,7 @@ async function embedPage(
       try {
         vec = await embedWithRetry(embed, embedInput(row, code));
       } catch (err) {
-        if (stopsTheRun(err)) {
+        if (stops(err)) {
           fatal ??= { err };
           return;
         }
@@ -799,12 +802,27 @@ async function runEmbedBackfillBody(
     : null;
   const rawEmbed = opts.embed ??
     ((t: string) => embedText(t, { modelId: model, ...(cap ? { maxAttempts: 1 } : {}) }));
-  const embed = cap
+  const capped = cap
     ? (t: string): Promise<number[]> => {
         if (!cap.tryReserve(model, t)) throw new EmbedCapReached(cap.stopReason ?? "embedding cap reached");
         return rawEmbed(t);
       }
     : rawEmbed;
+  // A model that takes requests and never answers would cost every chunk the
+  // whole wait, so the run stops after a few in a row; any answer, an error
+  // included, starts the count again. A later run goes on from what is missing.
+  let unanswered = 0;
+  const embed = async (t: string): Promise<number[]> => {
+    try {
+      const vec = await capped(t);
+      unanswered = 0;
+      return vec;
+    } catch (err) {
+      unanswered = classifyBedrockError(err) === "timeout" ? unanswered + 1 : 0;
+      throw err;
+    }
+  };
+  const stops = (err: unknown): boolean => stopsTheRun(err) || unanswered >= MAX_UNANSWERED;
   const currentSig = embeddingSignature(model);
   const batch = opts.batch && opts.batch > 0 ? opts.batch : 50;
   const concurrency = resolveConcurrency(opts.concurrency);
@@ -907,6 +925,7 @@ async function runEmbedBackfillBody(
   // The cap (`opts.limit`) bounds the total rows processed across pages; the
   // `em.chunk_id IS NULL` predicate + forward-only cursor keep it re-entrant.
   let capReached = false;
+  let stopped: { err: unknown } | undefined;
   for (;;) {
     opts.signal?.throwIfAborted();
     if (opts.limit !== undefined && opts.limit > 0 && processed >= opts.limit) break;
@@ -918,12 +937,12 @@ async function runEmbedBackfillBody(
     if (page.length === 0) break;
 
     try {
-      await embedPage(engine, page, model, embed, concurrency, onEmbedded, onFailed, onStale, code);
+      await embedPage(engine, page, model, embed, concurrency, onEmbedded, onFailed, onStale, code, stops);
     } catch (err) {
-      // The run's own cap is a clean stop: what landed stays, the cache is
-      // still cleared below, and a re-run continues from the remaining gaps.
-      if (!(err instanceof EmbedCapReached)) throw err;
-      capReached = true;
+      // What landed stays, so the cache is still cleared below, and a re-run
+      // continues from the remaining gaps. The run's own cap is a clean stop.
+      if (err instanceof EmbedCapReached) capReached = true;
+      else stopped = { err };
       break;
     }
 
@@ -944,6 +963,10 @@ async function runEmbedBackfillBody(
   if (embedded > 0 || signatureStale > 0 || forceCleared > 0) {
     await bumpDocumentClock(engine);
     await clearCache(engine);
+  }
+  if (stopped) {
+    if (unanswered >= MAX_UNANSWERED) console.error(`embed-backfill: the model did not answer ${unanswered} requests in a row; stopped with ${embedded} of ${total} embedded. Run it again later for the rest.`);
+    throw stopped.err;
   }
 
   return {

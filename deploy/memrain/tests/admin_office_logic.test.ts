@@ -7,6 +7,7 @@ import {
   applyEvent,
   applySnapshot,
   describe as describeCharacter,
+  drawn,
   initialState,
   labelFor,
   lineFor,
@@ -26,6 +27,7 @@ import { spreadLabels, type LabelBox } from "../admin/src/office/labels.ts";
 import { animPose, clipFor, clipsForPose, nextClips, syncCharacters, type ClipName } from "../admin/src/office/anim.ts";
 import { buildPlacements, buildSeats, floorBoxes } from "../admin/src/office/layout3d.ts";
 import { buildWhiteboard } from "../admin/src/office/whiteboard3d.ts";
+import { listDaemons } from "../src/core/daemons/registry.ts";
 import { parseHash } from "../admin/src/lib/route.ts";
 import { assignSeats, freeSeat, type Seat } from "../admin/src/office/seats.ts";
 import { CHARACTER_CLIPS, CHARACTER_FILES, MODEL_FILES, PROCEDURAL_MODELS, SIDE_FILES, sideFileOf, type ModelId } from "../admin/src/office/asset-names.ts";
@@ -45,7 +47,7 @@ function ev(p: Partial<FeedEvent> & { agent: string }): FeedEvent {
 describe("roomFor", () => {
   it("routes tools and jobs", () => {
     expect(roomFor({ kind: "tool", agent: "x", operation: "search" })).toBe("archive");
-    expect(roomFor({ kind: "tool", agent: "x", operation: "page_put" })).toBe("writing");
+    expect(roomFor({ kind: "tool", agent: "x", operation: "page_put", writes: true })).toBe("writing");
     expect(roomFor({ kind: "job", agent: "connector_sync", operation: "other" })).toBe("mailroom");
     expect(roomFor({ kind: "job", agent: "brand_new_daemon", operation: "other" })).toBe("back_office");
   });
@@ -139,7 +141,7 @@ describe("initialState", () => {
     expect(names.get(C("c1"))).toBe("Claude Code");
     const st = applyEvent(initialState(snap, NOW), ev({ agent: "c1" }), NOW, names);
     expect(describeCharacter(st.characters.get(C("c1"))!)).toBe("Claude Code is searching memory");
-    expect(describeCharacter(initialState(snap, NOW).characters.get(W("worker"))!)).toBe("Librarian is idle");
+    expect(describeCharacter(initialState(snap, NOW).characters.get(W("worker"))!)).toBe("Background worker is idle");
   });
 });
 
@@ -156,9 +158,11 @@ describe("event rules", () => {
     expect(after.characters.get(C("cycle"))).toMatchObject({ kind: "client", room: "archive", label: "New app" });
   });
 
-  it("treats more mutating tools as writes", () => {
-    for (const op of ["add_timeline_event", "set_take_status", "takes_resolve", "ontology_propose", "log_friction"])
-      expect(roomFor({ kind: "tool", agent: "x", operation: op })).toBe("writing");
+  it("calls a tool a write when the server says so", () => {
+    const names = new Map([[C("a"), "Laptop"]]);
+    const st = applyEvent(empty, ev({ agent: "a", operation: "loops_update", writes: true }), NOW, names);
+    expect(describeCharacter(st.characters.get(C("a"))!)).toBe("Laptop is writing to memory");
+    expect(roomFor({ kind: "tool", agent: "x", operation: "loops_update" })).toBe("archive");
   });
 });
 
@@ -230,6 +234,34 @@ describe("applySnapshot", () => {
     const st = applyEvent(empty, ev({ agent: "c5" }), NOW, none);
     const out = applySnapshot(st, snap([], [{ id: "c5", display_name: "Desk app", last_seen: new Date(NOW).toISOString() }]), NOW, NOW);
     expect(out.characters.get(C("c5"))?.label).toBe("Desk app");
+  });
+});
+
+describe("an office with many apps", () => {
+  const seen = new Date(NOW).toISOString();
+  const client = (id: string, display_name: string) => ({ id, display_name, last_seen: seen });
+
+  it("tells two apps of one name apart, in the figure and in a later event", () => {
+    const s: OfficeSnapshot = { workers: [], clients: [client("aaaa-1", "Claude"), client("bbbb-2", "Claude")] };
+    const st = initialState(s, NOW);
+    const labels = [...st.characters.values()].map((c) => c.label);
+    expect(new Set(labels).size).toBe(2);
+    for (const l of labels) expect(l).toStartWith("Claude (id ");
+    const again = applySnapshot(st, s, NOW, NOW);
+    expect([...again.characters.values()].map((c) => c.label)).toEqual(labels);
+    expect(namesFromSnapshot(s).get(C("bbbb-2"))).toBe(labels[1]!);
+  });
+
+  it("draws 24 figures, the busy ones first, and keeps everyone in the state", () => {
+    const s: OfficeSnapshot = { workers: [], clients: Array.from({ length: 200 }, (_, i) => ({ ...client(`c${i}`, `App ${i}`), last_seen: new Date(NOW - i * 1000).toISOString() })) };
+    const quiet = initialState(s, NOW);
+    expect([...drawn(quiet).characters.keys()]).toEqual(Array.from({ length: 24 }, (_, i) => C(`c${i}`)));
+    const st = applyEvent(quiet, ev({ agent: "c199" }), NOW, namesFromSnapshot(s));
+    expect(st.characters.size).toBe(200);
+    expect(drawn(st).characters.size).toBe(24);
+    expect(drawn(st).characters.has(C("c199"))).toBe(true);
+    const small = initialState({ workers: [], clients: s.clients.slice(0, 24) }, NOW);
+    expect(drawn(small)).toBe(small);
   });
 });
 
@@ -452,12 +484,12 @@ describe("clients and workers with the same name", () => {
     ],
   };
 
-  it("keeps a PAT named worker and the Librarian as two figures", () => {
+  it("keeps a PAT named worker and the background worker as two figures", () => {
     const st = initialState(snap, NOW);
-    expect(st.characters.get(W("worker"))).toMatchObject({ kind: "worker", label: "Librarian", agent: "worker" });
+    expect(st.characters.get(W("worker"))).toMatchObject({ kind: "worker", label: "Background worker", agent: "worker" });
     expect(st.characters.get(C("worker"))).toMatchObject({ kind: "client", label: "worker", agent: "worker" });
     const names = namesFromSnapshot(snap);
-    expect(names.get(W("worker"))).toBe("Librarian");
+    expect(names.get(W("worker"))).toBe("Background worker");
     expect(names.get(C("worker"))).toBe("worker");
   });
 
@@ -471,13 +503,13 @@ describe("clients and workers with the same name", () => {
     expect(st.characters.get(C("worker"))?.room).toBe("archive");
   });
 
-  it("moves the app when a PAT named cycle calls a tool, not the Night shift", () => {
+  it("moves the app when a PAT named cycle calls a tool, not the regular upkeep", () => {
     const names = namesFromSnapshot(snap);
     const before = initialState(snap, NOW);
-    const st = applyEvent(before, ev({ agent: "cycle", operation: "page_put" }), NOW, names);
+    const st = applyEvent(before, ev({ agent: "cycle", operation: "page_put", writes: true }), NOW, names);
     expect(st.characters.get(C("cycle"))).toMatchObject({ room: "writing", label: "cycle" });
     expect(st.characters.get(W("cycle"))).toEqual(before.characters.get(W("cycle")));
-    expect(st.characters.get(W("cycle"))?.label).toBe("Night shift");
+    expect(st.characters.get(W("cycle"))?.label).toBe("Regular upkeep");
   });
 
   it("never gives an unnamed app a worker's label", () => {
@@ -546,12 +578,12 @@ describe("lineFor", () => {
   };
 
   it("says an idle switched-off worker is off", () => {
-    expect(lineFor(initialState(snap, NOW).characters.get(W("cycle"))!)).toBe("Night shift is off");
+    expect(lineFor(initialState(snap, NOW).characters.get(W("cycle"))!)).toBe("Regular upkeep is off");
   });
 
   it("says what a switched-off worker is doing while it still works", () => {
     const st = applyEvent(initialState(snap, NOW), ev({ agent: "cycle", kind: "job", phase: "start", status: "running", operation: "cycle" }), NOW, none);
-    expect(lineFor(st.characters.get(W("cycle"))!)).toBe("Night shift is running the nightly cycle");
+    expect(lineFor(st.characters.get(W("cycle"))!)).toBe("Regular upkeep is running");
   });
 
   it("describes apps and running workers as usual", () => {
@@ -568,21 +600,43 @@ describe("figure labels", () => {
   it("adds the room's phrase while a figure is busy", () => {
     const st = applyEvent(initialState(snap, NOW), ev({ agent: "c1", kind: "tool", operation: "search" }), NOW, namesFromSnapshot(snap));
     expect(labelFor(st.characters.get(C("c1"))!)).toBe(`Laptop · ${ROOM_PHRASE.archive}`);
-    expect(labelFor(st.characters.get(W("worker"))!)).toBe(`Librarian · ${ROOM_PHRASE.library}`);
+    expect(labelFor(st.characters.get(W("worker"))!)).toBe("Background worker · running");
   });
 
   it("shows only the name while a figure is idle or off", () => {
     const st = initialState(snap, NOW);
     expect(labelFor(st.characters.get(C("c1"))!)).toBe("Laptop");
-    expect(labelFor(st.characters.get(W("cycle"))!)).toBe("Night shift");
+    expect(labelFor(st.characters.get(W("cycle"))!)).toBe("Regular upkeep");
   });
 
-  it("gives every room but the break room its phrase", () => {
+  it("gives every place an app goes to, but the break room, its phrase", () => {
     const base = initialState(snap, NOW).characters.get(C("c1"))!;
     for (const room of Object.keys(ROOM_PHRASE) as RoomId[]) {
       const want = room === "break_room" ? "Laptop" : `Laptop · ${ROOM_PHRASE[room]}`;
       expect(labelFor({ ...base, room })).toBe(want);
     }
+  });
+});
+
+describe("honest names", () => {
+  it("gives every registered background task its own name", () => {
+    const names = listDaemons().map((d) => {
+      const c = initialState({ workers: [{ name: d.name, enabled: true, running: true }], clients: [] }, NOW).characters.get(W(d.name))!;
+      expect(c.label).not.toBe("Background worker");
+      expect(describeCharacter(c)).toBe(`${c.label} is running`);
+      return c.label;
+    });
+    expect(names.length).toBeGreaterThan(10);
+    expect(new Set(names).size).toBe(names.length);
+  });
+
+  it("says what another job does, and nothing invented when its kind is unknown", () => {
+    const job = ev({ agent: "worker", kind: "job", phase: "start", status: "running", operation: "telegram_update" });
+    const st = applyEvent(empty, job, NOW, none);
+    expect(st.recent[0]!.text).toBe("Background worker: Answer a Telegram message");
+    expect(labelFor(st.characters.get(W("worker"))!)).toBe("Background worker · Answer a Telegram message");
+    const other = applyEvent(empty, { ...job, operation: "other" }, NOW, none);
+    expect(other.recent[0]!.text).toBe("Background worker is running");
   });
 });
 
@@ -592,7 +646,7 @@ describe("unknown workers", () => {
   it("never shows a snapshot worker's raw name", () => {
     const c = initialState(snap, NOW).characters.get(W("nightly_reindex_v2"))!;
     expect(c.label).toBe("Background worker");
-    expect(labelFor(c)).toBe(`Background worker · ${ROOM_PHRASE.back_office}`);
+    expect(labelFor(c)).toBe("Background worker · running");
     expect(namesFromSnapshot(snap).get(W("nightly_reindex_v2"))).toBe("Background worker");
     const later = applySnapshot(initialState({ workers: [], clients: [] }, NOW), snap, NOW, NOW + 1);
     expect(later.characters.get(W("nightly_reindex_v2"))!.label).toBe("Background worker");
@@ -610,7 +664,7 @@ describe("unknown workers", () => {
 
   it("keeps the friendly names of known workers", () => {
     const st = applyEvent(empty, ev({ agent: "worker", kind: "job", phase: "start", status: "running", operation: "embed" }), NOW, none);
-    expect(st.characters.get(W("worker"))!.label).toBe("Librarian");
+    expect(st.characters.get(W("worker"))!.label).toBe("Background worker");
   });
 });
 

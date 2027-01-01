@@ -65,6 +65,15 @@ export function pageSlugForHit(sourcePath: string, readSources?: readonly string
 
 export type CappedHit<T> = T & { truncated?: boolean; full?: string };
 
+/** What a hit shortened to the installation's own limit says: that it was, and how to read a page in full. */
+export function cutMark(h: { sourcePath: string; source_id?: string | null }, readSources?: readonly string[]): { truncated: true; full?: string } {
+  const slug = pageSlugForHit(h.sourcePath, readSources, h.source_id);
+  return {
+    truncated: true,
+    ...(slug ? { full: `page_get ${h.source_id === undefined ? slug : JSON.stringify({ slug, source_id: h.source_id || "default" })}` } : {}),
+  };
+}
+
 /**
  * Copies of `hits` with `content` cut to `max` characters. A hit that had to
  * be cut gains `truncated: true` and, when it is a page, `full: "page_get
@@ -78,12 +87,6 @@ export function capHitSnippets<T extends { content: string; sourcePath: string; 
   if (max <= 0) return hits as CappedHit<T>[];
   return hits.map((h) => {
     if (typeof h.content !== "string" || h.content.length <= max) return h;
-    const slug = pageSlugForHit(h.sourcePath, readSources, h.source_id);
-    return {
-      ...h,
-      content: cutAtWordBoundary(h.content, max),
-      truncated: true,
-      ...(slug ? { full: `page_get ${h.source_id === undefined ? slug : JSON.stringify({ slug, source_id: h.source_id || "default" })}` } : {}),
-    };
+    return { ...h, content: cutAtWordBoundary(h.content, max), ...cutMark(h, readSources) };
   });
 }

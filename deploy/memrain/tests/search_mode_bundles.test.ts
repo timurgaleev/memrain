@@ -62,9 +62,9 @@ describe("mode bundles", () => {
     expect(b.tokenBudget).toBe(12_000);
   });
 
-  it("tokenmax enables expansion and drops the cap", () => {
+  it("no level rewrites the question; tokenmax only drops the cap", () => {
+    for (const bundle of Object.values(MODE_BUNDLES)) expect(bundle.expansion).toBe(false);
     const b = MODE_BUNDLES.tokenmax;
-    expect(b.expansion).toBe(true);
     expect(b.tokenBudget).toBeUndefined();
   });
 

@@ -15,6 +15,8 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
 export interface SaveOutcome {
   ok: boolean;
   results: SettingWriteResult[];
+  /** Saved, but something that goes with it did not happen yet. */
+  warning?: string;
 }
 
 export const settingsApi = {

@@ -84,6 +84,7 @@ import { readServesPolicy } from "../../caller-access.ts";
 import type { Engine } from "../../engine/interface.ts";
 import { ownerOnlySource } from "../../owner-only.ts";
 import type { ConnectorClient, ConnectorResponse } from "../client.ts";
+import { withForwards, type ChatForward } from "../chat-forward.ts";
 import { redactMeetingCredentials } from "../meeting-redact.ts";
 import { htmlToText, renderChatDay } from "../render.ts";
 import { firstFloor, historyLow, type OlderItems, type OlderPageContext, type OlderPageResult } from "../older.ts";
@@ -204,15 +205,38 @@ const ATTACHMENT_RE = /<attachment\b[^>]{0,500}>(?:<\/attachment>)?/gi;
  * A message body as text. HTML goes through the shared converter after
  * Teams' own tags: a mention keeps its name, an emoji its alt text and an
  * attachment (a file, a card, a quoted reply) becomes a marker; the file or
- * card itself is never fetched. Meeting credentials are removed.
+ * card itself is never fetched. A forwarded message among `attachments` takes
+ * the place of its marker, under the text. Meeting credentials are removed.
  */
-export function teamsMessageText(body: unknown): string {
+export function teamsMessageText(body: unknown, attachments?: unknown): string {
   if (!isRecord(body)) return "";
   const content = typeof body.content === "string" ? body.content : "";
+  const forwards = (Array.isArray(attachments) ? attachments : []).map(forwardOf).filter(f => f !== null);
+  const marker = (tag: string) => (forwards.some(f => tag.includes(`"${f.id}"`)) ? "" : " [attachment]");
   const text = body.contentType === "html"
-    ? htmlToText(content.replace(EMOJI_RE, "$1").replace(MENTION_RE, "").replace(ATTACHMENT_RE, " [attachment]"))
+    ? htmlToText(content.replace(EMOJI_RE, "$1").replace(MENTION_RE, "").replace(ATTACHMENT_RE, marker))
     : content;
-  return redactMeetingCredentials(text).text.trim();
+  return withForwards(redactMeetingCredentials(text).text.trim(), forwards);
+}
+
+/** The original a `forwardedMessageReference` attachment carries as JSON (learn.microsoft.com/graph, chatMessage-get); null for any other or an unreadable one. */
+function forwardOf(a: unknown): (ChatForward & { id: string }) | null {
+  if (!isRecord(a) || a.contentType !== "forwardedMessageReference" || typeof a.content !== "string") return null;
+  let original: unknown;
+  try {
+    original = JSON.parse(a.content);
+  } catch {
+    return null;
+  }
+  if (!isRecord(original)) return null;
+  const text = teamsMessageText({ contentType: "html", content: original.originalMessageContent });
+  if (text === "") return null;
+  const sender = isRecord(original.originalMessageSender) ? original.originalMessageSender : {};
+  const named = [sender.user, sender.application].map(x => (isRecord(x) ? str(x.displayName) : null)).find(n => n !== null) ?? null;
+  return {
+    id: str(a.id) ?? "", text, writtenAt: timeMs(original.originalSentDateTime),
+    from: named === null ? null : str(redactMeetingCredentials(named).text.trim()),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -901,8 +925,9 @@ class ChatAdapter implements SyncAdapter {
     const id = str(m.id);
     const created = timeMs(m.createdDateTime);
     if (id === null || !Number.isFinite(created)) return null;
-    const text = teamsMessageText(m.body);
+    const text = teamsMessageText(m.body, m.attachments);
     if (text === "") return null;
+    const earlierText = teamsMessageText(m.body);
     const from = isRecord(m.from) ? m.from : {};
     const userFrom = isRecord(from.user) ? from.user : null;
     const app = isRecord(from.application) ? from.application : null;
@@ -915,6 +940,7 @@ class ChatAdapter implements SyncAdapter {
       author: { name, email: null },
       ts: isoOf(created),
       text,
+      ...(earlierText === text ? {} : { earlierText }),
       threadId: str(m.replyToId),
       ...(self === null ? {} : { fromSelf: authorId === self }),
       ...(app !== null && userFrom === null ? { bot: true } : {}),
@@ -934,11 +960,12 @@ class ChatAdapter implements SyncAdapter {
       const page = renderChatDay(ctx, {
         workspace: "teams", channelId: chat.id, channelName: name, day, messages, direct: chat.type === "oneOnOne" || chat.type === "group",
       });
-      if (page.loop?.kind === "chat" && chat.type !== "oneOnOne" && self !== null) {
+      for (const loop of [page.loop, page.earlier?.loop]) {
+        if (loop?.kind !== "chat" || chat.type === "oneOnOne" || self === null) continue;
         // In a group nobody waits on the owner in particular: only a message that names or answers them is to them.
         const toOwner = new Map(raw.map(m => [str(m.id), addressesOwner(m, self)]));
         const inOrder = [...messages].sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts));
-        page.loop.messages.forEach((m, i) => { m.toMe = m.mine || toOwner.get(inOrder[i]!.id) === true; });
+        loop.messages.forEach((m, i) => { m.toMe = m.mine || toOwner.get(inOrder[i]!.id) === true; });
       }
       // learn.microsoft.com/microsoftteams/platform, deep link to a message: the day's first one.
       const first = messages.reduce((a, b) => (Date.parse(b.ts) < Date.parse(a.ts) ? b : a));

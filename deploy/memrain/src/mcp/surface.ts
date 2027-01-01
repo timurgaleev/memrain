@@ -41,6 +41,7 @@ export const STARTER_TOOLS: ReadonlySet<string> = new Set([
   "query",
   "search_exact",
   "page_get",
+  "fetch",
   "page_list",
   "page_put",
   "page_edit",
@@ -54,7 +55,37 @@ export const STARTER_TOOLS: ReadonlySet<string> = new Set([
   "list_skills",
   "get_skill",
   "list_brain_skillpack",
+  "correct",
+  "add_timeline_event",
+  "loops_list",
+  "request_tools",
 ]);
+
+/**
+ * Which tools an app is SHOWN at the start (`tool_list` on its row). Unlike a
+ * surface it refuses nothing: a tool left out stays callable, and
+ * `request_tools` adds it to the list. `standard` is every core tool, and what
+ * a row with no value gets.
+ */
+export type ToolList = "standard" | "everyday" | "short";
+
+export function isToolList(v: unknown): v is ToolList {
+  return v === "standard" || v === "everyday" || v === "short";
+}
+
+/** The `short` list: the memory verbs, finding, reading, saving and correcting a page, and the way to the rest. */
+export const SHORT_TOOLS: ReadonlySet<string> = new Set([...VERB_TOOLS, "search", "page_get", "page_put", "correct", "request_tools"]);
+
+/** Apps that keep the list they read first, so a tool added with `request_tools` would not reach them: Codex, ChatGPT, Cursor and Claude's chat app. */
+const KEEPS_FIRST_LIST = /codex|chatgpt|openai|cursor|claude\.(?:ai|com)\b/i;
+
+/** The start list of an app that signs in for the first time, told by its name and callback addresses. */
+export function newToolList(name: string, redirectUris: readonly string[]): ToolList {
+  return [name, ...redirectUris].some((s) => KEEPS_FIRST_LIST.test(s)) ? "everyday" : "short";
+}
+
+/** A new key does not say which app will use it, so it gets the list that is safe for an app that never reloads. */
+export const NEW_KEY_TOOL_LIST: ToolList = "everyday";
 
 /** True when `name` is on `surface`; every tool is on the full surface. */
 export function toolOnSurface(name: string, surface: ToolSurface): boolean {

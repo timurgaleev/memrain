@@ -80,17 +80,18 @@ export interface OntologyObservationInput {
   visibility?: "private" | "world";
   /** The credential that wrote it (`written_by_principal`); the operator when absent. */
   principal?: string | null;
+  /** A person said this value is the right one: the others that stand end, as far as the writer may end them. */
+  confirmed?: boolean;
   /** Novel/LLM-proposed dimensions land 'quarantined' (excluded from reads). */
   status?: "active" | "quarantined";
 }
 
 export interface OntologyMergeResult {
   /** `held`: the write gate held the observation for the owner; nothing was stored. */
-  action: "inserted" | "corroborated" | "superseded_prior" | "noop" | "held";
+  action: "inserted" | "corroborated" | "superseded_prior" | "ended" | "noop" | "held";
   factId: number | null;
   supersededId: number | null;
-  /** True when a backdated observation was recorded as a closed historical row
-   *  without rewriting the current value (out-of-order arrival). */
+  /** True when the value now stands beside another one that says otherwise; a person is asked about the two. */
   conflict?: boolean;
   /** The value would have closed a more trusted current value: it is stored
    *  quarantined beside it, and a trust proposal asks the owner. */

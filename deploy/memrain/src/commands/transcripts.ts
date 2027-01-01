@@ -595,7 +595,6 @@ async function realRun(
         `${result.parts_written} parts written, ${result.parts_unchanged} unchanged, ` +
         `${result.parts_deleted} stale deleted, ${result.redactions} credentials redacted` +
         (result.parts_left > 0 ? `, ${result.parts_left} left although the conversation no longer has them: somebody else wrote on them` : "") +
-        (result.sessions_older > 0 ? `, ${result.sessions_older} sessions left to a newer import that ran at the same time` : "") +
         (result.mirror_failures > 0 ? `, ${result.mirror_failures} not yet searchable` : "") +
         (result.mirror_deferred > 0 ? `, ${result.mirror_deferred} left for the cycle to index` : ""),
     );
@@ -792,7 +791,10 @@ async function runPush(opts: TranscriptsCmdOptions): Promise<number> {
   }
   return done(
     0,
-    { status: res.status, path: resolved.path, job_id: body.job_id, sessions: body.sessions, parts: body.parts },
-    `${basename(resolved.path)}: queued as ${String(body.job_id)} (${String(body.sessions)} sessions, ${String(body.parts)} parts)`,
+    { status: res.status, path: resolved.path, job_id: body.job_id, sessions: body.sessions, parts: body.parts, queued: body.queued, job_status: body.status },
+    // A server of an earlier release does not say whether it queued the log.
+    body.queued === false && typeof body.message === "string"
+      ? `${basename(resolved.path)}: ${body.message}`
+      : `${basename(resolved.path)}: queued as ${String(body.job_id)} (${String(body.sessions)} sessions, ${String(body.parts)} parts)`,
   );
 }

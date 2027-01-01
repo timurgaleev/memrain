@@ -94,6 +94,32 @@ describe("lintContent", () => {
     expect(fixContent(`Intro\n\n\n\n${code}\n\n\n\nEnd\n`)).toBe(`Intro\n\n${code}\n\nEnd\n`);
   });
 
+  it("keeps a first line that is the note's own text, and a quoted one further down", () => {
+    for (const note of [
+      "Sure! Here are the door codes: front 4512.\n\nBack 9921.\n",
+      "Certainly. Here is what Bob agreed on: he pays 1.5 million by Friday.\n\nMore.\n",
+      "Here is the page count of the book.\n\nIt has 300 pages.\n",
+      "I've updated the page on the fridge.\n\nMilk is out.\n",
+      "# Chat\n\nBob asked.\n\nSure! Here is the page:\n\nIt said no.\n",
+      "Sure! Here is the page.\n",
+      "Here is a page for Ana.\nShe wanted it today.\n",
+    ]) {
+      expect(fixContent(note)).toBe(note);
+      expect(lintContent(note, "n.md").map((i) => i.rule)).not.toContain("llm-preamble");
+    }
+  });
+
+  it("removes a line that only announces the page below it", () => {
+    for (const line of ["Of course! Here is a detailed page about databases.", "Sure, here is the page for Ana Lee:", "I've created a brain page for Ana."]) {
+      for (const page of ["# Ana\n\nText.\n", "Text.\n"]) {
+        expect(fixContent(`${line}\n\n${page}`)).toBe(page);
+        expect(lintContent(`${line}\n\n${page}`, "n.md").map((i) => i.rule)).toContain("llm-preamble");
+      }
+    }
+    expect(fixContent("---\ntitle: A\n---\n\nSure! Here is the page:\n\n# A\n\nText.\n")).toBe("---\ntitle: A\n---\n\n# A\n\nText.\n");
+    expect(fixContent("Sure! Here is the page:\n\n```markdown\n# A\n\nText.\n```\n")).toBe("# A\n\nText.\n");
+  });
+
   it("fixContent strips LLM preambles and collapses blank craters", () => {
     const fixed = fixContent(BAD);
     expect(fixed.startsWith("Of course")).toBe(false);

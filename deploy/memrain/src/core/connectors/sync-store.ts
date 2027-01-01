@@ -187,12 +187,30 @@ export async function writeCursor(engine: Engine, accountId: string, stream: str
   );
 }
 
+/** `streams`, the one whose place was written longest ago first; one without a place comes before them all. */
+export async function longestWaiting(engine: Engine, accountId: string, streams: readonly string[]): Promise<string[]> {
+  const r = await engine.query<{ stream: string; at: string | Date }>(
+    `SELECT stream, updated_at AS at FROM connector_cursors WHERE account_id = $1`, [accountId]);
+  const at = new Map(r.rows.map((row) => [row.stream, new Date(row.at).getTime()]));
+  return [...streams].sort((a, b) => (at.get(a) ?? 0) - (at.get(b) ?? 0));
+}
+
 export async function getItem(engine: Engine, accountId: string, externalId: string): Promise<ItemRow | null> {
   const r = await engine.query<RawItemRow>(
     `SELECT ${ITEM_COLS} FROM connector_items WHERE account_id = $1 AND external_id = $2`,
     [accountId, externalId],
   );
   return r.rows[0] ? toItem(r.rows[0]) : null;
+}
+
+/** The stored rows of one page's items, by external id: one statement, however many they are. */
+export async function getItems(engine: Engine, accountId: string, externalIds: readonly string[]): Promise<Map<string, ItemRow>> {
+  if (externalIds.length === 0) return new Map();
+  const r = await engine.query<RawItemRow>(
+    `SELECT ${ITEM_COLS} FROM connector_items WHERE account_id = $1 AND external_id = ANY($2::text[])`,
+    [accountId, [...externalIds]],
+  );
+  return new Map(r.rows.map(toItem).map((row) => [row.external_id, row]));
 }
 
 /**

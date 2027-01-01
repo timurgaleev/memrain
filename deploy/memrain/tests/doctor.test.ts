@@ -105,6 +105,8 @@ describe("doctor", () => {
     expect(parsed.version).not.toBe(packageJson.version);
     const names = parsed.checks.map((c) => c.name).sort();
     expect(names).toEqual([
+      "abandoned-threads",
+      "calibration-freshness",
       "chronicle-projection-health",
       "chunker-version-lag",
       "code-grammars",

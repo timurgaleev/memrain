@@ -13,6 +13,7 @@ import type { RefetchResult, RenderedSyncItem, SyncItem } from "./sync-engine.ts
  * stored (enrich-deterministic.ts).
  */
 export function syncItemFromPage(page: RenderedConnectorPage, version: string | null, opts: { enrich?: boolean } = {}): RenderedSyncItem {
+  const earlier = page.earlier === undefined ? {} : { earlier: syncItemFromPage(page.earlier, version, opts) };
   const dedupe = page.truth["dedupe_key"];
   return {
     externalId: page.externalId,
@@ -23,6 +24,7 @@ export function syncItemFromPage(page: RenderedConnectorPage, version: string | 
     body: page.body,
     truth: page.truth,
     dedupeKey: typeof dedupe === "string" ? dedupe : null,
+    ...earlier,
     ...(opts.enrich
       ? { enrich: { kind: page.kind, occurredAt: page.occurredAt, participants: page.participants, bulk: page.bulk, ...(page.loop ? { loop: page.loop } : {}) } }
       : {}),

@@ -36,9 +36,9 @@ export const ROOMS: readonly Room[] = [
   { id: "archive", label: "Archive", x: 10, y: 1, w: 7, h: 5, floor: "#d3c4a8" },
   { id: "writing", label: "Writing desk", x: 18, y: 1, w: 7, h: 5, floor: "#dcc8a2" },
   { id: "library", label: "Library", x: 26, y: 1, w: 7, h: 5, floor: "#bfa27c" },
-  { id: "mailroom", label: "Mailroom", x: 1, y: 10, w: 7, h: 5, floor: "#d8cbb4" },
+  { id: "mailroom", label: "Accounts", x: 1, y: 10, w: 7, h: 5, floor: "#d8cbb4" },
   { id: "post_office", label: "Post office", x: 9, y: 10, w: 6, h: 5, floor: "#cdd6de" },
-  { id: "night_shift", label: "Night shift", x: 19, y: 10, w: 7, h: 5, floor: "#7d87a6" },
+  { id: "night_shift", label: "Upkeep", x: 19, y: 10, w: 7, h: 5, floor: "#7d87a6" },
   { id: "waiting_board", label: "Who's waiting", x: 27, y: 10, w: 6, h: 5, floor: "#dccfb8" },
   { id: "assistant_desk", label: "Assistant", x: 1, y: 19, w: 7, h: 5, floor: "#cdc6df" },
   { id: "back_office", label: "Back office", x: 9, y: 19, w: 7, h: 5, floor: "#cbc5b9" },
@@ -95,14 +95,14 @@ export const PROPS: readonly Prop[] = [
   solid(SHELF, 26, 1), solid(SHELF, 27, 1), solid(SHELF, 28, 1), solid(SHELF, 29, 1),
   solid(SHELF, 30, 1), solid(SHELF, 31, 1), solid(SHELF, 32, 1),
   ...row(TABLE, 3, 30, 4), solid(PLANT, 26, 5),
-  // Mailroom
+  // Accounts
   solid(SHELF, 1, 10), solid(SHELF, 2, 10), solid(CABINET, 3, 10), solid(CABINET, 7, 10),
   ...row(TABLE, 3, 2, 12),
   // Post office
   solid(SHELF, 9, 10), solid(CABINET, 10, 10), solid(CABINET, 11, 10), solid(CABINET, 14, 10),
   solid(DESK, 9, 12), solid(DESK, 10, 12), solid(DESK, 13, 12), solid(DESK, 14, 12),
   solid(PLANT, 9, 14), solid(PLANT, 14, 14),
-  // Night shift
+  // Upkeep
   solid(LAMP, 19, 10), solid(SHELF, 20, 10), solid(CABINET, 21, 10), solid(LAMP, 25, 10),
   solid(DESK, 19, 12), solid(DESK, 20, 12), solid(DESK, 22, 12), solid(DESK, 23, 12),
   // Who's waiting

@@ -5,6 +5,9 @@ import { putPage } from "../src/core/pages.ts";
 import { registerSource } from "../src/core/sources.ts";
 import { addTimelineEvent } from "../src/core/timeline.ts";
 import type { AuthInfo } from "../src/core/auth-info.ts";
+import { junkPatternsOn } from "./helpers/junk-patterns.ts";
+
+junkPatternsOn();
 
 const auth: AuthInfo = { token: "test", clientId: "test", scopes: ["read", "write"],
   sourceId: "held-a", allowedSources: ["held-a"], isPublic: false };

@@ -112,7 +112,7 @@ export interface JobsWatch {
     kind: string;
     status: string;
     retry_count: number;
-    last_error: string | null;
+    error_code: string | null;
     created_at: string;
     finished_at: string | null;
   }[];
@@ -126,6 +126,7 @@ export interface FeedEvent {
   timestamp: string;
   kind?: "tool" | "job";
   phase?: "start" | "end";
+  writes?: boolean;
 }
 
 /**

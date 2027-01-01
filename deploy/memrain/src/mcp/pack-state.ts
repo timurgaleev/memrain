@@ -1,5 +1,5 @@
 /**
- * Which tool packs each credential has loaded (mcp/packs.ts).
+ * Which tool packs and single tools each credential has loaded (mcp/packs.ts).
  *
  * The /mcp transport is stateless, so the state is keyed by the credential,
  * never by the OAuth client: people on one shared connector each keep their
@@ -13,14 +13,14 @@
  * credential's packs; its listing returns to core and every call still works.
  */
 import type { AuthInfo } from "../core/auth-info.ts";
-import { LISTING_BUDGET_BYTES, listedNames, listingBytes, type ToolPackName } from "./packs.ts";
+import { CORE_TOOLS, isToolPackName, LISTING_BUDGET_BYTES, listedNames, listingBytes, type PackName, type ToolPackName } from "./packs.ts";
 
 export const PACK_STATE_IDLE_TTL_MS = 24 * 60 * 60 * 1000;
 export const PACK_STATE_MAX_KEYS = 10_000;
 
 interface Entry {
-  /** Loaded packs, least recently loaded first. */
-  packs: ToolPackName[];
+  /** Loaded pack names and single tool names, least recently loaded first. No tool has a pack's name. */
+  loaded: string[];
   touchedAt: number;
 }
 
@@ -45,49 +45,64 @@ function live(key: string, now: number): Entry | undefined {
   return e;
 }
 
-/** The packs `key` has loaded, oldest first; a read counts as activity. */
-export function loadedPacks(key: string | null, now = Date.now()): ToolPackName[] {
+/** The packs and single tools `key` has loaded, oldest first; a read counts as activity. */
+export function loadedItems(key: string | null, now = Date.now()): string[] {
   if (key === null) return [];
   const e = live(key, now);
   if (!e) return [];
   e.touchedAt = now;
   store.delete(key);
   store.set(key, e);
-  return [...e.packs];
+  return [...e.loaded];
+}
+
+/** The packs among them. */
+export function loadedPacks(key: string | null, now = Date.now()): ToolPackName[] {
+  return loadedItems(key, now).filter(isToolPackName);
 }
 
 /** Any /mcp request counts as activity, so a credential that only calls tools keeps its packs. */
 export function touchPackState(key: string | null, now = Date.now()): void {
-  if (key !== null) loadedPacks(key, now);
+  if (key !== null) loadedItems(key, now);
 }
 
 export interface LoadResult {
   /** False only when the pack alone does not fit the budget beside core. */
   loaded: boolean;
-  /** Packs dropped to make room, oldest first. */
-  evicted: ToolPackName[];
+  /** Packs and single tools dropped to make room, oldest first. */
+  evicted: string[];
   /** Every pack loaded after this call, oldest first. */
   packs: ToolPackName[];
 }
 
 /**
- * Load `pack` for `key`: it becomes the most recently loaded, and the oldest
- * other packs are evicted until core plus every loaded pack fits
- * LISTING_BUDGET_BYTES (measured on the full definitions, so no grant can
- * make a listing heavier than the budget allows).
+ * `items` become the most recently loaded, and the oldest others are evicted
+ * until core plus everything loaded fits the budget (measured on the full
+ * definitions, so no grant can make a listing heavier than it allows).
  */
-export function loadPack(key: string, pack: ToolPackName, now = Date.now()): LoadResult {
-  if (listingBytes(listedNames([pack])) > LISTING_BUDGET_BYTES) {
-    return { loaded: false, evicted: [], packs: loadedPacks(key, now) };
-  }
-  const packs = loadedPacks(key, now).filter((p) => p !== pack);
-  packs.push(pack);
-  const evicted: ToolPackName[] = [];
-  while (listingBytes(listedNames(packs)) > LISTING_BUDGET_BYTES) evicted.push(packs.shift()!);
+function loadItems(key: string, items: readonly string[], now: number, budget: number, start: ReadonlySet<string>): LoadResult {
+  const loaded = [...loadedItems(key, now).filter((x) => !items.includes(x)), ...items];
+  const evicted: string[] = [];
+  while (listingBytes(listedNames(loaded, start)) > budget) evicted.push(loaded.shift()!);
   store.delete(key);
-  store.set(key, { packs, touchedAt: now });
+  store.set(key, { loaded, touchedAt: now });
   while (store.size > PACK_STATE_MAX_KEYS) store.delete(store.keys().next().value!);
-  return { loaded: true, evicted, packs: [...packs] };
+  return { loaded: true, evicted, packs: loaded.filter(isToolPackName) };
+}
+
+/** Load a whole pack for `key`, which starts with the tools in `start`. */
+export function loadPack(key: string, pack: PackName, now = Date.now(), budget = LISTING_BUDGET_BYTES, start = CORE_TOOLS): LoadResult {
+  if (listingBytes(listedNames([pack], start)) > budget) return { loaded: false, evicted: [], packs: loadedPacks(key, now) };
+  return loadItems(key, [pack], now, budget, start);
+}
+
+/** Load single tools for `key`; one that is listed already (from the start, or in a loaded pack) takes no room. */
+export function loadTools(key: string, names: readonly string[], now = Date.now(), budget = LISTING_BUDGET_BYTES, start = CORE_TOOLS): { added: string[]; evicted: string[] } {
+  const shown = listedNames(loadedItems(key, now), start);
+  const fresh = names.filter((n) => !shown.has(n));
+  if (fresh.length === 0) return { added: [], evicted: [] };
+  const { evicted } = loadItems(key, fresh, now, budget, start);
+  return { added: fresh.filter((n) => !evicted.includes(n)), evicted: evicted.filter((n) => !fresh.includes(n)) };
 }
 
 /** Test seam: forget every credential's packs (what a restart does). */

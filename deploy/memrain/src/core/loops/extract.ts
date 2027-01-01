@@ -91,6 +91,7 @@
  * $0.003 a long conversation (120,000 characters in, 4,000 tokens out at
  * most), the question who the owner is about $0.025 (Sonnet).
  */
+import { withoutOwnText } from "../own-text.ts";
 import { createHash, randomUUID } from "node:crypto";
 import type { Engine } from "../engine/interface.ts";
 import { isBudgetRefusal, reportedCostUsd } from "../budget.ts";
@@ -550,6 +551,8 @@ async function extractLoopsLocked(engine: Engine, sourceId: string, opts: Extrac
   const sonnet = resolveSonnetFn(opts.sonnetFn, { operation: LOOPS_EXTRACT_SPEND_OP });
   let failedInRow = 0;
   for (const row of rows) {
+    // Nothing somebody noted on the page is its sender's or a speaker's word.
+    if (row.markdown_body !== null) row.markdown_body = withoutOwnText(row.markdown_body);
     if (Date.now() > until) {
       out.stopped = "time";
       break;

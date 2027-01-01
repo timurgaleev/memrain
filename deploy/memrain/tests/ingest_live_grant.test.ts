@@ -18,7 +18,7 @@ import type { AuthInfo } from "../src/core/auth-info.ts";
 import { OAuthProvider, type OAuthClientInfo } from "../src/core/oauth-provider.ts";
 import { setSourceOwnerOnly } from "../src/core/owner-only.ts";
 import { registerSource } from "../src/core/sources.ts";
-import { appendPage, deletePage, getPage, putPage, renamePage } from "../src/core/pages.ts";
+import { deletePage, getPage, putPage, renamePage } from "../src/core/pages.ts";
 import { renderFactsFence } from "../src/core/facts-fence.ts";
 import { withCutNote } from "../src/core/cut-text.ts";
 import { EDITED_PAGE_REFUSAL } from "../src/core/file-extract.ts";
@@ -105,7 +105,7 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     const auth = ingestAuth(await provider.verifyAccessToken(token));
     const res = await handleIngestRoute(
       new Request("http://test/ingest", { method: "POST", headers: { "content-type": "text/markdown", "x-memrain-slug": slug }, body }),
-      { storage: db.storage, authInfo: auth, allowRequest: () => true, clientIp: "1.2.3.4" },
+      { storage: db.storage, authInfo: auth, allowRequest: () => true },
     );
     expect(res.status).toBe(202);
     return String(((await res.json()) as { job_id: string }).job_id);
@@ -464,7 +464,7 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
       const slug = `notes/cut-replay-${unique()}`;
       const res = await handleIngestRoute(
         new Request("http://test/ingest", { method: "POST", headers: { "content-type": "text/markdown", "x-memrain-slug": slug, "x-memrain-truncated": "1" }, body: "the first part only" }),
-        { storage: db.storage, authInfo: ingestAuth(await provider.verifyAccessToken(pat.token)), allowRequest: () => true, clientIp: "1.2.3.4" },
+        { storage: db.storage, authInfo: ingestAuth(await provider.verifyAccessToken(pat.token)), allowRequest: () => true },
       );
       const cut = String(((await res.json()) as { job_id: string }).job_id);
       const saved = await attempt(cut);
@@ -633,7 +633,7 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
       const say = async (text: string) => {
         const res = await handleIngestRoute(
           new Request("http://test/ingest", { method: "POST", headers: { "content-type": "text/markdown", "x-memrain-slug": slug }, body: text }),
-          { storage: db.storage, authInfo: auth, allowRequest: () => true, clientIp: "1.2.3.4" },
+          { storage: db.storage, authInfo: auth, allowRequest: () => true },
         );
         expect(res.status).toBe(202);
         return (await res.json()) as { job_id: string; queued: boolean; status: string; message: string };
@@ -681,7 +681,7 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
       const ids = [await send(pat, slug, "one"), await send(pat, slug, "two")];
       const res = await handleIngestRoute(
         new Request("http://test/ingest", { method: "POST", headers: { "content-type": "text/markdown" }, body: text }),
-        { storage: db.storage, authInfo: ingestAuth(await provider.verifyAccessToken(pat.token)), allowRequest: () => true, clientIp: "1.2.3.4" },
+        { storage: db.storage, authInfo: ingestAuth(await provider.verifyAccessToken(pat.token)), allowRequest: () => true },
       );
       const waiting = String(((await res.json()) as { job_id: string }).job_id);
       expect(await queuedPayload(waiting)).toMatchObject({ address: slug });
@@ -747,7 +747,7 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
         const text = letter.repeat(chars);
         const res = await handleIngestRoute(
           new Request("http://test/ingest", { method: "POST", headers: { "x-memrain-slug": to, ...headers }, body: headers["content-type"] === "application/rtf" ? `{\\rtf1 ${text}}` : text }),
-          { storage: db.storage, authInfo: auth, allowRequest: () => true, clientIp: "1.2.3.4" },
+          { storage: db.storage, authInfo: auth, allowRequest: () => true },
         );
         return { status: res.status, body: (await res.json()) as Record<string, string> };
       };
@@ -806,7 +806,7 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     const send = async (time: string, text: string, headers: Record<string, string>) => {
       const res = await handleIngestRoute(
         new Request("http://test/ingest", { method: "POST", headers: { "content-type": "text/markdown", "x-memrain-slug": slug, "x-memrain-source-uri": "folder:laptop/memo.txt", ...headers }, body: `> Source file: \`memo.txt\` (modified ${time})\n\n${text}` }),
-        { storage: db.storage, authInfo: auth, allowRequest: () => true, clientIp: "1.2.3.4" },
+        { storage: db.storage, authInfo: auth, allowRequest: () => true },
       );
       return { status: res.status, body: (await res.json()) as Record<string, string> };
     };
@@ -834,7 +834,7 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     const send = async (text: string, cut: boolean) => {
       const res = await handleIngestRoute(
         new Request("http://test/ingest", { method: "POST", headers: { "content-type": "text/markdown", "x-memrain-slug": slug, ...(cut ? { "x-memrain-truncated": "1" } : {}) }, body: text }),
-        { storage: db.storage, authInfo: auth, allowRequest: () => true, clientIp: "1.2.3.4" },
+        { storage: db.storage, authInfo: auth, allowRequest: () => true },
       );
       return { status: res.status, body: (await res.json()) as Record<string, string> };
     };
@@ -852,7 +852,7 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     const ask = async (to: string) => {
       const res = await handleIngestRoute(
         new Request("http://test/ingest", { method: "POST", headers: { "content-type": "text/markdown", "x-memrain-check": "1", ...(to ? { "x-memrain-slug": to } : {}) } }),
-        { storage: db.storage, authInfo: auth, allowRequest: () => true, clientIp: "1.2.3.4" },
+        { storage: db.storage, authInfo: auth, allowRequest: () => true },
       );
       return [res.status, await res.json()];
     };
@@ -860,7 +860,8 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     // Admitted before the edit: the job looks again.
     const admitted = await send("first part and all the rest", false);
     expect(admitted.status).toBe(202);
-    await appendPage(db.storage, { slug, content: "My handwritten correction", source_id: "acme", written_by: "owner" });
+    const page = (await getPage(db.storage, slug))!;
+    await putPage(db.storage, { slug, markdown_body: "My handwritten correction", compiled_truth: page.compiled_truth, source_id: "acme", written_by: "owner" });
     const edited = (await getPage(db.storage, slug))!.markdown_body;
     expect(await send(`first part, ${"much ".repeat(20)}longer`, true)).toMatchObject({ status: 409, body: { error: "page_shrink_refused", message: EDITED_PAGE_REFUSAL } });
     expectRefused(await runJob(INGEST_CAPTURE_JOB_KIND, admitted.body.job_id!), /page_shrink_refused: The page was changed|version_conflict/);
@@ -890,7 +891,7 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     const send = async (text: string, cut: boolean) => {
       const res = await handleIngestRoute(
         new Request("http://test/ingest", { method: "POST", headers: { "content-type": "text/markdown", "x-memrain-slug": slug, ...(cut ? { "x-memrain-truncated": "1" } : {}) }, body: text }),
-        { storage: db.storage, authInfo: ingestAuth(await provider.verifyAccessToken(pat.token)), allowRequest: () => true, clientIp: "1.2.3.4" },
+        { storage: db.storage, authInfo: ingestAuth(await provider.verifyAccessToken(pat.token)), allowRequest: () => true },
       );
       await Bun.sleep(5);
       return runJob(INGEST_CAPTURE_JOB_KIND, ((await res.json()) as { job_id: string }).job_id);
@@ -931,7 +932,7 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
       expectRefused(await runJob(INGEST_CAPTURE_JOB_KIND, queued), /only for the brain owner/);
       const res = await handleIngestRoute(
         new Request("http://test/ingest", { method: "POST", headers: { "content-type": "text/markdown" }, body: "x" }),
-        { storage: db.storage, authInfo: auth, allowRequest: () => true, clientIp: "1.2.3.4" },
+        { storage: db.storage, authInfo: auth, allowRequest: () => true },
       );
       expect(res.status).toBe(403);
     } finally {
@@ -1144,7 +1145,7 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
       const auth = ingestAuth(await provider.verifyAccessToken(token));
       const res = await handleIngestRoute(
         new Request("http://test/ingest", { method: "POST", headers: { "content-type": TRANSCRIPT_CT }, body: claudeRaw }),
-        { storage: db.storage, authInfo: auth, allowRequest: () => true, clientIp: "1.2.3.4" },
+        { storage: db.storage, authInfo: auth, allowRequest: () => true },
       );
       expect(res.status).toBe(202);
       return String(((await res.json()) as { job_id: string }).job_id);

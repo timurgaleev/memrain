@@ -22,6 +22,7 @@ import { andFolderPage } from "./folder-access.ts";
 import type { Storage } from "./storage.ts";
 import { andSourceScope } from "./source-scope.ts";
 import { normalizeAlias } from "./page-aliases.ts";
+import { phoneKey } from "./connectors/render.ts";
 import { liveEdgeSql } from "./links.ts";
 import { canMatchPersonName, nameVariantMatch, readPersonNames } from "./name-variants.ts";
 
@@ -37,8 +38,8 @@ export interface SlugResolution {
 export interface ResolveSlugsOptions {
   exact?: boolean;
   excludeDiary?: boolean;
-  /** Public body-redacted callers cannot confirm a private email field. */
-  matchEmail?: boolean;
+  /** Public body-redacted callers cannot confirm a private email or phone field. */
+  matchContact?: boolean;
   /** Max candidates to return. Default 5; clamped to [1, 100]. */
   limit?: number;
   /** Minimum similarity to keep a fuzzy candidate. Default 0.3. */
@@ -106,11 +107,28 @@ export async function resolveSlugs(
 
   const db = storage.engine();
 
+  const phone = opts.matchContact !== false && /^[\s+\d().\-/]+$/.test(q) ? phoneKey(q.replace(/^\s*00/, "")) : null;
+  if (phone !== null) {
+    // The whole number with its country code, in any spelling: never a part of it.
+    const params: unknown[] = [phone, `00${phone}`, limit];
+    const scope = andSourceScope("p.source_id", opts.sourceIds, params);
+    const diary = diaryFilter("p", params, opts.excludeDiary);
+    const { rows } = await db.query<{ slug: string; title: string | null }>(
+      `SELECT p.slug, p.title FROM pages p WHERE p.deleted_at IS NULL${scope}${diary}${andFolderPage("p.slug")}
+        AND (regexp_replace(p.compiled_truth->>'phone', '\\D', '', 'g') IN ($1, $2)
+          OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(
+            CASE WHEN jsonb_typeof(p.compiled_truth->'phones') = 'array' THEN p.compiled_truth->'phones' ELSE '[]'::jsonb END) v
+            WHERE regexp_replace(v, '\\D', '', 'g') IN ($1, $2)))
+        ORDER BY p.slug COLLATE "C" LIMIT $3`, params,
+    );
+    if (rows.length > 0) return rows.map(r => ({ ...r, score: 1 }));
+  }
+
   if (opts.exact) {
     const params: unknown[] = [q, normalizeAlias(q), limit];
     const scope = andSourceScope("p.source_id", opts.sourceIds, params);
     const diary = diaryFilter("p", params, opts.excludeDiary);
-    const email = opts.matchEmail === false ? "" : ` OR lower(btrim(p.compiled_truth->>'email')) = lower($1)
+    const email = opts.matchContact === false ? "" : ` OR lower(btrim(p.compiled_truth->>'email')) = lower($1)
       OR lower(btrim(p.compiled_truth#>>'{identity,email}')) = lower($1)`;
     const rows = await db.query<{ slug: string; title: string | null }>(
       `SELECT p.slug, p.title FROM pages p WHERE p.deleted_at IS NULL${scope}${diary}${andFolderPage("p.slug")}

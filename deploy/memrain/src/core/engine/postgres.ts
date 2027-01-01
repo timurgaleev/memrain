@@ -129,8 +129,12 @@ export function buildPostgresOptions(opts: PostgresEngineOptions) {
         // statement_timeout never fires between statements, so a transaction
         // left idle — its caller wedged mid-way — would keep its locks forever.
         // Page writes hold a per-slug advisory lock for their transaction, so
-        // that would freeze every write to the slug. End such a session.
-        idle_in_transaction_session_timeout: 60_000,
+        // that would freeze every write to the slug. End such a session, well
+        // before the writes waiting for it reach their own statement_timeout.
+        idle_in_transaction_session_timeout: 15_000,
+        // Postgres compiles a read it expects to be large, and a wrong guess
+        // makes a read of a millisecond wait far longer for the compiler.
+        jit: "off",
         ...appName,
         ...(opts.role ? { role: opts.role } : {}),
       },

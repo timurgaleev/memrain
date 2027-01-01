@@ -290,7 +290,7 @@ describe("deep-synth under the cycle lock", () => {
     questionsAsked,
     syntheses: [],
     spentUsd: 0,
-    budgetExhausted: false,
+    budgetExhausted: false, unchanged: 0,
     saved: [],
   });
 

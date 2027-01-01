@@ -15,7 +15,9 @@ import { fenceBounds, type FenceKind } from "./fence-shared.ts";
 import { cutTextRefusal, EDITED_PAGE_REFUSAL } from "./file-extract.ts";
 import { neutralizeOutsideText } from "./neutralize-outside-text.ts";
 import { OperationError } from "./operation-error.ts";
-import { lockPageSlugs } from "./pages.ts";
+import { lockPageSlugs, PurgedContentError } from "./pages.ts";
+import { holdsTextSql, withoutOwnText } from "./own-text.ts";
+import { purgedRootSql } from "./purged-root.ts";
 import { PART_WRITERS } from "./part-pages.ts";
 import { guardSecrets } from "./secret-scan.ts";
 import { andSourceScope } from "./source-scope.ts";
@@ -36,8 +38,6 @@ export class PageKeptError extends OperationError {
 /** Anyone may pick a connector's name; only the server's own writers have no principal. */
 const importerSql = (v: string) => `COALESCE(${v}.written_by LIKE 'folder:%' OR ${v}.written_by LIKE 'webhook:%' OR ${v}.written_by = 'capture-cli'
   OR (${v}.written_by LIKE '${PART_WRITERS.part_of}' AND ${v}.written_by_principal IS NULL), FALSE)`;
-/** A deletion, a restore and a rename leave a version without a text. */
-const holdsTextSql = (v: string) => `NOT jsonb_exists_any(${v}.compiled_truth_snapshot, ARRAY['deleted_at', 'restored_at', 'renamed_from'])`;
 
 const takesSql = (v: string) => `COALESCE(${v}.written_by, '') LIKE 'takes\\_%'`;
 
@@ -77,12 +77,12 @@ export interface LastImport {
   text: string | null;
 }
 
-/** The tables Memrain keeps on a page are not part of its text. */
-const sameText = (a: string, b: string): boolean => a === b || preservesOutsideText(a, b);
+/** The tables Memrain keeps on a page, and the notes somebody added, are not part of its text. */
+const sameText = (a: string, b: string): boolean => a === b || preservesOutsideText(withoutOwnText(a), withoutOwnText(b));
 /** The line a folder push puts over a file's text; it names the file's time, which is no part of the text. */
 const SOURCE_LINE = /^> Source file: `[^`\n]*` \(modified [^)\n]*\)\n\n/;
-/** A page's text without those tables, that line and the note that it is a part. */
-const plain = (body: string): string => (outsideTables(body) ?? body).replace(SOURCE_LINE, "").replace(CUT_NOTE, "").trim();
+/** A page's text without those, that line and the note that it is a part. */
+const plain = (body: string): string => (outsideTables(withoutOwnText(body)) ?? withoutOwnText(body)).replace(SOURCE_LINE, "").replace(CUT_NOTE, "").trim();
 /** What tells whether two imports hold the same text of a file. */
 export const importedTextHash = (body: string): string => createHash("sha256").update(plain(body), "utf8").digest("hex");
 /**
@@ -178,6 +178,7 @@ const PART_OF_BEFORE = 0.9;
  *   - An edited page is kept while its last import was a part of the file, or
  *     while that is not known and the new text is a file's. It is also kept
  *     when the text holds nothing the last import did not.
+ *   - A file whose page a person purged stays out (purged-items.ts).
  *   - A first part replaces only a page that was not known to be whole, and
  *     only when that page holds no more text. The parts of a split document
  *     are its text. A part of other bytes may be a little shorter than the part
@@ -187,6 +188,9 @@ export async function assertImportFits(db: Engine, slug: string, incoming: Impor
   await lockPageSlugs(db, slug);
   const { text, cut } = incoming;
   const last = await lastImport(db, slug, sourceId);
+  if (last === null && cut !== undefined && (await db.query(`SELECT 1 WHERE ${purgedRootSql("ARRAY[$1::text]", "$2")} IS NOT NULL`, [slug, sourceId ?? "default"])).rows.length > 0) {
+    throw new PurgedContentError(slug);
+  }
   if (last && cut !== undefined) {
     // Of other bytes a shorter part is not the same text: the rest of the page is of the file as it was.
     const known = incoming.again === true ? cut === true || last.cut === null : incoming.again === false && cut === true && last.cut !== false;
@@ -278,6 +282,6 @@ export async function restoreTableMark(tx: Engine, slug: string, sourceId: strin
     [slug, sourceId, OUTSIDE_NEUTRALIZED],
   )).rows[0];
   // A table that cannot be read would be lost on the way.
-  if (!page || outsideTables(page.body) === null) return;
+  if (!page || outsideTables(withoutOwnText(page.body)) === null) return;
   await tx.query(`UPDATE pages SET compiled_truth = compiled_truth || jsonb_build_object($3::text, 1) WHERE slug = $1 AND source_id = $2`, [slug, sourceId, OUTSIDE_NEUTRALIZED]);
 }

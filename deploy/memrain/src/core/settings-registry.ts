@@ -146,8 +146,10 @@ export function guardFallback(key: string): string | null {
  * projectLiveSetting) instead of waiting for a restart.
  */
 const LIVE_KEYS = new Set([
-  PUBLISHED_FEEDS_ENV, "MEMRAIN_RERANK", "MEMRAIN_RERANK_PROVIDER", "MEMRAIN_DIGEST", "MEMRAIN_DIGEST_ADVICE", "MEMRAIN_DIGEST_TIME", "MEMRAIN_DIGEST_TIMEZONE",
+  PUBLISHED_FEEDS_ENV, "MEMRAIN_RERANK", "MEMRAIN_RERANK_PROVIDER", "MEMRAIN_REQUEST_LOG_CALLERS", "MEMRAIN_DIGEST", "MEMRAIN_DIGEST_ADVICE", "MEMRAIN_DIGEST_TIME", "MEMRAIN_DIGEST_TIMEZONE",
   "MEMRAIN_TIMEZONE", "MEMRAIN_QUIET_HOURS",
+  // Every part of the panel's one Search quality choice, so that a level never applies half now and half after a restart.
+  "MEMRAIN_SEARCH_MODE", "MEMRAIN_RERANK_WINDOW", "MEMRAIN_CONTEXTUAL_LLM", "MEMRAIN_GRAPH_SIGNALS", "MEMRAIN_COSINE_RESCORE", "MEMRAIN_RELATIONAL_ARM", "MEMRAIN_QUERY_EXPANSION",
   "MEMRAIN_LOOPS_EXTRACT", "MEMRAIN_LOOPS_EXTRACT_MAIL", "MEMRAIN_LOOPS_EXTRACT_MEETINGS", "MEMRAIN_LOOPS_EXTRACT_FIREFLIES", "MEMRAIN_LOOPS_EXTRACT_VOICE", "MEMRAIN_LOOPS_EXTRACT_TELEGRAM", "MEMRAIN_LOOPS_EXTRACT_CHATS",
   "MEMRAIN_LOOPS_EXTRACT_NOTES", "MEMRAIN_LOOPS_EXTRACT_FILES", "MEMRAIN_LOOPS_EXTRACT_DAYS", "MEMRAIN_LOOPS_FRESH_DAYS", "MEMRAIN_OWNER_NAMES",
   "MEMRAIN_SMTP_HOST", "MEMRAIN_SMTP_PORT", "MEMRAIN_SMTP_SECURITY", "MEMRAIN_SMTP_USER", "MEMRAIN_SMTP_FROM", "MEMRAIN_STAY_SIGNED_IN_DAYS",
@@ -203,6 +205,7 @@ const LABELS: Readonly<Record<string, string>> = {
   MEMRAIN_LOOPS_FRESH_DAYS: "Keep promises on the list for (days)",
   MEMRAIN_OWNER_NAMES: "Names people call you",
   MEMRAIN_STAY_SIGNED_IN_DAYS: "Stay signed in (days)",
+  MEMRAIN_REQUEST_LOG_CALLERS: "Where calls come from",
 };
 
 const WORDS: Readonly<Record<string, string>> = {
@@ -253,9 +256,9 @@ function classOf(key: string): SettingClass {
 }
 
 // Money, models, connector limits, paths, knobs that delete data on a schedule (retention, prune), the
-// rerank provider (its price differs), and where email goes (a changed SMTP server or From would carry the
+// rerank provider (its price differs), whether apps' addresses are kept, and where email goes (a changed SMTP server or From would carry the
 // digest, and the password, elsewhere), and how long a sign-in lasts.
-const STEP_UP_RE = /USD|BUDGET|PRICING|BEDROCK_BATCH|_MODEL$|^MEMRAIN_(?:CHAT|AGENT_|CONNECTOR_|RERANK_PROVIDER$|SMTP_|STAY_SIGNED_IN_DAYS$)|_REQUESTS_PER_RUN$|_PATHS?$|_DIR$|_FILE$|_RETENTION_DAYS$|_PRUNE$/;
+const STEP_UP_RE = /USD|BUDGET|PRICING|BEDROCK_BATCH|_MODEL$|^MEMRAIN_(?:CHAT|AGENT_|CONNECTOR_|RERANK_PROVIDER$|SMTP_|STAY_SIGNED_IN_DAYS$|REQUEST_LOG_CALLERS$)|_REQUESTS_PER_RUN$|_PATHS?$|_DIR$|_FILE$|_RETENTION_DAYS$|_PRUNE$/;
 
 // Every *_USD string key is read as a non-negative dollar amount; anything else drops the cap (budget.ts envCapUsd).
 const USD_KEY_RE = /_USD(?:_|$)/;

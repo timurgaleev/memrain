@@ -55,7 +55,7 @@ let jobsFail = false;
 const GRANT = {
   client_id: "client-1", client_name: "Laptop", profile: "writer", revision: 3, source_id: "default",
   federated_read: ["default"], bound_slug_prefixes: null, tenant_mode: "client", scopes: ["read", "write"],
-  tool_surface: "starter", budget_usd_per_day: 2, min_trust: "member",
+  tool_surface: "starter", tool_list: "standard", budget_usd_per_day: 2, min_trust: "member",
 };
 /** Every meeting, whatever recorded it, as page_list answers `kind: "meeting"`. */
 const MEETINGS = [
@@ -67,7 +67,7 @@ const MEETINGS = [
 const HOSTILE_SOURCE = "<img src=x onerror=alert(1)>";
 const GRANT_FIELD: Record<string, string> = {
   source: "source_id", read: "federated_read", bound_slug_prefixes: "bound_slug_prefixes", scopes: "scopes",
-  tool_surface: "tool_surface", budget_usd_per_day: "budget_usd_per_day", min_trust: "min_trust",
+  tool_surface: "tool_surface", tool_list: "tool_list", budget_usd_per_day: "budget_usd_per_day", min_trust: "min_trust",
 };
 const grantApplies: Record<string, unknown>[] = [];
 const registered: Record<string, unknown>[] = [];
@@ -77,9 +77,9 @@ const settingRow = (over: Record<string, unknown>) => ({
   doc: "A setting.", value: null, origin: "default", locked: false, dbValue: null, dbUpdatedAt: null, dbRevision: null, pendingRestart: false, ...over,
 });
 // What the checks change in it: whether the daily budget is set, the switches saved since (they wait for a restart), and every POST.
-const settingsState = { budget: true, features: false, batch: false, failKey: "", over: {} as Record<string, object>, stored: new Map<string, string | null>(), pending: new Set<string>(), posts: [] as Array<{ changes: Array<{ key: string; value: string | null; expected_revision: number | null }> }> };
+const settingsState = { budget: true, features: false, callers: false, batch: false, failKey: "", over: {} as Record<string, object>, stored: new Map<string, string | null>(), pending: new Set<string>(), posts: [] as Array<{ changes: Array<{ key: string; value: string | null; expected_revision: number | null }> }> };
 const resetSettings = (budget = true, features = false) => {
-  settingsState.budget = budget; settingsState.features = features; settingsState.batch = false; settingsState.failKey = ""; settingsState.over = {};
+  settingsState.budget = budget; settingsState.features = features; settingsState.callers = false; settingsState.batch = false; settingsState.failKey = ""; settingsState.over = {};
   settingsState.stored.clear(); settingsState.pending.clear(); settingsState.posts = [];
 };
 // The rest of the Features page's keys: free and paid switches, the server-locked cycle and digest, and the sign-in guard at its strictest.
@@ -90,9 +90,12 @@ const featureRows = () => [
   settingRow({ key: "MEMRAIN_OAUTH_REQUIRE_LOGIN", label: "OAuth require login", default: "on (=0 off)", domain: "security", risk: "guard", guardAllowed: ["1"] }),
   settingRow({ key: "MEMRAIN_CHAT_SHARE", label: "Chat share", default: "off (=1 on)", domain: "chat" }),
   settingRow({ key: "MEMRAIN_SEARCH_MODE", label: "Search mode", type: "string", default: "conservative", domain: "search", risk: "step_up", paid: true }),
+  settingRow({ key: "MEMRAIN_RERANK_PROVIDER", label: "Rerank provider", type: "string", default: "haiku", domain: "search", risk: "step_up" }),
+  settingRow({ key: "MEMRAIN_RERANK_WINDOW", label: "Rerank window", type: "int", default: "30", domain: "search" }),
   settingRow({ key: "MEMRAIN_DIGEST", label: "Digest", default: "off (=1 on)", domain: "cycle", origin: "env", value: "1", locked: true, lockReason: "environment" }),
-  ...["DIGEST_ADVICE", "LOOPS_REPLY_JUDGE", "CONTEXTUAL_LLM", "FACTS_EXTRACTION", "DEEP_SYNTH", "REFLECTIONS", "PATTERNS", "DRIFT", "ENRICH_THIN", "AUTO_THINK", "AUTO_CHRONICLE", "AGENT_ENABLED"]
+  ...["DIGEST_ADVICE", "LOOPS_REPLY_JUDGE", "CONTEXTUAL_LLM", "FACTS_EXTRACTION", "DREAM_SYNTHESIS", "DEEP_SYNTH", "REFLECTIONS", "PATTERNS", "DRIFT", "PROBE_CONTRADICTIONS", "ENRICH_THIN", "AUTO_THINK", "AUTO_CHRONICLE", "AGENT_ENABLED"]
     .map((k) => settingRow({ key: `MEMRAIN_${k}`, label: k, default: "off (=1 on)", domain: "facts", risk: "step_up", paid: true })),
+  settingRow({ key: "MEMRAIN_OVERNIGHT", label: "Overnight", default: "on (=0 off)", domain: "facts", risk: "step_up", paid: true }),
   settingRow({ key: "MEMRAIN_AUTO_THINK_QUESTIONS", label: "Auto think questions", type: "string", default: "unset", domain: "facts" }),
   settingRow({ key: "MEMRAIN_CHAT_ANSWER_MAX_USD", label: "Chat answer max", type: "string", default: "0.02", domain: "chat", risk: "step_up" }),
   settingRow({ key: "MEMRAIN_DIGEST_TIME", label: "Digest time", type: "string", default: "07:00", domain: "cycle", apply: "live" }),
@@ -130,6 +133,7 @@ const settingsReport = (supervised: boolean) => ({
     settingRow({ key: "MEMRAIN_RERANK", label: "Reranking", default: "off (=1 on)", domain: "search" }),
     ...(settingsState.batch ? [settingRow({ key: "MEMRAIN_BEDROCK_BATCH", label: "Bedrock batch", default: "off", domain: "spend", risk: "step_up", paid: true })] : []),
     settingRow({ key: "MEMRAIN_STAY_SIGNED_IN_DAYS", label: "Stay signed in (days)", type: "int", default: "12 hours (1 to 30)", domain: "security", apply: "live", risk: "step_up" }),
+    ...(settingsState.callers ? [settingRow({ key: "MEMRAIN_REQUEST_LOG_CALLERS", label: "Where calls come from", default: "off (=1 on)", domain: "other", apply: "live", risk: "step_up" })] : []),
     ...(settingsState.features ? featureRows() : []),
   ],
   pending: [...settingsState.pending],
@@ -2387,6 +2391,49 @@ try {
     await page.getByRole("button", { name: "Both are right for Ann" }).click();
     await page.getByText("This one was already checked.", { exact: false }).waitFor();
   });
+  await check("Statements that disagree show both sides, and take one answer: one is forgotten, or both are right", "approvals#approvals/links", async (page) => {
+    const side = (ref: string, text: string, from: string) => ({ kind: "fact", ref, text, about: "companies/acme", page: "notes/board-may", from });
+    const pair = (id: number, about: string) => ({ id, source_id: "default", axis: "value", created_at: "2026-11-09T08:00:00Z",
+      a: { ...side(String(id * 10), `${about} revenue in May was 1.2 million euros.`, "2026-05-01"), about: `companies/${about.toLowerCase()}` }, b: { ...side(String(id * 10 + 1), `${about} made 1.4 million euros in May.`, "2026-05-01"), about: `companies/${about.toLowerCase()}` } });
+    await page.route("**/admin/api/facts/21/forget", (r) => r.fulfill({ json: { status: "forgotten", copies: 0 } }));
+    automation.reset({ ...scenario(), statements: [pair(1, "Acme"), pair(2, "Borealis")] });
+    await page.reload();
+    await page.getByText("Acme made 1.4 million euros in May.").waitFor();
+    await shoot(page, "statements-disagree");
+    await page.getByRole("button", { name: "About Statements that disagree" }).click();
+    await page.getByText("compares them for free", { exact: false }).waitFor();
+    await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: "Both are right for Acme" }).click();
+    await page.getByText("Marked as checked. Nothing was changed.").waitFor();
+    await page.getByText("Acme made 1.4 million euros in May.").waitFor({ state: "detached" });
+    await page.getByRole("button", { name: "Forget: Borealis made 1.4 million euros in May." }).click();
+    await page.getByRole("dialog").getByRole("button", { name: "Forget" }).click();
+    await page.getByText("Memrain forgot this fact", { exact: false }).waitFor();
+    await page.getByText("No two statements disagree.").waitFor();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
+  }, { viewport: PHONE });
+  await check("Written overnight lists pages, facts and promises with how often a page was opened, and takes keep and undo", "approvals#approvals/night", async (page) => {
+    const item = (id: number, kind: string, subject: string | null, summary: string, opens = 0, part?: string) =>
+      ({ id, kind, source_id: "default", happened_at: "2026-11-09T03:00:00Z", subject, summary, opens, new: true, target: part ? { part, version: 3 } : {} });
+    automation.reset({ ...scenario(), night: { total: 21, refuse: [3], items: [
+      item(1, "night_page", "patterns/deadlines", "Deadlines come back every month", 4, "theme"), item(2, "fact_added", "people/dora-example", "Dora moved to Porto."),
+      item(3, "page_filled", "companies/acme", "filled in"), item(4, "promise_found", null, "Send Dora the keys"),
+    ] } });
+    await page.reload();
+    await page.getByRole("heading", { name: "Written overnight (4 of 21)", exact: false }).waitFor();
+    const rows = page.locator(".hold-row");
+    await rows.nth(0).getByText("Opened 4 times by an app", { exact: false }).waitFor();
+    await rows.nth(2).getByText("Not opened by an app yet", { exact: false }).waitFor();
+    await shoot(page, "written-overnight");
+    await page.getByRole("button", { name: "Undo: Deadlines come back every month" }).click();
+    await page.getByText("The page is deleted. Memrain will not write it again.").waitFor();
+    await page.getByRole("button", { name: "Undo: Acme" }).click();
+    await page.getByText("so it was left as it is. Look at the list again", { exact: false }).waitFor();
+    await page.getByRole("button", { name: "Keep: Send Dora the keys" }).click();
+    await page.getByText("Kept. It leaves this list.").waitFor();
+    assert.deepEqual(automation.posts.map((p) => p.body), [{ id: 1, action: "undo", version: 3 }, { id: 3, action: "undo" }, { id: 4, action: "keep" }]);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
+  }, { viewport: PHONE });
   await check("Credentials shows a token's grant read-only, without redirects", "credentials", async (page) => {
     const row = page.getByRole("row", { name: /ci-token/ });
     await row.getByText("Only read", { exact: true }).waitFor();
@@ -2796,14 +2843,14 @@ try {
     // Listen from the first byte so a blocked model, texture or inline style is caught.
     await page.reload();
     const list = page.locator(".office-list");
-    await list.getByText("Librarian is indexing pages", { exact: true }).waitFor();
-    await list.getByText("Night shift is off", { exact: true }).waitFor();
+    await list.getByText("Background worker is running", { exact: true }).waitFor();
+    await list.getByText("Regular upkeep is off", { exact: true }).waitFor();
     await list.getByText("Laptop is searching memory", { exact: true }).first().waitFor();
     assert.equal(await list.locator(".office-people").getAttribute("aria-live"), "polite");
     assert.equal(await page.locator(".office-side [aria-live]").count(), 1);
     await waitForPaint(page);
     assert.equal(await page.locator("canvas").count(), 1);
-    await page.locator(".office-label", { hasText: "Librarian · indexing pages" }).waitFor({ state: "visible" });
+    await page.locator(".office-label", { hasText: "Background worker · running" }).waitFor({ state: "visible" });
     const kinds = new Set(files.map((f) => f.url.slice(f.url.lastIndexOf(".") + 1)));
     assert.deepEqual([...kinds].sort(), ["bin", "glb", "gltf", "png"]);
     for (const f of files) {
@@ -2815,14 +2862,14 @@ try {
   }, { realClock: true, keepFrame: true });
   await check("Office without WebGL says so and keeps the list", "office", async (page) => {
     await page.getByText(OFFICE_FALLBACK, { exact: true }).waitFor();
-    await page.locator(".office-list").getByText("Librarian is indexing pages", { exact: true }).waitFor();
+    await page.locator(".office-list").getByText("Background worker is running", { exact: true }).waitFor();
     assert.equal(await page.locator("canvas").count(), 0);
   }, { noWebGL: true });
   await check("A person model that fails to load leaves the note and the list", "office", async (page) => {
     await page.route("**/assets/character-male-a-*.gltf", (r) => r.fulfill({ status: 404, body: "" }));
     await page.reload();
     await page.getByText(OFFICE_FALLBACK, { exact: true }).waitFor({ timeout: 30_000 });
-    await page.locator(".office-list").getByText("Librarian is indexing pages", { exact: true }).waitFor();
+    await page.locator(".office-list").getByText("Background worker is running", { exact: true }).waitFor();
     assert.equal(await page.locator("canvas").count(), 0);
   }, { realClock: true });
   await check("Office fits a 390 px phone without sideways scrolling", "office", async (page) => {
@@ -2845,7 +2892,7 @@ try {
     await page.reload();
     await page.getByText("office snapshot unavailable", { exact: true }).waitFor();
     await page.clock.runFor(5_000);
-    await page.locator(".office-list").getByText("Librarian is indexing pages", { exact: true }).waitFor();
+    await page.locator(".office-list").getByText("Background worker is running", { exact: true }).waitFor();
     await page.waitForFunction(() => !document.querySelector(".warning-bar"));
   }, { noWebGL: true });
   await check("Grant editor previews only changed rows, drops the preview on edit and locks after a 409", "grant", async (page) => {
@@ -2857,6 +2904,7 @@ try {
     assert.deepEqual(await rows.first().locator("th, td").allTextContents(), ["Tool set", "Everyday tools", "All tools"]);
     await page.getByText("applying asks for your passkey", { exact: false }).waitFor();
     // Any edit after a preview discards it.
+    await page.getByLabel("Shown at the start", { exact: true }).selectOption({ label: "A short list" });
     await page.getByLabel("Daily limit (USD)").fill("3");
     assert.equal(await page.locator("tbody tr").count(), 0);
     await page.getByRole("button", { name: "Preview changes" }).click();
@@ -2877,7 +2925,7 @@ try {
     assert.equal(await page.getByText("Empty: it may write anywhere in the source it saves into.").isVisible(), true);
     assert.equal(await page.getByText("(only for an app you fully trust)").isVisible(), true);
     // The apply sends the partial change, the revision and the hash; never a snapshot.
-    assert.deepEqual(grantApplies, [{ client_id: "client-1", tool_surface: "full", budget_usd_per_day: 3, expected_revision: 3, plan_hash: "f".repeat(64) }]);
+    assert.deepEqual(grantApplies, [{ client_id: "client-1", tool_surface: "full", tool_list: "short", budget_usd_per_day: 3, expected_revision: 3, plan_hash: "f".repeat(64) }]);
     // Names render as text.
     await page.getByText(HOSTILE_SOURCE, { exact: true }).waitFor();
     assert.equal(await page.locator("img").count(), 0);
@@ -2912,7 +2960,7 @@ try {
     await shoot(page, "settings-system");
     await page.setViewportSize({ width: 1280, height: 900 });
     await restart.click();
-    await page.getByRole("dialog").getByText("You are signed out on every device.", { exact: false }).waitFor();
+    await page.getByRole("dialog").getByText("You stay signed in.", { exact: false }).waitFor();
     await page.getByRole("button", { name: "Cancel" }).click();
   }, { before: () => resetSettings() });
   await check("Settings keeps Restart visible but off, with the reason, when nothing supervises Memrain", "settings", async (page) => {
@@ -3048,7 +3096,7 @@ try {
     for (const f of ALL_FEATURES) {
       const card = featureCard(page, f.name);
       assert.equal(await card.getByRole("link", { name: f.name, exact: true }).getAttribute("href"), featureHref(f.id));
-      assert.ok(await card.locator(".switch-btn").count() <= (f.items[0]?.kind === "choice" ? 3 : 1), `${f.name}: one switch or choice`);
+      assert.ok(await card.locator(".switch-btn").count() <= 1, `${f.name}: one switch`);
     }
     // Times, zones, days, names, Send to and your own ticks are fields: a card has none.
     assert.equal(await page.locator(".feature-card").locator("input, select, textarea").count(), 0, "no field on a card");
@@ -3058,9 +3106,9 @@ try {
     await featureCard(page, "Health alerts").getByText("8 of 8 on", { exact: false }).waitFor();
     assert.equal(await part(page, "Your day").getByRole("link", { name: "My settings", exact: true }).getAttribute("href"), "#me");
     await fits390(page, "features");
-    await featureCard(page, "Best match first").getByRole("button", { name: "Best match first", exact: true }).click();
+    await featureCard(page, "Facts from conversations").getByRole("button", { name: "Facts from conversations", exact: true }).click();
     await posted(1);
-    assert.deepEqual(settingsState.posts[0]!.changes.map((c) => [c.key, c.value]), [["MEMRAIN_RERANK", "1"]]);
+    assert.deepEqual(settingsState.posts[0]!.changes.map((c) => [c.key, c.value]), [["MEMRAIN_FACTS_EXTRACTION", "1"]]);
     await featureCard(page, "Health alerts").getByRole("link", { name: "Settings of Health alerts" }).click();
     await page.getByRole("heading", { level: 1, name: "Health alerts" }).waitFor();
     await page.evaluate(() => { window.location.hash = "#features/no-such-feature"; });
@@ -3079,24 +3127,58 @@ try {
       for (const item of f.items) {
         assert.equal(await body.locator(`a[href="${advancedHref(item.key)}"]`).count(), 1, `${item.key} links to its Settings row`);
         if (item.help) await body.getByText(item.help, { exact: true }).waitFor();
-        if (["amount", "time", "timezone", "hours", "days", "text", "owner_source"].includes(item.kind ?? "") || ["MEMRAIN_CYCLE", "MEMRAIN_DIGEST", "MEMRAIN_OAUTH_REQUIRE_LOGIN", "MEMRAIN_OUTPUT_REDACTION"].includes(item.key)) continue;
-        // The ranking card on the page is the one place that switches it, with the choice of model.
-        if (f.id === "rerank") { assert.equal(await body.getByRole("button", { name: f.name, exact: true }).count(), 0); continue; }
-        const control = item.kind === "choice"
-          ? body.getByRole("button", { name: "Balanced", exact: true })
-          : body.getByRole("button", { name: item.name ?? f.name, exact: true });
+        if (["amount", "time", "timezone", "hours", "days", "text", "owner_source"].includes(item.kind ?? "") || ["MEMRAIN_CYCLE", "MEMRAIN_DIGEST", "MEMRAIN_OAUTH_REQUIRE_LOGIN", "MEMRAIN_OUTPUT_REDACTION", "MEMRAIN_OVERNIGHT"].includes(item.key)) continue;
+        // The level is picked on its own card, which has a check of its own.
+        if (item.kind === "level") { assert.equal(await body.getByRole("radio", { name: /^Basic/ }).isChecked(), true); continue; }
+        const control = body.getByRole("button", { name: item.name ?? f.name, exact: true });
         const wasOn = await control.getAttribute("aria-pressed") === "true";
         await control.click();
         await posted(++clicked);
         const change = settingsState.posts.at(-1)!.changes[0]!;
         assert.equal(change.key, item.key, `${f.name}: ${item.name ?? ""}`);
-        assert.equal(change.value, item.kind === "choice" ? "balanced" : wasOn ? "0" : "1", `${item.key} flips the way the switch showed`);
+        assert.equal(change.value, wasOn ? "0" : "1", `${item.key} flips the way the switch showed`);
         // The page reloads the settings before it takes the next click (the switch then shows its new state).
         await settled(page);
-        if (item.kind !== "choice") assert.equal(await control.getAttribute("aria-pressed"), wasOn ? "false" : "true");
+        assert.equal(await control.getAttribute("aria-pressed"), wasOn ? "false" : "true");
       }
     }
     assert.equal(clicked, 37, "every switch the fixture can flip was tried");
+  }, { before: () => { resetSettings(true, true); automation.reset(scenario()); } });
+  await check("Overnight insights: the main switch says the price first, starts only Takeaways, and off keeps every choice", "features&tour=1#features/overnight", async (page) => {
+    const main = part(page, "Switch and links of Overnight insights").getByRole("button", { name: "Overnight insights", exact: true });
+    const parts = part(page, "Settings");
+    const row = (name: string) => parts.getByRole("button", { name, exact: true });
+    assert.equal(await main.getAttribute("aria-pressed"), "false");
+    await main.click();
+    const ask = page.getByRole("dialog");
+    await ask.getByText("Takeaways from recent conversations: About $0.04 on a usual night. Up to $1.00 a night.", { exact: true }).waitFor();
+    await ask.getByText("All paid work together stops at $3.00 a day.", { exact: true }).waitFor();
+    await fits390(page, "overnight-turn-on");
+    await ask.getByRole("button", { name: "Cancel" }).click();
+    assert.equal(settingsState.posts.length, 0, "a no changes nothing");
+    await main.click();
+    await ask.getByRole("button", { name: "Turn on" }).click();
+    await posted(1);
+    await settled(page);
+    await row("Recurring themes").click();
+    await posted(2);
+    await settled(page);
+    await main.click();
+    await posted(3);
+    await settled(page);
+    assert.equal(await main.getAttribute("aria-pressed"), "false");
+    assert.deepEqual([await row("Takeaways from recent conversations").textContent(), await row("Recurring themes").textContent()], ["Waiting", "Waiting"]);
+    await parts.getByText("2 of 8 chosen", { exact: true }).waitFor();
+    await fits390(page, "overnight-off");
+    await main.click();
+    await ask.getByText("These parts run every night:", { exact: true }).waitFor();
+    await ask.getByRole("button", { name: "Turn on" }).click();
+    await posted(4);
+    await settled(page);
+    await parts.getByText("2 of 8 on", { exact: true }).waitFor();
+    assert.deepEqual(settingsState.posts.map((p) => p.changes.map((c) => [c.key, c.value])), [
+      [["MEMRAIN_REFLECTIONS", "1"]], [["MEMRAIN_PATTERNS", "1"]], [["MEMRAIN_OVERNIGHT", "0"]], [["MEMRAIN_OVERNIGHT", "1"]],
+    ]);
   }, { before: () => { resetSettings(true, true); automation.reset(scenario()); } });
   await check("Features: switching the digest off first says Today's priorities stop too, and a no changes nothing", "features&tour=1", async (page) => {
     const button = featureCard(page, "Morning digest").getByRole("button", { name: "Morning digest", exact: true });
@@ -3262,10 +3344,13 @@ try {
     await ask.getByText("Needs first:", { exact: true }).waitFor();
     await ask.getByText("a daily spending limit", { exact: false }).waitFor();
     assert.equal(await ask.getByRole("button", { name: "Ask", exact: true }).isDisabled(), true);
-    assert.equal(await page.getByRole("button", { name: "Balanced", exact: true }).isDisabled(), true);
     // A free card next to it still switches.
     assert.equal(await page.getByRole("button", { name: "Share an answer by link", exact: true }).isDisabled(), false);
     await shoot(page, "features-no-limit");
+    await page.evaluate(() => { window.location.hash = "#features/search-mode"; });
+    assert.equal(await page.getByRole("radio", { name: /^Balanced/ }).isDisabled(), true, "a level that costs money waits for the limit too");
+    assert.equal(await page.getByRole("radio", { name: /^Basic/ }).isDisabled(), false);
+    await page.evaluate(() => { window.location.hash = "#features"; });
     await ask.getByRole("button", { name: "Set $1.00 a day" }).click();
     await posted(1);
     assert.deepEqual(settingsState.posts, [{ changes: [{ key: "MEMRAIN_DAILY_BUDGET_USD", value: "1.00", expected_revision: null }] }]);
@@ -3289,14 +3374,14 @@ try {
     resetSettings();
   }, { before: () => { resetSettings(true, true); automation.reset(scenario()); } });
   await check("Features: a refused save says why on its card and reloads, and shows no saved message", "features", async (page) => {
-    const card = featureCard(page, "Best match first");
-    await card.getByRole("button", { name: "Best match first", exact: true }).click();
+    const card = featureCard(page, "Facts from conversations");
+    await card.getByRole("button", { name: "Facts from conversations", exact: true }).click();
     await posted(1);
     await card.getByRole("alert").getByText("Someone changed this since the page loaded. It is now 1.", { exact: true }).waitFor();
     assert.equal(await page.getByText("It applies after Memrain restarts.", { exact: false }).count(), 0);
     await settled(page);
     resetSettings();
-  }, { before: () => { resetSettings(true, true); settingsState.failKey = "MEMRAIN_RERANK"; automation.reset(scenario()); } });
+  }, { before: () => { resetSettings(true, true); settingsState.failKey = "MEMRAIN_FACTS_EXTRACTION"; automation.reset(scenario()); } });
   await check("Pages about people: the place to save them is picked from the owner's sources, and its id is saved", "features&tour=1#features/people-pages", async (page) => {
     const place = page.getByRole("combobox", { name: "Save them in" });
     await place.waitFor();
@@ -3437,11 +3522,14 @@ try {
       if (agent === "first") await slow;
       await route.fulfill({ json: row(`${agent}-app`) });
     });
+    await page.route("**/admin/api/agents*", (r) => r.fulfill({ json: { agents: ["first", "second"].map((name) => ({ auth_type: "api_key", id: name, name })) } }));
+    await page.reload();
     const filter = page.getByLabel("Filter by app name");
+    await filter.locator("option", { hasText: "second" }).waitFor({ state: "attached" });
     const asked = page.waitForRequest((r) => r.url().includes("agent=first"));
-    await filter.fill("first");
+    await filter.selectOption("first");
     await asked;
-    await filter.fill("second");
+    await filter.selectOption("second");
     await page.getByRole("rowheader", { name: "second-app" }).waitFor();
     const answered = page.waitForResponse((r) => r.url().includes("agent=first"));
     answerSlow();
@@ -3449,9 +3537,134 @@ try {
     await page.waitForTimeout(100);
     assert.equal(await page.getByRole("rowheader", { name: "first-app" }).count(), 0);
   }, { realClock: true });
+  await check("The call log filters by a click on an app and opens a call", "app#log", async (page) => {
+    const asked: Array<string | null> = [];
+    await page.route("**/admin/api/requests?*", (r) => {
+      asked.push(new URL(r.request().url()).searchParams.get("agent"));
+      return r.fulfill({ json: { page: 1, per_page: 25, total: 2, rows: [
+        { id: 2, agent_name: "client-1", app_name: "Laptop", operation: "search", latency_ms: 5, status: "success", error_message: null, created_at: "2026-11-09T11:00:00Z", params: { redacted: true, kind: "object", declared_keys: ["limit", "q"], approx_bytes: 1024 } },
+        { id: 1, agent_name: "ci-token", app_name: null, operation: "page_get", latency_ms: 7, status: "success", error_message: null, created_at: "2026-11-09T10:00:00Z", params: null },
+      ] } });
+    });
+    await page.reload();
+    await page.getByRole("button", { name: "Details of Search by Laptop" }).click();
+    const details = page.getByRole("region", { name: "Details of Search by Laptop" });
+    await details.getByText("limit, q (up to 1 KB)").waitFor();
+    await details.getByText("client-1", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "Details of Open a page by ci-token" }).click();
+    await page.getByRole("region", { name: "Details of Open a page by ci-token" }).getByText("Not shown").waitFor();
+    assert.equal(await page.getByRole("region", { name: /^Details of/ }).count(), 1, "one call is open at a time");
+    await page.getByRole("button", { name: "Show only calls by Laptop" }).click();
+    await page.waitForFunction(() => document.querySelector<HTMLSelectElement>("select[aria-label='Filter by app name']")!.value === "client-1");
+    assert.equal(asked.at(-1), "client-1");
+  }, { realClock: true });
+  await check("A call says where it came from, and turning that off asks first", "app#log", async (page) => {
+    const at = "2026-11-09T11:00:00Z";
+    const row = (id: number, operation: string, more: object) => ({ id, agent_name: "client-1", app_name: "Laptop", operation, latency_ms: 5, status: "success", error_message: null, created_at: at, params: null, ...more });
+    await page.route("**/admin/api/requests?*", (r) => r.fulfill({ json: { page: 1, per_page: 25, total: 4, callers: true, rows: [
+      row(4, "search", { client_address: "203.0.113.9", client_address_kind: "public", client_app: "Editor/2.0" }),
+      row(3, "page_get", { client_address: null, client_address_kind: "hidden", client_app: null }),
+      row(2, "query", { client_address: null, client_address_kind: "unknown", client_app: null }),
+      row(1, "page_list", { client_address: null, client_address_kind: null, client_app: null }),
+    ] } }));
+    await page.reload();
+    const buttons = page.getByRole("button", { name: /^Details of .* by Laptop$/ });
+    const details = page.getByRole("region", { name: /^Details of/ });
+    for (const [i, said] of ["203.0.113.9", "Not shown", "Not certain", "Not recorded"].entries()) {
+      await buttons.nth(i).click();
+      await details.getByText(said, { exact: true }).last().waitFor();
+      assert.equal(await details.getByText("Editor/2.0").count(), i === 0 ? 1 : 0);
+    }
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "no sideways scroll");
+    const keep = page.getByLabel("Keep addresses");
+    await keep.selectOption("1");
+    await page.getByText("Saved. Addresses are kept from now on.").waitFor();
+    settingsState.over = { MEMRAIN_REQUEST_LOG_CALLERS: { value: "1", dbValue: "1", dbRevision: 4, origin: "db" } };
+    await page.reload();
+    await page.waitForFunction(() => [...document.querySelectorAll("select")].some((e) => e.value === "1" && !e.disabled));
+    const saved = settingsState.posts.length;
+    await keep.selectOption("0");
+    const dialog = page.getByRole("dialog", { name: "Stop keeping addresses?" });
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    assert.equal(settingsState.posts.length, saved, "nothing is deleted without a yes");
+    assert.equal(await keep.inputValue(), "1");
+    await keep.selectOption("0");
+    await dialog.getByRole("button", { name: "Stop and delete" }).click();
+    await page.getByText("Saved. The addresses are deleted.").waitFor();
+    const warning = "The setting is off, but the addresses could not be deleted yet.";
+    await page.route("**/admin/api/settings", (r) => (r.request().method() === "POST"
+      ? r.fulfill({ json: { ok: true, revision: 5, warning, results: [{ key: "MEMRAIN_REQUEST_LOG_CALLERS", ok: true, stored: "MEMRAIN_REQUEST_LOG_CALLERS", removed: [], applied: "live" }] } }) : r.fallback()));
+    await keep.selectOption("0");
+    await dialog.getByRole("button", { name: "Stop and delete" }).click();
+    await page.getByRole("alert").getByText(warning).waitFor();
+    assert.equal(await page.getByText("Saved. The addresses are deleted.").count(), 0, "a failed deletion is never called done");
+  }, { realClock: true, viewport: PHONE, before: () => { resetSettings(); settingsState.callers = true; } });
+  await check("An app's Manage shows where it is used, and says so when that is not kept", "agents&tour=1", async (page) => {
+    let on = true;
+    const asked: Array<string | null> = [];
+    await page.route("**/admin/api/requests/addresses?*", (r) => {
+      asked.push(new URL(r.request().url()).searchParams.get("agent"));
+      return r.fulfill({ json: !on ? { on, addresses: [], more: false } : { on, more: false, addresses: [
+        { address: "2001:db8:1111:2222:3333:4444:5555:6666", kind: "public", apps: ["Claude-User/1.0", "Editor/2.0"], calls: 1200, failed: 2, first_at: "2026-11-01T10:00:00Z", last_at: "2026-11-09T09:00:00Z" },
+        { address: null, kind: "unknown", apps: [], calls: 1, failed: 0, first_at: "2026-11-01T10:00:00Z", last_at: "2026-11-01T10:00:00Z" },
+      ] } });
+    });
+    await page.getByRole("button", { name: "Manage Laptop" }).click();
+    await page.getByRole("button", { name: "Where it is used", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Where Laptop is used" });
+    await dialog.getByText("2001:db8:1111:2222:3333:4444:5555:6666").waitFor();
+    await dialog.getByText("1,200 calls, 2 failed. First", { exact: false }).waitFor();
+    await dialog.getByText("Calls itself Claude-User/1.0, Editor/2.0").waitFor();
+    await dialog.getByText("Not certain").waitFor();
+    assert.deepEqual(asked, ["client-1"]);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "no sideways scroll");
+    await shoot(page, "app-addresses");
+    await dialog.getByRole("button", { name: "Close" }).click();
+    on = false;
+    await page.getByRole("button", { name: "Where it is used", exact: true }).click();
+    await dialog.getByText("Memrain does not keep where calls come from.", { exact: false }).waitFor();
+  }, { viewport: PHONE });
+  await check("Tasks says what worked and failed in the last 24 hours, and why", "jobs", async (page) => {
+    await page.route("**/admin/api/jobs/watch*", (r) => r.fulfill({ json: { counts: [{ status: "failed", n: 142 }], recent: [], kinds: ["connector_sync", "digest"], day: [
+      { kind: "connector_sync", worked: 96, failed: 142, reasons: [{ error_code: "timeout", n: 140 }, { error_code: "stall", n: 2 }] },
+      { kind: "digest", worked: 1, failed: 0, reasons: [] },
+    ] } }));
+    await page.reload();
+    const day = page.getByRole("region", { name: "The last 24 hours" });
+    await day.getByText("96 worked, 142 failed (140: It took too long. 2: The server restarted while it ran, more than once.)").waitFor();
+    await day.getByText("1 worked", { exact: true }).waitFor();
+  }, { realClock: true });
+  await check("Status lists background work and says why the last task failed", "status", async (page) => {
+    await page.route("**/admin/api/jobs/watch", (r) => r.fulfill({ json: { counts: [{ status: "failed", n: 1 }], recent: [
+      { id: "j1", kind: "connector_sync", status: "failed", retry_count: 1, error_code: "timeout", created_at: "2026-11-09T11:00:00Z", finished_at: "2026-11-09T11:10:00Z" },
+    ] } }));
+    const event = (phase: string, status: string) => `data: ${JSON.stringify({ agent: "connector_sync", operation: "connector_sync", latency_ms: phase === "end" ? 1500 : 0, status, timestamp: "2026-11-09T11:59:00Z", kind: "job", phase })}\n\n`;
+    let body = event("start", "running");
+    await page.route("**/admin/events", (r) => r.fulfill({ contentType: "text/event-stream", body: `retry: 50\n${body}` }));
+    await page.reload();
+    await page.getByText("It took too long.", { exact: true }).waitFor();
+    const task = page.getByRole("row", { name: /Sync connected accounts/ });
+    await task.getByText("Running", { exact: true }).waitFor();
+    body = event("end", "success");
+    await task.getByText("Done", { exact: true }).waitFor();
+    assert.equal(await task.count(), 1, "the end of a run replaces its start");
+  }, { realClock: true });
+  await check("An app's people can all be signed out while the app stays", "app#agents", async (page) => {
+    const posts: unknown[] = [];
+    await page.route("**/admin/api/invalidate-tokens", async (r) => { posts.push(r.request().postDataJSON()); await r.fulfill({ json: { ok: true, client_id: "client-1", deleted: { access_tokens: 1, refresh_tokens: 1, codes: 0 } } }); });
+    await page.getByRole("button", { name: "Manage ci-token" }).click();
+    assert.equal(await page.getByRole("button", { name: "Sign everyone out" }).count(), 0, "a key has no sign-in");
+    await page.getByRole("button", { name: "Manage Laptop" }).click();
+    await page.getByRole("button", { name: "Sign everyone out" }).click();
+    const dialog = page.getByRole("dialog", { name: "Sign everyone out of Laptop?" });
+    await dialog.getByText("The app stays", { exact: false }).waitFor();
+    await dialog.getByRole("button", { name: "Sign everyone out" }).click();
+    await page.getByText("Everyone is signed out of Laptop.").waitFor();
+    assert.deepEqual(posts, [{ client_id: "client-1" }]);
+  });
   // The menu of one person's Memrain: their own pages first, then the server's.
   const MENU = [
-    ["Mine", ["Home", "Promises", "Ask", "Library", "To review", "My settings"]],
+    ["Mine", ["Home", "Promises", "Predictions", "Ask", "Library", "To review", "My settings"]],
     ["This server", ["Connected accounts", "Apps", "Who can read what", "Features", "Spend", "System"]],
   ];
   const menuOf = (nav: Locator) => nav.getByRole("group").evaluateAll((els) => els.map((g) => [g.getAttribute("aria-label"), [...g.querySelectorAll(".nav-label")].map((l) => l.textContent)]));
@@ -3466,7 +3679,7 @@ try {
     const current = async () => nav.locator("[aria-current] .nav-label").textContent();
     for (const [hash, item, tab, heading] of [
       ["jobs", "System", "Tasks", "Tasks"], ["log", "System", "Calls by apps", "Calls by apps"],
-      ["calibration", "System", "Calibration", "Calibration"], ["labelling", "System", "Labelling", "Labelling"],
+      ["labelling", "System", "Labelling", "Labelling"],
       ["autonomy", "System", "Tasks", "Tasks"], ["tasks", "System", "Tasks", "Tasks"], ["approvals", "To review", null, "To review"],
       ["digest/item/AAAAAAAAAAAAAAAA", "To review", null, null],
       ["activity", "System", "Status", "Status"], ["status", "System", "Status", "Status"], ["system", "System", "Status", "Status"],
@@ -3479,7 +3692,7 @@ try {
       ["security", "System", "Security", "Security"], ["settings", "System", "All settings", "All settings"],
       ["services", "System", "Services", "Services"], ["connections/hooks", "System", "Services", "Services"],
       ["connections", "Connected accounts", null, "Connected accounts"], ["sources", "Connected accounts", null, "Connected accounts"],
-      ["agents", "Apps", null, "Apps"], ["spend", "Spend", null, "Spend"], ["me", "My settings", null, "My settings"],
+      ["agents", "Apps", "Apps", "Apps"], ["agent-rules", "Apps", "What apps may do", "What apps may do"], ["spend", "Spend", null, "Spend"], ["me", "My settings", null, "My settings"],
       ["features", "Features", null, "Features"], ["features/digest", "Features", null, "Morning digest"],
       ["setup", "Home", null, "Home"], ["help", "Home", null, "Home"], ["home", "Home", null, "Home"], ["dashboard", "Home", null, "Home"],
       ["members", "Home", null, "Home"], ["no-such-page", "Home", null, "Home"],
@@ -3491,7 +3704,7 @@ try {
       if (tab === null) assert.equal(await sub.count(), 0, `${hash}: no tabs`);
       else assert.equal(await sub.locator('[aria-current="page"] .nav-label').textContent(), tab, hash);
       // The sidebar link is the page itself only on the item's first tab.
-      const first = tab === null || ["Status", "Search", "Who can read what"].includes(tab);
+      const first = tab === null || ["Status", "Search", "Who can read what", "Apps"].includes(tab);
       assert.equal(await nav.locator("[aria-current]").getAttribute("aria-current"), first ? "page" : "true", hash);
       if (heading !== null) await page.locator("main h1").filter({ hasText: heading }).first().waitFor();
     }
@@ -3528,37 +3741,79 @@ try {
     await page.getByText("12 works in the catalog.").waitFor();
     const add = page.getByRole("button", { name: "Add feed" });
     assert.equal(await add.isDisabled(), true, "a feed is added only after a test");
-    await page.getByLabel("Feed or YouTube channel address").fill("https://example.org/nofeed");
+    await page.getByLabel("Address of your blog, podcast or channel").fill("https://example.org/nofeed");
     await page.getByRole("button", { name: "Test", exact: true }).click();
     await page.getByText("It could not be read as a feed: not an RSS or Atom feed.").waitFor();
     assert.equal(await add.isDisabled(), true);
-    await page.getByLabel("Feed or YouTube channel address").fill("https://news.example.org/rss");
+    await page.getByLabel("Address of your blog, podcast or channel").fill("news.example.org");
     await page.getByRole("button", { name: "Test", exact: true }).click();
-    await page.getByText("Found “Field notes” with 12 items.").waitFor();
+    await page.getByText("Found “Field notes” with 12 items: https://news.example.org/rss. Estimate for making them searchable: less than $0.01.").waitFor();
     await add.click();
     await page.getByText("Feed added. It applies now.").waitFor();
-    assert.deepEqual(cards.posts.find((x) => x.path === "/admin/api/works/feeds")?.body, { add: "https://news.example.org/rss", expected_revision: 4 });
+    assert.deepEqual(cards.posts.find((x) => x.path === "/admin/api/works/feeds")?.body, { add: "news.example.org", expected_revision: 4 });
     await page.getByRole("button", { name: "Read now" }).click();
     await page.getByRole("list", { name: "What Read now did" }).waitFor();
     await shoot(page, "card-publications");
   }, { before: () => cards.reset() });
+  await check("Your publications lists the works, adds one by its link, and says what the full texts cost before it gets them", "publications", async (page) => {
+    await page.getByRole("link", { name: "An edited post", exact: true }).waitFor();
+    assert.equal(await page.getByRole("link", { name: "An edited post", exact: true }).getAttribute("href"), "#page/works%2Fpost-1");
+    await page.getByRole("button", { name: "Show more (10 left)" }).click();
+    await page.getByRole("link", { name: "Post 60", exact: true }).waitFor();
+    await page.getByLabel("Find a publication").fill("older");
+    await page.getByRole("link", { name: "Post 60", exact: true }).waitFor({ state: "detached" });
+    await page.getByRole("button", { name: "Get the full text of An older post" }).waitFor();
+    await page.getByLabel("Find a publication").fill("");
+    await page.getByRole("button", { name: "Take the new version of An edited post" }).click();
+    await page.getByText("“An edited post” is now the newest version.").waitFor();
+    await page.getByRole("button", { name: "Get the full texts" }).click();
+    await page.getByText("This writes up to 3 pages again. Estimate for search: <$0.01.").waitFor();
+    assert.equal(cards.posts.some((x) => (x.body as { confirm?: boolean }).confirm === true), false, "nothing is written before the price was seen");
+    await page.getByRole("button", { name: "Get them" }).click();
+    await page.getByText("Every text the feeds still give is stored in full.").waitFor();
+    await page.getByLabel("Or add one post or video").fill("https://example.org/gone");
+    await page.getByRole("button", { name: "Add this one" }).click();
+    await page.getByText("The address answered HTTP 404.").waitFor();
+    await page.getByLabel("Or add one post or video").fill("https://example.org/guest-post");
+    await page.getByRole("button", { name: "Add this one" }).click();
+    await page.getByText("“Guest post” is in the catalog now.").waitFor();
+    await fits390(page, "card-publications-list");
+  }, { before: () => cards.reset() });
 
-  await check("Search result ranking offers three choices with their price, saves Amazon Rerank and names a test's exact problem", "ranking", async (page) => {
-    await page.getByText("about $1.00 per 1000 searches").waitFor();
-    await page.getByText("about $3.60 per 1000 searches").waitFor();
-    assert.equal(await page.getByRole("radio", { name: /^Off/ }).isChecked(), true);
-    await page.getByRole("radio", { name: /^Amazon Rerank/ }).check();
-    await page.getByRole("button", { name: "Test", exact: true }).click();
-    await page.getByText("No permission to call amazon.rerank-v1:0 in eu-central-1", { exact: false }).waitFor();
-    await page.getByRole("button", { name: "Save", exact: true }).click();
-    await page.getByText("Saved.", { exact: false }).waitFor();
-    assert.deepEqual(settingsState.posts.at(-1), { changes: [
-      { key: "MEMRAIN_RERANK", value: "1", expected_revision: null },
-      { key: "MEMRAIN_RERANK_PROVIDER", value: "bedrock", expected_revision: null },
-    ] });
-    await shoot(page, "card-ranking");
-    assert.equal(await page.getByText(/^(Now|Running now):/).count(), 0, "the ticked choice says it already");
-  }, { before: () => { resetSettings(); cards.reset(); } });
+  await check("Search quality: a level saves everything it stands for, shows its price, and names a test's exact problem", "features&tour=1#features/search-mode", async (page) => {
+    const card = part(page, "Level");
+    await card.getByText("about $1.00 per 1000 searches", { exact: true }).waitFor();
+    assert.equal(await card.getByRole("radio", { name: /^Basic/ }).isChecked(), true);
+    assert.equal(await card.getByRole("radio", { name: /^Amazon Rerank/ }).count(), 0, "nothing is sorted on Basic, so no model is asked for");
+    await card.getByRole("radio", { name: /^Thorough/ }).check();
+    assert.equal(await card.getByRole("radio", { name: /^Amazon Rerank/ }).isChecked(), true);
+    await card.getByRole("button", { name: "Test", exact: true }).click();
+    await card.getByText("No permission to call amazon.rerank-v1:0 in eu-central-1", { exact: false }).waitFor();
+    await fits390(page, "card-search-quality");
+    await card.getByRole("button", { name: "Save", exact: true }).click();
+    await posted(1);
+    assert.deepEqual(settingsState.posts[0]!.changes.map((c) => [c.key, c.value]), [
+      ["MEMRAIN_SEARCH_MODE", "tokenmax"], ["MEMRAIN_RERANK_WINDOW", "50"], ["MEMRAIN_CONTEXTUAL_LLM", "1"], ["MEMRAIN_RERANK_PROVIDER", "bedrock"],
+    ]);
+    await card.getByText("Saved.", { exact: false }).waitFor();
+    assert.equal(await card.getByText("No permission to call", { exact: false }).count(), 0, "a save takes the old test result away");
+  }, { before: () => { resetSettings(true, true); cards.reset(); automation.reset(scenario()); } });
+  await check("Search quality: older switches no level stands for show as Custom, say why, and stay until a level is picked", "features&tour=1#features/rerank", async (page) => {
+    const card = part(page, "Level");
+    await card.getByRole("radio", { name: /^Custom/ }).waitFor();
+    assert.equal(await card.getByRole("radio", { name: /^Custom/ }).isChecked(), true);
+    assert.equal(await card.getByRole("button", { name: "Save", exact: true }).isDisabled(), true);
+    await card.getByRole("button", { name: "About Custom", exact: true }).click();
+    await page.getByText("Your settings are close to Balanced, but differ in: Reranking.", { exact: false }).waitFor();
+    await fits390(page, "card-search-quality-custom");
+    await card.getByRole("radio", { name: /^Balanced/ }).check();
+    await card.getByRole("button", { name: "Save", exact: true }).click();
+    await posted(1);
+    assert.deepEqual(settingsState.posts[0]!.changes.map((c) => [c.key, c.value]), [["MEMRAIN_RERANK", "1"], ["MEMRAIN_RERANK_PROVIDER", "bedrock"]]);
+  }, { before: () => {
+    resetSettings(true, true); cards.reset(); automation.reset(scenario());
+    settingsState.over = { MEMRAIN_SEARCH_MODE: { value: "balanced", dbValue: "balanced", dbRevision: 1, origin: "db" }, MEMRAIN_RERANK: { value: "0", dbValue: "0", dbRevision: 1, origin: "db" } };
+  } });
 
 
   await check("Half-price fact extraction says what it costs, the smallest batch, why it cannot run, and turns on in place", "batchlane", async (page) => {
@@ -3782,6 +4037,9 @@ try {
   await (await import("./ui-admin-p.ts")).adminReadersChecks(check, shots);
   await (await import("./ui-long-page.ts")).longPageChecks(check, shots);
   await (await import("./ui-promises.ts")).promisesChecks(check, shots);
+  await (await import("./ui-predictions.ts")).predictionsChecks(check, shots);
+  await (await import("./ui-agent-rules.ts")).agentRulesChecks(check, shots);
+  await (await import("./ui-page-kinds.ts")).pageKindsChecks(check, shots, () => { resetSettings(true, true); });
   await (await import("./ui-admin-c.ts")).adminCChecks(check, shots, (budget, features, over = {}) => { resetSettings(budget, features); settingsState.over = over; return settingsState.posts; });
   const { crooked, SIZES, stateChecks } = await import("./ui-states.ts");
   await stateChecks(check, shots, (budget, features, over = {}) => { resetSettings(budget, features); settingsState.over = over; return settingsState.posts; });

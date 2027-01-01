@@ -34,6 +34,8 @@ import { andSourceScope, normalizeScope } from "./source-scope.ts";
 import { liveEndpointSql } from "./links.ts";
 import { rankedThenReadable } from "./visibility.ts";
 import { takeOwnerSourceSql } from "./synthesis/takes-owner.ts";
+import { TYPED_CONFLICT_WRITER } from "./typed-conflicts.ts";
+import { expertTypes, pageKinds, withAllWords } from "./kinds.ts";
 
 // Shared kebab-case slug grammar (matches links.ts / pages.ts — keep the three
 // copies in sync). Word chars cover lowercase/caseless letters of any script
@@ -112,8 +114,8 @@ export async function findOrphans(
     if (typeof opts.type !== "string" || opts.type.length === 0) {
       throw new Error("findOrphans: type must be a non-empty string");
     }
-    params.push(opts.type);
-    typeFilter = ` AND p.type = $${params.length}`;
+    params.push(withAllWords(await pageKinds(storage.engine()), [opts.type]));
+    typeFilter = ` AND p.type = ANY($${params.length}::text[])`;
   }
   const sources = normalizeScope(opts.sourceIds);
   let sourceFilter = "";
@@ -219,9 +221,6 @@ export interface ExpertRow {
 // score = expertise × max(floor, recency_decay) × (0.5 + 0.5 × salience).
 const EXPERTISE_HALF_LIFE_DAYS = 180; // ~6-month relationship half-life
 const EXPERTISE_RECENCY_FLOOR = 0.1; // cold pages stay visible (no multiplicative-zero)
-// Default candidate types when no explicit `type` filter is passed — the
-// person/company "who knows about X" surface. Any single `type` override wins.
-const EXPERT_DEFAULT_TYPES = ["person", "company"];
 
 /**
  * Pages ranked by graph link-degree — the hubs of the knowledge base. Degree
@@ -244,8 +243,8 @@ export async function findExperts(
     if (typeof opts.type !== "string" || opts.type.length === 0) {
       throw new Error("findExperts: type must be a non-empty string");
     }
-    params.push(opts.type);
-    typeFilter = ` AND p.type = $${params.length}`;
+    params.push(withAllWords(await pageKinds(storage.engine()), [opts.type]));
+    typeFilter = ` AND p.type = ANY($${params.length}::text[])`;
   }
   const sources = normalizeScope(opts.sourceIds);
   let edgeSourceFilter = " WHERE source_slug <> target_slug";
@@ -364,10 +363,11 @@ async function findExpertsByTopic(
     if (typeof opts.type !== "string" || opts.type.length === 0) {
       throw new Error("findExperts: type must be a non-empty string");
     }
-    params.push(opts.type);
-    typeFilter = ` AND p.type = $${params.length}`;
+    params.push(withAllWords(await pageKinds(storage.engine()), [opts.type]));
+    typeFilter = ` AND p.type = ANY($${params.length}::text[])`;
   } else {
-    params.push(EXPERT_DEFAULT_TYPES);
+    // The kinds that answer "who knows about X" (core/kinds.ts). Any single `type` override wins.
+    params.push(expertTypes(await pageKinds(storage.engine())));
     typeFilter = ` AND p.type = ANY($${params.length}::text[])`;
   }
   let pageSourceFilter = "";
@@ -549,10 +549,11 @@ export async function listProbedContradictions(
   const limit = clampLimit(opts.limit, 20, 200);
   const params: unknown[] = [];
   const sources = normalizeScope(opts.sourceIds);
-  let sourceFilter = "";
+  // Answered by a person, or a pair of figures, which the caller is told about as typed conflicts.
+  let sourceFilter = ` AND reviewed_at IS NULL AND prompt_version <> '${TYPED_CONFLICT_WRITER}'`;
   if (sources !== undefined) {
     params.push(sources);
-    sourceFilter = ` AND source_id = ANY($${params.length}::text[])`;
+    sourceFilter += ` AND source_id = ANY($${params.length}::text[])`;
   }
   if (opts.severity === "low" || opts.severity === "medium" || opts.severity === "high") {
     params.push(opts.severity);

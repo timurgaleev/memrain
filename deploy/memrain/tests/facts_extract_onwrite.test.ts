@@ -21,6 +21,9 @@ import {
 import type { SonnetFn } from "../src/core/llm/sonnet.ts";
 import { putPage } from "../src/core/pages.ts";
 import { QUARANTINE_KEY } from "../src/core/quarantine.ts";
+import { junkPatternsOn } from "./helpers/junk-patterns.ts";
+
+junkPatternsOn();
 
 const JUNK_BODY =
   "Attention Required! | Cloudflare\n\nPlease enable cookies. Ray ID: 7abc. " +

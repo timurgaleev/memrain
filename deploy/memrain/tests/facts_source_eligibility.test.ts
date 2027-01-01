@@ -10,6 +10,9 @@ import { getBrainHotMemoryMeta, invalidateHotMemoryMeta } from "../src/core/hot-
 import { consolidateFactsPhase } from "../src/core/cycle/consolidate-facts.ts";
 import { deterministicEmbed } from "./det-embed.ts";
 import { findTrajectory } from "../src/core/insights.ts";
+import { junkPatternsOn } from "./helpers/junk-patterns.ts";
+
+junkPatternsOn();
 
 for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) describe(`fact source eligibility ${engine.name}`, () => {
   let db: Awaited<ReturnType<typeof engine.open>>;

@@ -5,9 +5,9 @@
  * Telegram's expired link rows (core/telegram/store.ts purgeTelegram) and
  * expired OAuth tokens and codes. It also closes spending holds that ran out.
  *
- * Soft-delete (documents + pages) and archive (documents) are reversible column
- * flips; this phase is the reaper that finally frees the row once it's older
- * than its TTL: `SOFT_DELETE_TTL_HOURS` for documents,
+ * Soft-delete (documents + pages) is a reversible column flip; this phase is
+ * the reaper that finally frees the row once it's older than its TTL (an
+ * archived document has none and stays): `SOFT_DELETE_TTL_HOURS` for documents,
  * `PAGE_SOFT_DELETE_TTL_HOURS` for pages. Set-based, cascades to chunks/embeddings/links
  * via FK. Idempotent: a run with nothing expired is a no-op.
  */
@@ -19,11 +19,12 @@ import {
 import { purgeStaleVolunteerEvents } from "../context/volunteer-events.ts";
 import { purgeDeletedPages } from "../pages-purge.ts";
 import { purgeExpiredWriteRequests } from "../write-requests.ts";
-import { purgeRequestLog } from "../request-log-retention.ts";
+import { forgetCallers, purgeRequestLog } from "../request-log-retention.ts";
 import { purgeOldChat } from "../chat/store.ts";
 import { chatConfig } from "../chat/config.ts";
 import { purgeTelegram } from "../telegram/store.ts";
 import { purgeAdvice } from "../digest/advice-store.ts";
+import { purgeLearned } from "../learning/learned.ts";
 import { purgeSettingsAudit } from "../settings-write.ts";
 import { purgeWriteGateRecords } from "../write-gate-row-holds.ts";
 import { OAuthProvider } from "../oauth-provider.ts";
@@ -32,7 +33,6 @@ import { phaseFenceCheck, PhaseStoppedError } from "./phase-context.ts";
 
 export interface PurgeResult {
   purged_documents_deleted: number;
-  purged_documents_archived: number;
   purged_pages: number;
   /** Expired pages left in place because a non-cascading row still references them. */
   blocked_pages: number;
@@ -53,6 +53,8 @@ export interface PurgeResult {
   purged_telegram_updates: number;
   /** Morning advice (digest_advice) past its 60 days. */
   purged_advice: number;
+  /** Entries of the learned note past their 60 days. */
+  purged_learned: number;
   /** settings_audit rows older than 180 days, beyond the newest 200. */
   purged_settings_audit: number;
   /** Decided write-gate holds and receipts older than 180 days that nothing open needs. */
@@ -91,6 +93,7 @@ export async function purgePhase(
   await phaseFenceCheck();
   try {
     rl = await purgeRequestLog(engine, { between: phaseFenceCheck });
+    await forgetCallers(engine, phaseFenceCheck);
   } catch (e) {
     if (e instanceof PhaseStoppedError) throw e;
     errors.push(`request_log: ${e instanceof Error ? e.message : String(e)}`);
@@ -118,6 +121,13 @@ export async function purgePhase(
     purged_advice = await purgeAdvice(engine);
   } catch (e) {
     errors.push(`digest_advice: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  let purged_learned = 0;
+  await phaseFenceCheck();
+  try {
+    purged_learned = await purgeLearned(engine);
+  } catch (e) {
+    errors.push(`learned_items: ${e instanceof Error ? e.message : String(e)}`);
   }
   let purged_settings_audit = 0;
   await phaseFenceCheck();
@@ -150,7 +160,6 @@ export async function purgePhase(
   }
   return {
     purged_documents_deleted: docs.purged_deleted,
-    purged_documents_archived: docs.purged_archived,
     purged_pages: p.count,
     blocked_pages: p.blocked.length,
     purged_volunteer_events,
@@ -164,6 +173,7 @@ export async function purgePhase(
     purged_telegram_leases: telegram.leases,
     purged_telegram_updates: telegram.updates,
     purged_advice,
+    purged_learned,
     purged_settings_audit,
     purged_write_gate,
     purged_oauth_tokens,

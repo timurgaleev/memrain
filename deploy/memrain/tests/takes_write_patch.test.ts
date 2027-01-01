@@ -31,6 +31,20 @@ describe("raw canonical takes patches", () => {
     expect(changed.body).toContain("keep me");
   });
 
+  it("replaces a take: the old row is struck and points at the new one, which keeps kind and holder a little less sure", () => {
+    const replaced = patchTakeFence(body, { op: "supersede", rowNum: 1, claim: "Second", until: "2026-12-31", since: "2026-06-01" }, actor);
+    expect(replaced).toMatchObject({ rowNum: 9, supersededRow: 1, changedRowNums: [1, 9] });
+    expect(replaced.body).toContain(broken + "\r\n");
+    expect(replaced.body).toContain("| 1 | ~~First~~ | fact | world | 1 | 2026-01-01 | note; superseded by #9 | keep me |");
+    expect(parseTakesFence(replaced.body).takes.find((t) => t.rowNum === 9)).toMatchObject({
+      claim: "Second", kind: "fact", holder: "world", weight: 0.9, sinceDate: "2026-06-01", untilDate: "2026-12-31", active: true });
+    expect(() => patchTakeFence(replaced.body, { op: "supersede", rowNum: 1, claim: "Third" }, actor)).toThrow("already replaced or retracted");
+    const resolved = patchTakeFence(body, { op: "resolve", rowNum: 1, quality: "correct" }, actor).body;
+    expect(() => patchTakeFence(resolved, { op: "supersede", rowNum: 1, claim: "Third" }, actor)).toThrow("already has a result");
+    expect(() => patchTakeFence(body, { op: "supersede", rowNum: 1, claim: "Third", holder: "people/alice" }, actor)).toThrow("outside the permitted scope");
+    expect(() => patchTakeFence(body, { op: "supersede", rowNum: 1 } as unknown as TakeFenceMutation, actor)).toThrow();
+  });
+
   it("creates one fence without changing existing prose or facts", () => {
     const original = "Prose\n<!--- memrain:facts:begin -->\nraw\n<!--- memrain:facts:end -->";
     const added = patchTakeFence(original, { op: "add", claim: "New", kind: "fact", holder: "world" }, actor);

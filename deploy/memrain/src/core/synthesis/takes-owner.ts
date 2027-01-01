@@ -12,6 +12,36 @@ export function currentTakeGradeSql(grade: string, take: string): string {
     OR (${take}.row_num IS NULL AND ${grade}.evidence_signature NOT LIKE 'claim:%'))`;
 }
 
+/** What Memrain's own check last said of the claim as it stands; null before one. */
+export function latestVerdictSql(take: string): string {
+  assertSqlAlias(take);
+  return `(SELECT newest_grade.verdict FROM synth_take_grades newest_grade
+    WHERE newest_grade.take_id = ${take}.id AND ${currentTakeGradeSql("newest_grade", take)}
+    ORDER BY newest_grade.generated_at DESC, newest_grade.id DESC LIMIT 1)`;
+}
+
+/** `resolved_by` of a result Memrain recorded by itself. */
+export const AUTO_RESOLVED_BY = "memrain:grade_takes";
+
+/** A take whose outcome says something about judgement: in use, not turned down, and not a plain fact. */
+export function countedTakeSql(take: string): string {
+  assertSqlAlias(take);
+  return `${take}.active AND ${take}.status <> 'rejected' AND ${take}.kind <> 'fact'`;
+}
+
+/** Nobody has said how it turned out. An answer written on a page may have no date that can be read. */
+export function takeUnansweredSql(take: string): string {
+  assertSqlAlias(take);
+  return `${take}.resolved_quality IS NULL AND ${take}.resolved_at IS NULL`;
+}
+
+/** What a take says and the answer it has, as one value: a write that was made from an older one is refused. */
+export function takeRevisionSql(take: string): string {
+  assertSqlAlias(take);
+  const columns = ["claim_text", "kind", "holder", "weight", "since_date", "until_date", "resolved_quality", "resolved_by", "resolved_source", "resolved_value", "resolved_unit"];
+  return `md5(jsonb_build_array(${columns.map((c) => `${take}.${c}`).join(", ")}, extract(epoch FROM ${take}.resolved_at))::text)`;
+}
+
 /** A canonical page's existing mirrors may hold it before a subsequent write. */
 export function takePageEligibleSql(alias: string, excludeDiary = false): string {
   assertSqlAlias(alias);

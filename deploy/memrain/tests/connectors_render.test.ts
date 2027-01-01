@@ -93,6 +93,10 @@ describe("mail", () => {
     const start = performance.now();
     htmlToText(big);
     expect(performance.now() - start).toBeLessThan(500);
+    const farEnd = `${"<".repeat(800_000)}>`;
+    const t1 = performance.now();
+    expect(htmlToText(farEnd)).toBe(farEnd);
+    expect(performance.now() - t1).toBeLessThan(1_500);
   });
 
   it("marks bulk mail so enrichment links nobody", () => {

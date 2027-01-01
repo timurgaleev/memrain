@@ -33,9 +33,8 @@ import { normalizeAlias } from "./page-aliases.ts";
 import { andSourceScope } from "./source-scope.ts";
 import { stripCodeBlocks, validateSlug } from "./links.ts";
 import { isJunkEntityName } from "./entity-junk.ts";
+import { namedTypes, pageKinds } from "./kinds.ts";
 
-/** Entity page types eligible for gazetteer matching (named entities only). */
-const GAZETTEER_TYPES = ["person", "company"] as const;
 /** Minimum phrase length in CODE POINTS — shorter names collide with prose. */
 const MIN_PHRASE_LEN = 4;
 /** Maximum phrase length — an unbounded TEXT title would bloat the scan regex. */
@@ -128,30 +127,31 @@ export async function loadGazetteerClaims(
   sourceIds?: string[],
   cap: number = MAX_ENTRIES,
 ): Promise<{ claims: GazetteerClaims; capped: boolean }> {
-  const typeList = GAZETTEER_TYPES.map((t) => `'${t}'`).join(", ");
+  // Named entities only: people, companies and things with a name (core/kinds.ts).
+  const types = namedTypes(await pageKinds(storage.engine()));
   // Tenant scope (mig047): when a write source is present, the entry table is
   // built ONLY from that source's entity pages, so a per-tenant auto-link never
   // matches (and edges to) another tenant's person/company. Unscoped (the
-  // corpus-wide sweep / local caller) stays whole-brain. GAZETTEER_TYPES is a
-  // hardcoded const (no injection); slug is bound via $1, sources via $2.
-  const pageParams: unknown[] = [sourceSlug];
+  // corpus-wide sweep / local caller) stays whole-brain. The slug is
+  // bound via $1, the types via $2, sources via $3.
+  const pageParams: unknown[] = [sourceSlug, types];
   const pageScope = andSourceScope("source_id", sourceIds, pageParams);
   // LIMIT bounds the load on a large vault, preferring longer (more specific)
   // titles/aliases; the slug breaks a tie, so every read at the cap agrees.
   const r = await storage.engine().query<{ slug: string; title: string | null }>(
     `SELECT slug, title FROM pages
-      WHERE deleted_at IS NULL AND slug <> $1 AND type IN (${typeList})${pageScope}
+      WHERE deleted_at IS NULL AND slug <> $1 AND type = ANY($2::text[])${pageScope}
       ORDER BY length(title) DESC NULLS LAST, slug COLLATE "C"
       LIMIT ${Math.floor(cap)}`,
     pageParams,
   );
-  const aliasParams: unknown[] = [sourceSlug];
+  const aliasParams: unknown[] = [sourceSlug, types];
   const aliasScope = andSourceScope("p.source_id", sourceIds, aliasParams);
   const aliasRows = await storage.engine().query<{ slug: string; alias_norm: string }>(
     `SELECT pa.slug, pa.alias_norm
        FROM page_aliases pa
        JOIN pages p ON p.slug = pa.slug AND p.deleted_at IS NULL
-      WHERE p.slug <> $1 AND p.type IN (${typeList})${aliasScope}
+      WHERE p.slug <> $1 AND p.type = ANY($2::text[])${aliasScope}
       ORDER BY length(pa.alias_norm) DESC, pa.alias_norm COLLATE "C", pa.slug COLLATE "C"
       LIMIT ${Math.floor(cap)}`,
     aliasParams,

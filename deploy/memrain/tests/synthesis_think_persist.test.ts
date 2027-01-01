@@ -165,8 +165,8 @@ const ANSWER = JSON.stringify({ answer: "All good [notes/a.md].", citations: [],
 describe("runThink withCalibration flag", () => {
   async function seedProfile(): Promise<void> {
     await engine.query(
-      `INSERT INTO synth_calibration_profile (total_graded, accuracy, pattern_statements, bias_tags, model_id)
-       VALUES (7, 0.71, '["You call macro well."]'::jsonb, '["over-confident-macro"]'::jsonb, 'm')`,
+      `INSERT INTO synth_calibration_profile (total_graded, correct, incorrect, accuracy, pattern_statements, bias_tags, model_id)
+       VALUES (7, 5, 2, 0.71, '["You call macro well."]'::jsonb, '["over-confident-macro"]'::jsonb, 'm')`,
     );
   }
 

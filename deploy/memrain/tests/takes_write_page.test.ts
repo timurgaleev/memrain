@@ -134,7 +134,7 @@ for (const spec of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) descri
   });
   it("uses known live canonical owners for grading and calibration, never unscoped evidence", async () => {
     await run();
-    await engine().query("UPDATE synth_takes SET generated_at = '2020-01-01'");
+    await engine().query("UPDATE synth_takes SET generated_at = '2020-01-01', kind = 'prediction'");
     await engine().query("INSERT INTO documents (id,source_id,source_path) VALUES ('notes/takes','b','/b/foreign.md')");
     await engine().query(`INSERT INTO synth_takes (take_key,source_ref,source_hash,prompt_version,claim_text,model_id,generated_at)
       VALUES ('orphan','missing','h','v','Orphan','fake','2020-01-01')`);
@@ -228,7 +228,7 @@ for (const spec of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) descri
 
   it("cannot publish an in-flight verdict onto a concurrently changed canonical claim", async () => {
     await ownRows();
-    await engine().query("UPDATE synth_takes SET generated_at = '2020-01-01', active = (row_num = 1)");
+    await engine().query("UPDATE synth_takes SET generated_at = '2020-01-01', active = (row_num = 1), kind = 'prediction'");
     const result = await gradeTakesPhase(engine(), { minAgeDays: 0, evidenceFn: async () => {
       await run({ mutation: { op: "update", rowNum: 1, claim: "New live claim" } });
       return "Evidence for the previous claim";

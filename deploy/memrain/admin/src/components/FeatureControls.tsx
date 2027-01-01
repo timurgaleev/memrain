@@ -19,7 +19,6 @@ import {
   ZONE_KEY,
   browserZone,
   capReader,
-  chosen,
   dailyLimit,
   daysValue,
   findZone,
@@ -31,6 +30,7 @@ import {
   quietLine,
   rerankCost,
   stopsWith,
+  partsOf,
   switchedOn,
   switchBlock,
   textValue,
@@ -47,6 +47,7 @@ import {
   type NeedsContext,
   type QuietHours,
 } from "../lib/features.ts";
+import { hintsOn, levelName, rankingOn } from "../lib/search-quality.ts";
 
 // The features: their reports, the one save path, what a card
 // and a feature's page both say, and every control. Cards on Features show the
@@ -54,7 +55,8 @@ import {
 
 let toastSeq = 0;
 
-type Save = (s: SettingView, value: string | null, what: string) => Promise<void>;
+/** Whether it was saved. */
+type Save = (s: SettingView, value: string | null, what: string) => Promise<boolean>;
 
 export interface FeatureState {
   ctx: NeedsContext;
@@ -108,9 +110,10 @@ export function useFeatures(): { report: AsyncState<SettingsReport>; state: (r: 
     reloadTasks();
     if (!out.ok) {
       setFailures((f) => ({ ...f, [s.key]: out.text }));
-      return;
+      return false;
     }
     say(`${what}. ${out.applied === "live" ? "It applies now." : "It applies after Memrain restarts."}`);
+    return true;
   }, [reload, reloadTasks, say]);
   const runTask = useCallback(async (f: Extract<Fix, { kind: "task" }>) => {
     setBusy(`task:${f.daemon}`);
@@ -153,7 +156,14 @@ export function useFeatures(): { report: AsyncState<SettingsReport>; state: (r: 
 }
 
 /** Cards of equal switches, or of the clock's fields: none of them is the feature's own on and off. */
-const NO_MAIN: readonly Feature["id"][] = ["overnight", "alerts", "local-time"];
+const NO_MAIN: readonly Feature["id"][] = ["alerts", "local-time"];
+
+/** What the level in use costs; null while the price is not read. */
+function levelPrice(st: FeatureState, caps: ReturnType<typeof capReader>): string | null {
+  const { settings } = st.ctx;
+  const search = rankingOn(settings) ? st.rerank : "Next to nothing for each search";
+  return search && hintsOn(settings) ? `${search}, and up to ${caps("MEMRAIN_CONTEXTUAL_LLM_BUDGET_USD", "5.0")} for each page saved` : search;
+}
 
 /** What a card and the feature's page both say; null on a server that predates every key of the feature. */
 export function featureFacts(f: Feature, st: FeatureState) {
@@ -168,14 +178,14 @@ export function featureFacts(f: Feature, st: FeatureState) {
   // A paid switch that is off cannot be turned on; a gated one that is on refuses every call.
   const needsLimit = st.limit === null && (
     rows.some(({ item, s }) => !item.kind && s.paid && (!isOn(s) || item.gated))
-    || (main?.item.kind === "choice" && main.s.paid)
+    || (main?.item.kind === "level" && main.s.paid)
     || Boolean(f.needs?.some((n) => n.kind === "limit")));
   const price = main?.item.kind === "amount"
     ? st.limit === null ? "Not set: Ask and paid background tasks stay off"
       : st.limit === 0 ? "Every paid call is refused"
       : `About ${usd(String(st.limit * 30))} a month at most`
     : f.price?.(caps)
-      ?? (main && main.s.paid ? (f.id === "rerank" ? st.rerank : null) ?? main.item.price?.(caps) ?? "Costs money" : "Free");
+      ?? (main && main.s.paid ? (main.item.kind === "level" ? levelPrice(st, caps) : null) ?? main.item.price?.(caps) ?? "Costs money" : "Free");
   const facts = f.id === "account-facts" && st.ctx.connectors ? ownAccounts(st.ctx.connectors).filter((a) => factsUnavailable(a) === null) : null;
   const missing = missingNeeds(f, st.ctx);
   const accountsOn = facts?.filter((a) => factsLine(a).on).length ?? 0;
@@ -183,6 +193,8 @@ export function featureFacts(f: Feature, st: FeatureState) {
     rows, main,
     rest: rows.filter((r) => r !== main),
     missing,
+    /** The main switch over the parts is off: what is chosen waits for it. */
+    stopped: f.starts !== undefined && partsOf(f, settings).stopped,
     /** Switched on, but doing nothing until what is missing is there. */
     waiting: ((main !== null && switchedOn(f, main.item, main.s)) || accountsOn > 0) && isHeld(f, st.ctx),
     needsLimit, price, caps,
@@ -196,6 +208,7 @@ export type FeatureFacts = NonNullable<ReturnType<typeof featureFacts>>;
 /** The feature's own switch or choice; switching it off first says what stops with it. `waiting`: on, but it cannot work yet. */
 export function MainControl({ f, row, st, waiting }: { f: Feature; row: Row; st: FeatureState; waiting: boolean }) {
   if (f.always) return <span className="setting-state state-value">{isOn(row.s) ? "Always on" : "Off on this server"}</span>;
+  if (f.starts) return <PartsControl f={f} row={row} st={st} />;
   const stops = stopsWith(f, st.ctx.settings);
   // What its own text names already is not said twice.
   const others = stops.filter((name) => !f.off.includes(name));
@@ -207,6 +220,34 @@ export function MainControl({ f, row, st, waiting }: { f: Feature; row: Row; st:
       danger: true,
     })} />
   );
+}
+
+// The main switch over a feature's parts. On means a part runs. Before it goes on it says what starts and what that can cost.
+function PartsControl({ f, row, st }: { f: Feature; row: Row; st: FeatureState }) {
+  const { settings } = st.ctx;
+  const { on, stopped, start } = partsOf(f, settings);
+  const first = settings.find((s) => s.key === f.starts);
+  const flip = async () => {
+    if (st.busy !== null) return;
+    if (on) { await st.save(row.s, "0", `${f.name} turned off`); return; }
+    const caps = capReader(settings);
+    const yes = await st.ask({
+      title: `Turn ${f.name} on?`,
+      body: (
+        <>
+          <p>{start.length === 1 ? "This part runs every night:" : "These parts run every night:"}</p>
+          <ul>{start.map((i) => <li key={i.key}>{i.name}: {i.about ? `${i.about} on a usual night. ` : ""}{i.price?.(caps)}.</li>)}</ul>
+          {st.limit !== null && <p className="mt-2">All paid work together stops at {usd(String(st.limit))} a day.</p>}
+        </>
+      ),
+      action: "Turn on",
+    });
+    if (!yes) return;
+    // The part first: a refusal in between leaves everything off.
+    if (first && start[0]?.key === f.starts && !isOn(first) && !await st.save(first, "1", `${start[0]!.name} turned on`)) return;
+    if (stopped) await st.save(row.s, "1", `${f.name} turned on`);
+  };
+  return <Switch name={f.name} s={row.s} on={on} st={st} flip={() => void flip()} />;
 }
 
 /** What must be in place before the feature does anything, each with the button or the page that puts it right. */
@@ -258,11 +299,13 @@ function Locked({ s }: { s: SettingView }) {
   );
 }
 
+const PendingTag = () => <span className="setting-tag tag-pending">Waiting for a restart</span>;
+
 /** One setting's control. `beforeOff` is asked before a switch goes off; a no leaves it on. */
 export function Control({ row, name, st, waiting = false, beforeOff }: { row: Row; name: string; st: FeatureState; waiting?: boolean; beforeOff?: (() => Promise<boolean>) | undefined }) {
   const { item, s } = row;
   const busy = st.busy === s.key;
-  const pending = s.pendingRestart ? <span className="setting-tag tag-pending">Waiting for a restart</span> : null;
+  const pending = s.pendingRestart ? <PendingTag /> : null;
 
   if (item.kind === "amount") {
     return (
@@ -285,29 +328,8 @@ export function Control({ row, name, st, waiting = false, beforeOff }: { row: Ro
     );
   }
 
-  if (item.kind === "choice") {
-    const now = chosen(s);
-    return (
-      <div className="feature-control">
-        {pending}
-        {s.locked ? <><span className="setting-state state-value">{item.choices?.find((c) => c.value === now)?.label ?? now}</span><Locked s={s} /></> : (
-          <div className="feature-choice" role="group" aria-label={name}>
-            {item.choices?.map((c) => {
-              const block = c.value === now ? null : switchBlock(s, c.value, st.limit);
-              return (
-                <button key={c.value} type="button" className={`switch-btn${c.value === now ? " on" : ""}`} aria-pressed={c.value === now}
-                  disabled={block !== null} aria-disabled={st.busy !== null || undefined}
-                  title={block === "limit" ? "Needs a daily spending limit first" : undefined}
-                  onClick={() => { if (c.value !== now && st.busy === null) void st.save(s, c.value, `${name} set to ${c.label}`); }}>
-                  {c.label}
-                </button>
-              );
-            })}
-          </div>
-        )}
-      </div>
-    );
-  }
+  // Its card on the feature's page chooses it; a list shows only which one it is.
+  if (item.kind === "level") return <span className="setting-state state-value">{levelName(st.ctx.settings)}</span>;
 
   if (item.kind === "time" || item.kind === "timezone") {
     // Memrain's own zone may be unset, and then says so; the digest's falls back to it.
@@ -376,20 +398,23 @@ export function Control({ row, name, st, waiting = false, beforeOff }: { row: Ro
   }
 
   const on = isOn(s);
-  const to = on ? "0" : "1";
-  const block = switchBlock(s, to, st.limit);
   const flip = async () => {
     if (st.busy !== null || (on && beforeOff && !(await beforeOff()))) return;
-    await st.save(s, to, `${name} turned ${on ? "off" : "on"}`);
+    await st.save(s, on ? "0" : "1", `${name} turned ${on ? "off" : "on"}`);
   };
+  return <Switch name={name} s={s} on={on} waiting={waiting} st={st} flip={() => void flip()} />;
+}
+
+function Switch({ name, s, on, waiting = false, st, flip }: { name: string; s: SettingView; on: boolean; waiting?: boolean; st: FeatureState; flip: () => void }) {
+  const block = switchBlock(s, on ? "0" : "1", st.limit);
   return (
     <div className="feature-control">
-      {pending}
+      {s.pendingRestart && <PendingTag />}
       {block === "locked" && <Locked s={s} />}
       <button type="button" className={`switch-btn${on && !waiting ? " on" : ""}`} aria-pressed={on} aria-label={name}
         disabled={block !== null} aria-disabled={st.busy !== null || undefined}
-        onClick={() => void flip()}>
-        {busy ? "Saving…" : on ? waiting ? "Waiting" : "On" : "Off"}
+        onClick={flip}>
+        {st.busy === s.key ? "Saving…" : on ? waiting ? "Waiting" : "On" : "Off"}
       </button>
       {block === "guard" && on && <InfoTip label={`Turning ${name} off`}>It protects your data, so it can be turned on here but turned off only on the server.</InfoTip>}
     </div>

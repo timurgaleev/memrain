@@ -46,7 +46,7 @@ afterAll(async () => {
   rmSync(tmp, { recursive: true, force: true });
 });
 
-const TABLES = ["admin_auth_events", "admin_setup_links", "admin_recovery_codes", "admin_passkeys", "admin_owner"];
+const TABLES = ["admin_sign_ins", "admin_auth_events", "admin_setup_links", "admin_recovery_codes", "admin_passkeys", "admin_owner"];
 beforeEach(async () => {
   for (const t of TABLES) await storage.engine().query(`DELETE FROM ${t}`);
   clock = Date.now();
@@ -428,6 +428,61 @@ describe("challenges", () => {
     const opts = await loginOptions(b);
     tick(5 * MIN + 1000);
     expect((await b.post("/admin/api/passkey/login/verify", { response: soft.assert(opts) })).status).toBe(401);
+  });
+});
+
+describe("over a restart of the server", () => {
+  const restart = async () => {
+    await storage.engine().query(`UPDATE settings_boot SET last_boot_id = gen_random_uuid()::text WHERE id = 1`);
+    auth = createAdminAuth({ bootstrapToken: BOOT, publicUrl: ORIGIN, storage });
+    await auth.startSignIns();
+  };
+  const back = async (b: Browser): Promise<boolean> => { await auth.admit(b.request("/admin/api/x")); return b.signedIn(); };
+  const fresh = (b: Browser) => auth.sessionFresh(b.request("/admin/api/x"));
+
+  // Value: protects=a restart gives nobody a right they did not have; fails_when="confirm it is you" or the end of a recovered passkey's 24 hours comes with the sign-in.
+  it("a passkey sign-in stays, what it confirmed does not, and a recovered passkey still waits", async () => {
+    const { b, soft, codes } = await settledOwner();
+    expect((await reauth(b, soft)).status).toBe(200);
+    expect(await fresh(b)).toBe(true);
+    const thief = new Browser("198.51.100.77");
+    expect((await thief.post("/admin/api/passkey/recovery", { code: codes[0] })).status).toBe(200);
+    const res = await thief.post("/admin/api/passkey/register/verify", { response: new SoftAuthenticator(ORIGIN, RP_ID).register(await registerOptions(thief)), label: "New" });
+    expect(res.status).toBe(200);
+    const until = auth.sessionCooldown(thief.request("/admin/api/x"));
+    expect(until).not.toBeNull();
+
+    await restart();
+    expect([await back(b), await back(thief)]).toEqual([true, true]);
+    expect([await fresh(b), await fresh(thief)]).toEqual([false, false]);
+    expect(auth.sessionCooldown(thief.request("/admin/api/x"))).toBe(until);
+    expect(auth.sessionCooldown(b.request("/admin/api/x"))).toBeNull();
+    expect((await thief.post("/admin/api/sign-out-everywhere")).status).toBe(403);
+  });
+
+  it("a removed passkey takes its sign-ins along, those not seen since the restart too", async () => {
+    const { b, soft } = await settledOwner();
+    const op = await operator();
+    await storage.engine().query(`DELETE FROM admin_passkeys WHERE id = $1`, [soft.credentialId]);
+    await restart();
+    expect([await back(b), await back(op)]).toEqual([false, true]);
+  });
+
+  it("a passkey is saved and its recovery codes are shown even when the sign-in cannot be kept", async () => {
+    const b = new Browser();
+    expect((await b.post("/admin/api/passkey/enroll/redeem", { token: await bearerLink() })).status).toBe(200);
+    const opts = await registerOptions(b);
+    const soft = new SoftAuthenticator(ORIGIN, RP_ID);
+    const gate = gateQuery(/INSERT INTO admin_sign_ins/, true);
+    try {
+      const res = await b.post("/admin/api/passkey/register/verify", { response: soft.register(opts), label: "Laptop" });
+      expect(res.status).toBe(200);
+      expect((await json(res)).recovery_codes).toHaveLength(10);
+      expect(b.signedIn()).toBe(false);
+    } finally {
+      gate.restore();
+    }
+    expect((await login(b, soft)).status).toBe(200);
   });
 });
 

@@ -51,6 +51,16 @@ This skill guarantees:
 
 > **Convention:** See `conventions/quality.md` (via `get_skill conventions/quality`) for Iron Law back-linking.
 
+## The user's own channel or show
+
+A video, episode or post the user published themselves belongs in the built-in
+catalog: "Your publications" (under Connected accounts in the admin panel)
+reads their channel, podcast or blog every 6 hours and keeps one page per work
+under `works/`, without a model. A single piece goes in there by its link too,
+or with `memrain works add <url>`. Look under `works/` first. Use this skill on
+such a work only when the user wants its transcript or an analysis, and link
+that page to the work's page instead of describing the work twice.
+
 ## Phases
 
 ### Phase 1: Identify format and fetch

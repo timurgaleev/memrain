@@ -28,7 +28,8 @@
  *   - the newest version of each writer of a page (written_by, principal and
  *     source): the trust tier, owner-authored and folder-rule tests (a model
  *     version newer than the page's recorded inputs keeps it closed) ask who
- *     ever wrote a page and when they last did, and keep the same answer;
+ *     ever wrote a page and when they last did, and keep the same answer. Also the newest one with a text of its own,
+ *     when an import since then only carried somebody's text along (core/own-text.ts);
  *   - what tells who wrote a facts or takes row (core/fence-guard.ts): on a page
  *     written anew on a deleted name, the deletion and the version after it; and
  *     the newest version with a facts table and with a takes table, whose rows
@@ -51,6 +52,7 @@ import { captureAddress } from "./capture-order.ts";
 import type { Engine } from "./engine/interface.ts";
 import { importedTextSql } from "./cut-text.ts";
 import { hasTableSql, PAGE_STARTS } from "./fence-guard.ts";
+import { TEXT_CARRIED } from "./own-text.ts";
 import { INGEST_CAPTURE_JOB_KIND } from "./jobs/kinds.ts";
 import { keyMarkers } from "./secret-marker-key.ts";
 import { guardSecrets, guardSecretsDeep, type SecretFinding } from "./secret-scan.ts";
@@ -120,7 +122,7 @@ export async function planVersionPrune(engine: Engine, rule: VersionPruneRule): 
        SELECT v.slug, v.version_n, v.hash_new, v.source_id, v.written_at, v.written_by_principal, md5(j.text) AS row_md5,
               octet_length(v.body_snapshot) + octet_length(v.compiled_truth_snapshot::text) AS bytes, octet_length(j.text) AS export_bytes,
               row_number() OVER (PARTITION BY v.slug ORDER BY v.version_n DESC) AS rk,
-              row_number() OVER (PARTITION BY v.slug, v.written_by, v.written_by_principal, v.source_id ORDER BY v.version_n DESC) AS writer_rk,
+              row_number() OVER (PARTITION BY v.slug, v.written_by, v.written_by_principal, v.source_id, v.compiled_truth_snapshot ? '${TEXT_CARRIED}' ORDER BY v.version_n DESC) AS writer_rk,
               COALESCE(v.version_n IN (st.n, st.n + 1), FALSE)
                 OR (${hasTableSql("facts", "v.body_snapshot")}
                     AND row_number() OVER (PARTITION BY v.slug, ${hasTableSql("facts", "v.body_snapshot")} ORDER BY v.version_n DESC) = 1)
@@ -293,6 +295,8 @@ export async function applyVersionPrune(
   }
   const exportPath = resolve(opts.exportPath);
   return engine.transaction(async (tx) => {
+    // The rows stay locked while the export file is written and read back, which a slow disk draws out.
+    await tx.query("SET LOCAL idle_in_transaction_session_timeout = '10min'");
     const plan = await planVersionPrune(tx, opts);
     if (plan.plan_hash !== opts.expect) {
       throw new VersionPruneError("plan_changed", `the plan is ${plan.plan_hash}, not ${opts.expect}; run the preview again and review it`);

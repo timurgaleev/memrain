@@ -169,6 +169,44 @@ describe("strict flag validation", () => {
     );
   });
 
+  it("reads jobs' --dry-run, --kind and --limit only where they narrow or preview", () => {
+    for (const sub of ["cancel", "remove", "retry"]) {
+      expect(() => parseArgs(["jobs", sub, "job-1", "--dry-run"])).toThrow(/--dry-run is only read by 'jobs prune'/);
+    }
+    expect(() => parseArgs(["jobs", "submit", "reconcile_links", "--dry-run"])).toThrow(/--dry-run is only read by 'jobs prune'/);
+    // Ignored on prune, either of these would delete every kind, or more rows than asked.
+    expect(() => parseArgs(["jobs", "prune", "--kind", "embed"])).toThrow(/--kind is only read by 'jobs list'/);
+    expect(() => parseArgs(["jobs", "prune", "--limit", "5"])).toThrow(/--limit is only read by 'jobs list'/);
+    expect(() => parseArgs(["jobs", "prune", "--dry-run"])).not.toThrow();
+    expect(() => parseArgs(["jobs", "list", "--kind", "embed", "--limit", "5"])).not.toThrow();
+  });
+
+  it("refuses an extra word on jobs and config instead of dropping it, without repeating it", () => {
+    const secret = "the-rest-of-a-password";
+    for (const argv of [
+      ["config", "set", "MEMRAIN_X", "my", secret],
+      ["config", "get", "MEMRAIN_X", secret],
+      ["config", "unset", "MEMRAIN_X", secret],
+      ["jobs", "cancel", "job-1", secret],
+      ["jobs", "retry", "job-1", secret],
+      ["jobs", "submit", "reconcile_links", secret],
+      ["jobs", "prune", secret],
+    ]) {
+      let said = "";
+      try {
+        parseArgs(argv);
+      } catch (e) {
+        said = (e as Error).message;
+      }
+      expect(said).toContain(`memrain ${argv[0]} ${argv[1]}`);
+      expect(said).not.toContain(secret);
+    }
+    expect(() => parseArgs(["config", "set", "MEMRAIN_X", "my", "value"])).toThrow(/quotes/);
+    for (const argv of [["config", "set", "MEMRAIN_X", "my value"], ["config", "set", "MEMRAIN_X"], ["config", "show"], ["jobs", "cancel", "job-1"], ["jobs", "stats"]]) {
+      expect(() => parseArgs(argv)).not.toThrow();
+    }
+  });
+
   // Value: protects=connectors' --preview and --expect only reach `tiers`, the one subcommand that reads them;
   // fails_when=`connectors github sync … --preview` is accepted and runs a real sync; why_new=the flags are new; seam=none
   it("reads connectors' --preview and --expect only on tiers", () => {

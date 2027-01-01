@@ -4,8 +4,8 @@ version: 1.0.0
 prompt_version: 1
 description: |
   Filing gate for ALL brain writes. Consulted before creating any new
-  brain page to determine the correct path. Reads the LIVE ontology via
-  the `ontology_get` tool — no hardcoded directory table. Also runs
+  brain page to determine the correct path. Reads the LIVE list of kinds via
+  the `page_kinds` tool — no hardcoded directory table. Also runs
   periodic taxonomy drift detection via `find_orphans` and `run_doctor`.
 triggers:
   - "where does this brain page go"
@@ -17,10 +17,8 @@ triggers:
   - "which directory does this go"
   - "which directory does this page go"
 tools:
-  - ontology_get
-  - ontology_dimensions
-  - ontology_propose
-  - ontology_conflicts
+  - page_kinds
+  - page_kind_explain
   - find_orphans
   - run_doctor
   - search
@@ -47,13 +45,11 @@ This skill guarantees:
 ## Critical: this skill reads the LIVE ontology as data
 
 `brain-taxonomist` has NO hardcoded directory table. Every decision is
-driven by `ontology_get` (types and dimensions) plus the filing
+driven by `page_kinds` (the kinds of pages) plus the filing
 conventions in `_brain-filing-rules.md` (via `get_skill _brain-filing-rules`).
-Memrain page typing is OPEN — types are conventions carried in frontmatter
-and derived typed-links, not a mutable pack. This means:
-- The operator who extends the taxonomy does it by proposing a dimension
-  (`ontology_propose`) and adopting the convention in the filing rules —
-  and this skill picks it up automatically on the next consult.
+The brain owner adds kinds with `skills/schema-author` or in the admin
+panel. This means:
+- A new kind is picked up automatically on the next consult.
 - Filing recommendations always reflect THE brain's actual taxonomy as
   it exists today, not a default set frozen into skill text.
 
@@ -89,8 +85,8 @@ Walk these questions in order:
 ### Step 2: Look up the directory for that type in the live ontology
 
 ```
-ontology_get                → current types + their canonical path prefixes
-ontology_dimensions         → dimensions in play (helps disambiguate)
+page_kinds                  → the kinds, and for the owner their folders
+page_kind_explain           → one kind: its other words and newest pages
 get_skill _brain-filing-rules  → the filing conventions layer
 ```
 
@@ -122,7 +118,7 @@ of hardcoding here.
 
 If the live ontology doesn't have a type for what you're trying to file,
 DON'T pick the closest-fitting one. Instead, signal to EIIRP that a new
-type is needed and let `ontology_propose` carry the proposal flow.
+kind is needed; `skills/schema-author` adds it after the owner's yes.
 
 ## Integration with Other Skills
 
@@ -140,13 +136,13 @@ find_orphans
 # What's the overall health?
 run_doctor        (or `memrain doctor` from the shell)
 
-# Any conflicting type conventions?
-ontology_conflicts
+# Any words on pages that are no kind?
+page_kinds        (`not_a_kind`)
 ```
 
 When drift is significant (>10% of pages untyped or orphaned), run the
-EIIRP Phase 3 SCHEMA CHECK flow and surface candidate types via
-`ontology_propose`.
+EIIRP Phase 3 SCHEMA CHECK flow and surface candidate kinds from
+`could_be_kinds`.
 
 ## Output Format
 
@@ -157,7 +153,7 @@ Advisory: a single recommendation block plus a one-line reasoning trail.
 **Reasoning:**
 - Primary subject: <person|company|concept|...>
 - Matched type: <name> (primitive: <entity|temporal|concept|media|annotation>)
-- Ontology basis: <ontology_get type / filing-rules section>
+- Basis: <page_kinds entry / filing-rules section>
 ```
 
 When ambiguous, surface 2 candidates via `skills/ask-user/` rather than
@@ -168,24 +164,24 @@ When the live ontology has NO matching type, signal to EIIRP Phase 3
 
 ```markdown
 **No match in the live ontology.**
-**Suggested next step:** propose the missing dimension via `ontology_propose`,
-then review with `ontology_conflicts` before adopting.
+**Suggested next step:** add the missing kind with `skills/schema-author`:
+preview first, then the owner's yes.
 ```
 
 ## Anti-Patterns
 
 - **Hardcoded directory table in this skill.** Every decision goes through
-  `ontology_get` + the filing conventions. The live taxonomy is canonical,
+  `page_kinds` + the filing conventions. The live taxonomy is canonical,
   so an operator who evolves it gets the right routing automatically.
 - **Picking the closest-fitting type when no type matches.** Closest-fit
   silently degrades filing. Surface to EIIRP Phase 3 instead.
-- **Auto-adopting an `ontology_propose` suggestion.** Even high-confidence
-  proposals need user approval — this skill is a GATE, not an automator.
+- **Auto-adopting a `could_be_kinds` suggestion.** Even obvious
+  ones need user approval — this skill is a GATE, not an automator.
 
 ## Hard Rules
 
 - **Never hardcode a directory table in this skill.** Every decision goes
-  through `ontology_get` and the conventions layer. The live brain is canonical.
+  through `page_kinds` and the conventions layer. The live brain is canonical.
 - **Confidence-floor honor.** EIIRP's Phase 3 produces suggestions with
   confidence < 0.6 that brain-taxonomist must surface to the user rather
   than auto-apply. Don't silently promote a low-confidence taxonomy delta.
@@ -194,6 +190,6 @@ then review with `ontology_conflicts` before adopting.
 
 ### v1.0.0
 - Initial version. Hardcoded directory table REMOVED by design — every
-  decision reads the live ontology via `ontology_get`. Single source of truth.
+  decision reads the live list of kinds. Single source of truth.
 - Book taxonomy lives in the filing conventions (`_brain-filing-rules.md`),
   not in skill text.

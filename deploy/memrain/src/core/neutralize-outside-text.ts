@@ -3,7 +3,7 @@
  * transcript messages) before it is rendered into a page, so it cannot pass
  * for structure the brain derives stores from:
  *
- *   - a `<!--- memrain:facts:begin -->` / `takes` marker (either brand) gets
+ *   - a `<!--- memrain:facts:begin -->` / `takes` / `own-text` marker (either brand) gets
  *     its colon escaped, so no fence parser's exact-line match sees it;
  *   - `[Source:` becomes `[Source\:`, so no inline citation is read;
  *   - a `Timeline` heading, a `### YYYY-MM-DD` header or a dated bullet is
@@ -18,7 +18,7 @@ import { wellFormForText } from "./well-form.ts";
 import { isTimelineLine } from "./timeline-body.ts";
 
 const LINE_BREAK_RE = /\r\n?|[\u2028\u2029]/g;
-const FENCE_MARKER_RE = /(<!---\s*)(memrain|memex)(\s*):(?=\s*(?:facts|takes)\b)/gi;
+const FENCE_MARKER_RE = /(<!---\s*)(memrain|memex)(\s*):(?=\s*(?:facts|takes|own-text)\b)/gi;
 const CITATION_RE = /\[(source):/gi;
 
 export function neutralizeOutsideText(text: string): string {

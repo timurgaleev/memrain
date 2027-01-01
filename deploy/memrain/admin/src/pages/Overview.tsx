@@ -7,6 +7,7 @@ import { PageIntro } from "../components/PageIntro.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
 import { useEffect, useState } from "react";
 import { readDismissed, SetupChecklist } from "../components/SetupChecklist.tsx";
+import { featureHref } from "../lib/features.ts";
 import { browserStorage } from "../lib/range.ts";
 import { fmtAgo, fmtInt, fmtKnownUsd, fmtTime, fmtUsd } from "../lib/format.ts";
 import { checklistProgress } from "../lib/onboarding.ts";
@@ -210,27 +211,36 @@ const Held = ({ href, count, title }: { href: string; count: number; title: stri
   </li>
 );
 
-interface ValueRow { id: string; label: string; status: "measured" | "unavailable"; value?: Record<string, unknown>; cause?: string }
+interface ValueRow { id: string; label: string; status: "measured" | "off" | "unavailable"; value?: Record<string, unknown>; cause?: string; turn_on?: string }
 interface ValueCardData { window_days: number; state: "complete" | "degraded"; rows: ValueRow[] }
 
 const VALUE_LABEL: Record<string, string> = {
+  conversations: "Conversations saved",
+  links: "Links between pages",
+  brought_up: "Brought up without being asked",
   lookups_served: "Searches answered",
   loops_closed: "Promises and follow-ups closed",
   learned_items: "Learned on its own",
   agent_actions: "Actions your apps reported",
   model_spend: "Spent on AI",
 };
+/** Where a figure that is off is switched on. */
+const TURN_ON: Record<string, string> = { MEMRAIN_LOOPS_EXTRACT: featureHref("promises") };
 const PERIOD: Record<string, string> = { once: "once", monthly: "a month", yearly: "a year" };
 const BASIS: Record<string, string> = { evidenced: "with proof" };
 
 /** The figure of a measured row and what stands under it; a row that could not be read says so instead of showing 0. */
 function valueLines(r: ValueRow): [string, ...string[]] {
+  if (r.status === "off") return ["Off"];
   if (r.status !== "measured" || !r.value) return ["Could not be read"];
   const v = r.value as Record<string, any>;
   switch (r.id) {
+    case "conversations":
+    case "links":
     case "pages": return [`${fmtInt(v.new_in_window)} new`, `${fmtInt(v.total)} in all`];
     case "facts": return [`${fmtInt(v.new_in_window)} new`, `${fmtInt(v.active)} in all`];
     case "lookups_served": return [fmtInt(v.searches)];
+    case "brought_up": return [fmtInt(v.pages), ...(v.opened === null ? [] : [`${fmtInt(v.opened)} opened afterwards`])];
     case "loops_closed": return [fmtInt(v.closed_in_window), `${fmtInt(v.open_now)} still open`];
     case "learned_items": return [fmtInt(v.kept), `${fmtInt(v.undone)} undone, ${fmtInt(v.pending)} waiting`];
     case "agent_actions": {
@@ -265,6 +275,7 @@ function ValueCard() {
                   <dt>{VALUE_LABEL[r.id] ?? r.label}</dt>
                   <dd className={r.status === "measured" ? "value-figure" : "muted"}>{figure}</dd>
                   {notes.map((n) => <dd key={n} className="muted small">{n}</dd>)}
+                  {r.turn_on && TURN_ON[r.turn_on] && <dd className="small"><a href={TURN_ON[r.turn_on]}>Turn on</a></dd>}
                 </div>
               );
             })}

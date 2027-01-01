@@ -11,6 +11,9 @@ import { Storage } from "../src/core/storage.ts";
 import { dispatchTool, type ToolCallResult } from "../src/mcp/dispatch.ts";
 import type { AuthInfo } from "../src/core/auth-info.ts";
 import { registerSource } from "../src/core/sources.ts";
+import { junkPatternsOn } from "./helpers/junk-patterns.ts";
+
+junkPatternsOn();
 
 const SOURCE = "quar-a";
 const JUNK = "Checking your browser before accessing example.com. Cloudflare Ray ID: 8badf00d";

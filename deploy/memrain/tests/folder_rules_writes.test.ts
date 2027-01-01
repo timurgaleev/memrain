@@ -106,6 +106,7 @@ const ROWS: WriteRow[] = [
   { tool: "takes_update", args: (slug) => ({ slug, expected_version: 1, row_num: 1, weight: 0.5, dry_run: true }) },
   { tool: "takes_update", args: (slug) => ({ slug, expected_version: 7, row_num: 1, weight: 0.5, dry_run: true }) },
   { tool: "takes_update", args: (slug) => ({ slug, expected_version: 1, row_num: 1, weight: 0.5 }) },
+  { tool: "takes_supersede", args: (slug) => ({ slug, expected_version: 1, row_num: 1, claim: "tea is fine", dry_run: true }) },
   { tool: "takes_resolve", args: (slug) => ({ slug, expected_version: 1, row_num: 1, quality: "correct", evidence: "seen", dry_run: true }) },
   { tool: "add_fact", creates: true, args: (slug) => ({ entity_slug: slug, fact: "The caller says hello." }) },
   { tool: "add_fact", creates: true, args: (slug) => ({ items: [{ entity_slug: slug, fact: "The caller says hello." }] }) },

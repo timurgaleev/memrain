@@ -13,7 +13,8 @@
  *     OpenDocument, `application/rtf`) that is converted to markdown text
  *     before anything is queued; any other binary is 415
  *   - idempotency: same content from the same credential into the same
- *     source is the SAME durable job (job id embeds the SHA-256 content hash)
+ *     source is the SAME durable job (job id embeds the SHA-256 content hash,
+ *     and the named page or, without one, the UTC day the page is named after)
  *   - response: 202 + job_id — capture is queued, not synchronous. For a
  *     text sent before: the same job_id, `queued: false` and that job's status
  *
@@ -29,6 +30,7 @@ import { looksBinary } from "../core/binary-guard.ts";
 import { extractText, type ExtractFailureCode } from "../core/file-extract.ts";
 import { wellFormJsonbValue } from "../core/well-form.ts";
 import { createHash } from "node:crypto";
+import type { Engine } from "../core/engine/interface.ts";
 import type { Storage } from "../core/storage.ts";
 import type { AuthInfo } from "../core/auth-info.ts";
 import {
@@ -44,10 +46,12 @@ import { getPageExact, seedFirstVersion, validateSlug } from "../core/pages.ts";
 import { assertCaptureInOrder, captureAddress, capturePlace, defaultSlugForEvent, markCapture, pastEarlierCaptures } from "../core/capture-order.ts";
 import { assertImportFits, assertImportUnedited, importAnswer, PageKeptError, saidCut, withCutNote } from "../core/cut-text.ts";
 import { OperationError } from "../core/operation-error.ts";
+import { purgedRootSql } from "../core/purged-root.ts";
 import { holdClaim, Queue } from "../core/jobs/queue.ts";
 import { registerHandler } from "../core/jobs/handlers.ts";
 import { dispatchTool, slugUnderPrefixes } from "../mcp/dispatch.ts";
 import { readBodyWithCap } from "./body_limit.ts";
+import { writeRequestLog } from "../mcp/request-log-db.ts";
 import { logIngest } from "../core/ingest-log.ts";
 import { runWithSpendClient } from "../core/budget.ts";
 
@@ -223,8 +227,6 @@ export interface IngestRouteDeps {
   authInfo?: AuthInfo;
   /** Per-client-key limiter (100 events / 10 s in server wiring). */
   allowRequest: () => boolean;
-  /** Client IP (rate-limit key holder) recorded on the event metadata. */
-  clientIp: string;
 }
 
 function err(status: number, error: string, message: string): Response {
@@ -509,8 +511,6 @@ export async function handleIngestRoute(
     content_hash: contentHash,
     untrusted_payload: true, // ALWAYS true for network input
     metadata: {
-      ip: deps.clientIp,
-      user_agent: req.headers.get("user-agent") ?? "",
       client_id: auth.clientId,
       ...(callerSlug ? { slug: callerSlug } : {}),
       ...(boundPrefixes && boundPrefixes.length > 0
@@ -529,10 +529,12 @@ export async function handleIngestRoute(
     // Idempotency: same content from the same credential into the same source
     // (and the same requested slug) is a single durable job — retries and
     // double-submits collapse, while the same bytes sent to a second slug are
-    // a second capture.
+    // a second capture. Without a slug the page is named after the day, so the
+    // same words on another day ("call back") are another note.
     const capture = {
       kind: INGEST_CAPTURE_JOB_KIND,
-      id: captureJobId(auth, event.source_id, contentHash, callerSlug),
+      id: callerSlug ? captureJobId(auth, event.source_id, contentHash, callerSlug)
+        : `${captureJobId(auth, event.source_id, contentHash)}:${event.received_at.slice(0, 10)}`,
       payload: {
         event,
         ...(callerSlug ? { slug: callerSlug } : {}),
@@ -563,26 +565,19 @@ export async function handleIngestRoute(
 
     // Fail-visible request log (fixed-shape safe params: no caller-controlled
     // keys, no content). Fire-and-forget — never blocks the 202.
-    void deps.storage
-      .engine()
-      .query(
-        `INSERT INTO mcp_request_log (token_name, agent_name, operation, latency_ms, status, params)
-         VALUES ($1, $2, $3, $4, $5, $6::text::jsonb)`,
-        [
-          auth.clientId,
-          auth.clientId,
-          "webhook_ingest",
-          0,
-          "success",
-          JSON.stringify({
-            content_type: contentType,
-            content_hash: contentHash,
-            bytes: read.buf.byteLength,
-            job_id: job.id,
-          }),
-        ],
-      )
-      .catch(() => {});
+    writeRequestLog(deps.storage.engine(), {
+      tokenName: auth.clientId,
+      agentName: auth.clientId,
+      operation: "webhook_ingest",
+      latencyMs: 0,
+      ok: true,
+      params: {
+        content_type: contentType,
+        content_hash: contentHash,
+        bytes: read.buf.byteLength,
+        job_id: job.id,
+      },
+    });
 
     return Response.json(
       {
@@ -645,6 +640,18 @@ function captureJobId(auth: AuthInfo, sourceId: string, contentHash: string, slu
  *  one of the prefixes: the prefix must be a directory above the base. */
 function sessionUnderPrefixes(base: string, prefixes: readonly string[]): boolean {
   return prefixes.some((p) => base.startsWith(p.endsWith("/") ? p : `${p}/`));
+}
+
+/** The conversations with no page any more, not even a deleted one, that nobody keeps out: deleted for good, then let in again. */
+async function conversationsGone(engine: Engine, sourceId: string, bases: readonly string[]): Promise<Set<string>> {
+  // scope: upstream the addresses of the caller's own log; only which of them are empty is used. No folder fence: a page a
+  // folder rule hides is there.
+  const r = await engine.query<{ base: string }>(
+    `SELECT b.base FROM unnest($1::text[]) AS b(base)
+      WHERE NOT EXISTS (SELECT 1 FROM pages WHERE slug = b.base || '-p1') AND ${purgedRootSql("ARRAY[b.base]", "$2")} IS NULL`,
+    [bases, sourceId],
+  );
+  return new Set(r.rows.map((row) => row.base));
 }
 
 /**
@@ -721,19 +728,29 @@ async function handleTranscriptPush(deps: IngestRouteDeps, auth: AuthInfo, buf: 
   const ref = `push:${auth.clientId}:${contentHash.slice(0, 12)}`;
   const sealedOriginals = sealQueuedOriginals(prepared, sourceId, auth.clientId);
   try {
-    const job = await new Queue(deps.storage.engine()).enqueue({
+    const queue = new Queue(deps.storage.engine());
+    const jobOf = (sent: readonly PreparedSession[]) => ({
       kind: TRANSCRIPTS_INGEST_JOB_KIND,
       id: `ingest:transcript:${auth.clientId}:${ingestSubmitterKey(sourceId, auth)}:${contentHash}`,
       payload: {
         source_id: sourceId,
         client_id: auth.clientId,
         ref,
-        sessions: prepared.map((p) => p.session),
+        sessions: sent.map((p) => p.session),
         ...(sealedOriginals ? { sealed_originals: sealedOriginals } : {}),
         ...(boundPrefixes && boundPrefixes.length > 0 ? { bound_slug_prefixes: boundPrefixes } : {}),
         ...(auth.principal ? { principal: auth.principal } : {}),
       },
     });
+    // A log whose job failed is sent again by the next push, as the sender expects.
+    let { job, outcome } = await queue.enqueueOrRevive(jobOf(prepared), { freshPayload: true });
+    if (outcome === "existing" && job.status === "succeeded") {
+      const done = job.result !== null && typeof job.result === "object" ? job.result : {};
+      // Earlier releases counted a job as done that had left sessions out.
+      const leftOut = ["sessions_older", "sessions_failed", "sessions_rejected"].some((key) => Number(done[key]) > 0);
+      const gone = leftOut ? null : await conversationsGone(deps.storage.engine(), sourceId, prepared.map((p) => p.base));
+      if (gone === null || gone.size > 0) ({ job, outcome } = await queue.enqueueOrRevive(jobOf(prepared.filter((p) => gone === null || gone.has(p.base))), { freshPayload: true, succeeded: true }));
+    }
     const parts = prepared.reduce((n, p) => n + p.parts.length, 0);
     void logIngest(deps.storage.engine(), {
       source_type: "transcripts:push",
@@ -745,6 +762,14 @@ async function handleTranscriptPush(deps: IngestRouteDeps, auth: AuthInfo, buf: 
     for (const p of prepared) {
       void auditSecrets(deps.storage.engine(), p.findings, p.base, sourceId).catch(() => {});
     }
+    writeRequestLog(deps.storage.engine(), {
+      tokenName: auth.clientId,
+      agentName: auth.clientId,
+      operation: "webhook_ingest",
+      latencyMs: 0,
+      ok: true,
+      params: { content_type: TRANSCRIPT_PUSH_CONTENT_TYPE, content_hash: contentHash, bytes: buf.byteLength, sessions: sessions.length, parts, job_id: job.id },
+    });
     return Response.json(
       {
         job_id: job.id,
@@ -754,7 +779,9 @@ async function handleTranscriptPush(deps: IngestRouteDeps, auth: AuthInfo, buf: 
         sessions: sessions.length,
         parts,
         user_turns: diagnostics.user_turns,
-        message: "Accepted. Transcript queued for ingestion.",
+        queued: outcome !== "existing",
+        status: job.status,
+        message: outcome === "existing" ? sentBefore(job.status) : "Accepted. Transcript queued for ingestion.",
       },
       { status: 202 },
     );
@@ -906,7 +933,7 @@ export function registerIngestCaptureHandler(storage: Storage): void {
           ...(ctx.job.id ? { request_id: `ingest:${createHash("sha256").update(`${ctx.job.id} ${place.queued}`).digest("hex")}` } : {}),
         },
       },
-      { isPublic: false, authInfo: auth, wholeText: true, beforeWrite: async (tx) => {
+      { isPublic: false, authInfo: auth, wholeText: true, ...(cut === undefined ? {} : { keepOwnText: true as const }), beforeWrite: async (tx) => {
         const page = progress["replaces_page"];
         await assertCaptureInOrder(tx, place, { slug, sourceId: event.source_id, version: replaces, page: !beforeOrder && typeof page === "string" ? page : null })
           .catch(async (e: unknown) => {
@@ -986,6 +1013,12 @@ export function registerIngestCaptureHandler(storage: Storage): void {
     // Paid calls book under who the credential spends as now; the cap is looked
     // up when each call books, so a cap lowered after the push binds the job.
     const result = await runWithSpendClient({ clientId: auth.spendId ?? auth.clientId }, run);
+    const unsaved = [...result.rejected.map((r) => ({ code: "secret_rejected", reason: r.reason })), ...result.failed];
+    if (unsaved.length > 0) {
+      // Failed, so that the same log sent again is run again; what was saved is found unchanged then.
+      const why = `transcripts_ingest: ${unsaved.length} of ${result.sessions} session(s) not saved: ${unsaved[0]!.code}: ${unsaved[0]!.reason}`;
+      throw unsaved.every((u) => INGEST_TERMINAL_CODES.has(u.code)) ? new UnrecoverableJobError(`refused: ${why}`) : new Error(why);
+    }
     return { ...result };
   });
 }

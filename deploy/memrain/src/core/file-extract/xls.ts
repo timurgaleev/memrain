@@ -3,12 +3,13 @@
  * stream). The workbook globals give the sheet list and the shared string
  * table; each worksheet's cell records give its values. Sheets are headed
  * `## Sheet: <name>` and rows are tab-separated lines, as for .xlsx: strings,
- * numbers, booleans and formula results are read as stored, with no number
- * formatting, and empty rows are skipped. Charts and macro sheets are left
+ * booleans and formula results are read as stored, a number as its format shows
+ * it when that is a date, a time or a percentage, and empty rows are skipped. Charts and macro sheets are left
  * out. Excel 5/95 workbooks (a Book stream) are refused as unsupported.
  */
 import { ExtractFailure, type TextBudget } from "./budget.ts";
 import type { CompoundFile } from "./cfb.ts";
+import { cellFormats, type NumberFormat, renderNumber } from "./number-format.ts";
 
 const BOF = 0x0809;
 const EOF = 0x000A;
@@ -24,6 +25,9 @@ const MULRK = 0x00BD;
 const FORMULA = 0x0006;
 const STRING = 0x0207;
 const BOOLERR = 0x0205;
+const DATEMODE = 0x0022;
+const FORMAT = 0x041E;
+const XF = 0x00E0;
 
 const BIFF8 = 0x0600;
 const SHEET_WORKSHEET = 0;
@@ -204,6 +208,12 @@ function numberText(n: number): string {
   return Number.isFinite(n) ? String(n) : "";
 }
 
+/** How the workbook shows its numbers: the format of each cell style, and the day it counts from. */
+interface Formats {
+  byStyle: Array<NumberFormat | undefined>;
+  date1904: boolean;
+}
+
 interface Sheet {
   name: string;
   offset: number;
@@ -221,10 +231,19 @@ export function extractXls(cfb: CompoundFile, budget: TextBudget): number {
 
   const sheets: Sheet[] = [];
   let strings: string[] = [];
+  const custom = new Map<number, string>();
+  const styles: number[] = [];
+  let date1904 = false;
   for (let rec = records.at(bof.next); rec !== null && rec.type !== EOF; rec = records.at(rec.next)) {
     if (rec.type === FILEPASS) throw new ExtractFailure("encrypted", "the Excel workbook is password-protected");
     if (rec.type === BOUNDSHEET) {
       if (rec.data[5] === SHEET_WORKSHEET) sheets.push({ offset: u32(rec.data, 0), name: shortString(rec.data, 6) });
+    } else if (rec.type === DATEMODE) {
+      date1904 = rec.data[0] === 1;
+    } else if (rec.type === FORMAT) {
+      custom.set(u16(rec.data, 0), unicodeString(rec.data, 2));
+    } else if (rec.type === XF) {
+      styles.push(u16(rec.data, 2));
     } else if (rec.type === SST) {
       const segments = [rec.data];
       let next = records.at(rec.next);
@@ -237,6 +256,7 @@ export function extractXls(cfb: CompoundFile, budget: TextBudget): number {
     }
   }
 
+  const formats: Formats = { byStyle: cellFormats(styles, custom), date1904 };
   let parts = 0;
   for (const sheet of sheets) {
     if (parts >= budget.limits.maxParts) {
@@ -245,14 +265,15 @@ export function extractXls(cfb: CompoundFile, budget: TextBudget): number {
     }
     parts++;
     budget.push(`## Sheet: ${sheet.name}\n\n`);
-    readSheet(records, sheet.offset, strings, budget);
+    readSheet(records, sheet.offset, strings, formats, budget);
     budget.push("\n");
     if (budget.full) break;
   }
   return parts;
 }
 
-function readSheet(records: Records, offset: number, strings: readonly string[], budget: TextBudget): void {
+function readSheet(records: Records, offset: number, strings: readonly string[], formats: Formats, budget: TextBudget): void {
+  const shown = (n: number, style: number) => renderNumber(numberText(n), formats.byStyle[style], formats.date1904);
   const first = records.at(offset);
   if (first?.type !== BOF) throw corrupt("a sheet does not start where the workbook says");
   let row = -1;
@@ -302,16 +323,16 @@ function readSheet(records: Records, offset: number, strings: readonly string[],
           place(u16(d, 0), u16(d, 2), unicodeString(d, 6));
           break;
         case NUMBER:
-          place(u16(d, 0), u16(d, 2), numberText(f64(d, 6)));
+          place(u16(d, 0), u16(d, 2), shown(f64(d, 6), u16(d, 4)));
           break;
         case RK:
-          place(u16(d, 0), u16(d, 2), numberText(rk(u32(d, 6))));
+          place(u16(d, 0), u16(d, 2), shown(rk(u32(d, 6)), u16(d, 4)));
           break;
         case MULRK: {
           const r = u16(d, 0);
           const colFirst = u16(d, 2);
           const count = Math.floor((d.length - 6) / 6);
-          for (let i = 0; i < count; i++) place(r, colFirst + i, numberText(rk(u32(d, 4 + i * 6 + 2))));
+          for (let i = 0; i < count; i++) place(r, colFirst + i, shown(rk(u32(d, 4 + i * 6 + 2)), u16(d, 4 + i * 6)));
           break;
         }
         case BOOLERR:
@@ -320,7 +341,7 @@ function readSheet(records: Records, offset: number, strings: readonly string[],
         case FORMULA: {
           const r = u16(d, 0);
           const c = u16(d, 2);
-          if (u16(d, 12) !== 0xFFFF) place(r, c, numberText(f64(d, 6)));
+          if (u16(d, 12) !== 0xFFFF) place(r, c, shown(f64(d, 6), u16(d, 4)));
           else if (d[6] === 0) pending = { row: r, col: c };
           else if (d[6] === 1) place(r, c, d[8] ? "TRUE" : "FALSE");
           break;

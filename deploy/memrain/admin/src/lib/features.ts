@@ -39,21 +39,20 @@ export interface FeatureItem {
   /** Only on a card with several switches. */
   name?: string;
   /**
-   * "amount": the daily limit; "choice": one of `choices`; "time": a time of day (HH:MM); "timezone": an IANA zone;
+   * "amount": the daily limit; "level": the Search quality level, which stands for several settings; "time": a time of day (HH:MM); "timezone": an IANA zone;
    * "hours": a window of the day (HH:MM-HH:MM) or off;
    * "text": free text; "owner_source": the id of a source only the owner reads; "days": a whole number of days from 1 to `maxDays` (365).
    */
-  kind?: "amount" | "choice" | "time" | "timezone" | "hours" | "text" | "owner_source" | "days";
+  kind?: "amount" | "level" | "time" | "timezone" | "hours" | "text" | "owner_source" | "days";
   maxDays?: number;
   /** A short help behind the item's own (i) icon. */
   help?: string;
   /** The empty field's placeholder, for a "text" item. */
   placeholder?: string;
-  choices?: readonly { value: string; label: string }[];
-  /** Another setting it needs a value from: its key, and what the link to it says. */
-  also?: { key: string; label: string };
   /** The price line when the docs mark the key as paid; a free key reads "Free". */
   price?: (caps: Caps) => string;
+  /** What a usual night of it costs, for the question before the main switch goes on. */
+  about?: string;
   /** Refuses every paid call while no daily limit is set (a `requiresBrainCap` path: chat, background tasks). */
   gated?: boolean;
 }
@@ -66,6 +65,8 @@ interface FeatureParts {
   items: readonly FeatureItem[];
   /** A card-level price line, for a card whose switches carry their own. */
   price?: (caps: Caps) => string;
+  /** The first item is a main switch over the others: off stops them all and each keeps its choice. Switched on while none is chosen, it starts this one. */
+  starts?: string;
   /** Work that always runs: the card says so and has no switch. */
   always?: boolean;
   /** A card with no switch here: it opens the page that holds them. */
@@ -152,19 +153,9 @@ export const FEATURE_GROUPS: readonly FeatureGroup[] = [
         items: [{ key: "MEMRAIN_CHAT", gated: true, price: (c) => `Up to ${c("MEMRAIN_CHAT_ANSWER_MAX_USD", "0.02")} an answer` }],
       }),
       feature("chat-share", { needs: [needSetting("MEMRAIN_CHAT", "Ask")], items: [{ key: "MEMRAIN_CHAT_SHARE" }] }),
-      feature("rerank", {
-        // The page writes this line from the model in use and its price (rerankCost).
-        items: [{ key: "MEMRAIN_RERANK", price: () => "A little for each search" }],
-      }),
       feature("search-mode", {
-        items: [{
-          key: "MEMRAIN_SEARCH_MODE", kind: "choice",
-          choices: [{ value: "conservative", label: "Basic" }, { value: "balanced", label: "Balanced" }, { value: "tokenmax", label: "Thorough" }],
-          price: () => "Basic costs next to nothing; Balanced and Thorough cost a little for each search",
-        }],
-      }),
-      feature("contextual", {
-        items: [{ key: "MEMRAIN_CONTEXTUAL_LLM", price: (c) => `A little for each passage saved, up to ${c("MEMRAIN_CONTEXTUAL_LLM_BUDGET_USD", "5.0")} a page` }],
+        // The page writes this line from the level in use and the price of its model.
+        items: [{ key: "MEMRAIN_SEARCH_MODE", kind: "level", price: () => "Basic costs next to nothing; Balanced and Thorough cost a little for each search" }],
       }),
     ],
   },
@@ -196,24 +187,32 @@ export const FEATURE_GROUPS: readonly FeatureGroup[] = [
         items: [{ key: "MEMRAIN_EDGE_CONTRADICTIONS", name: "Contradictions to check", price: upTo("MEMRAIN_EDGE_CONTRADICTIONS_DAILY_USD", "0.25", "a day") }],
       }),
       feature("overnight", {
-        price: () => "Each step has its own limit",
+        starts: "MEMRAIN_REFLECTIONS",
+        price: () => "Each part has its own limit",
+        link: { href: "#approvals/night", label: "See what it wrote" },
         items: [
-          { key: "MEMRAIN_DEEP_SYNTH", name: "Summaries of the main topics", price: upTo("MEMRAIN_DEEP_SYNTH_BUDGET_USD", "1.0", "a run"),
-            help: "Writes one page for each topic that comes up most, and brings it up to date on later runs. Text from connected accounts is left out." },
-          { key: "MEMRAIN_REFLECTIONS", name: "Takeaways from recent conversations", price: upTo("MEMRAIN_REFLECTIONS_BUDGET_USD", "1.0", "a run"),
+          { key: "MEMRAIN_OVERNIGHT", price: () => "Each part has its own limit" },
+          { key: "MEMRAIN_REFLECTIONS", name: "Takeaways from recent conversations", price: upTo("MEMRAIN_REFLECTIONS_BUDGET_USD", "1.0", "a night"), about: "About $0.04",
             help: "Reads new conversations and writes down what is worth remembering from them, with the sources." },
-          { key: "MEMRAIN_PATTERNS", name: "Recurring themes", price: upTo("MEMRAIN_PATTERNS_BUDGET_USD", "1.0", "a run"),
-            help: "Looks for the same theme in several of the takeaways above, so it needs that step switched on." },
-          { key: "MEMRAIN_DRIFT", name: "Outdated opinions", price: upTo("MEMRAIN_DRIFT_BUDGET_USD", "1.0", "a run"),
-            help: "When a document changes, checks the opinions recorded from its earlier version and reports which no longer hold." },
-          { key: "MEMRAIN_ENRICH_THIN", name: "Expand short pages", price: upTo("MEMRAIN_ENRICH_THIN_BUDGET_USD", "1.0", "a run"),
-            help: "Rewrites a few very short pages from the pages linked to them. The earlier version is kept." },
-          { key: "MEMRAIN_AUTO_THINK", name: "Answers to saved questions", price: upTo("MEMRAIN_AUTO_THINK_BUDGET_USD", "2.0", "a run"),
-            help: "Answers the same questions again on every run and saves each answer as a draft. Without any questions nothing happens.",
-            also: { key: "MEMRAIN_AUTO_THINK_QUESTIONS", label: "Set the questions" } },
-          { key: "MEMRAIN_AUTO_CHRONICLE", name: "Timeline from conversations", price: upTo("MEMRAIN_CHRONICLE_WRITE_BUDGET_USD", "0.05", "a page"),
-            help: "Adds what happened, when and with whom to the timeline as soon as you save a conversation." },
+          { key: "MEMRAIN_PATTERNS", name: "Recurring themes", price: upTo("MEMRAIN_PATTERNS_BUDGET_USD", "1.0", "a night"),
+            help: "Writes a page when at least three conversations come back to the same theme. It reads the takeaways above, so it needs that part switched on." },
+          { key: "MEMRAIN_DREAM_SYNTHESIS", name: "Topics and opinions", price: () => "Inside the daily limit",
+            help: "Collects the topics that come up and the opinions and predictions people state. The parts that build on them say so." },
+          { key: "MEMRAIN_DEEP_SYNTH", name: "Summaries of the main topics", price: upTo("MEMRAIN_DEEP_SYNTH_BUDGET_USD", "1.0", "a night"),
+            help: "Writes one page for each topic that comes up most, and writes it again only when something new was saved about it. It needs Topics and opinions switched on. Text from connected accounts is left out." },
+          { key: "MEMRAIN_DRIFT", name: "Outdated opinions", price: upTo("MEMRAIN_DRIFT_BUDGET_USD", "1.0", "a night"),
+            help: "Checks the opinions people wrote on pages, and those Topics and opinions found in documents, against what was written since, each once. The Predictions page links to its last report." },
+          { key: "MEMRAIN_PROBE_CONTRADICTIONS", name: "Statements that disagree", price: upTo("MEMRAIN_PROBE_CONTRADICTIONS_BUDGET_USD", "1.0", "a night"),
+            help: "Compares what was saved about the same subject and notes the pairs that cannot both be true." },
+          { key: "MEMRAIN_AUTO_THINK", name: "Answers to saved questions", price: upTo("MEMRAIN_AUTO_THINK_BUDGET_USD", "2.0", "a night"),
+            help: "Answers the saved questions and writes an answer again only when something new was saved about it. Without any questions nothing happens." },
+          { key: "MEMRAIN_ENRICH_THIN", name: "Expand short pages", price: upTo("MEMRAIN_ENRICH_THIN_BUDGET_USD", "1.0", "a night"),
+            help: "Adds a section to a few very short pages, written from the pages linked to them. What the page already says stays as it is." },
         ],
+      }),
+      feature("page-kinds", { items: [] }),
+      feature("conversation-timeline", {
+        items: [{ key: "MEMRAIN_AUTO_CHRONICLE", price: upTo("MEMRAIN_CHRONICLE_WRITE_BUDGET_USD", "0.05", "a conversation") }],
       }),
       feature("agent", { items: [{ key: "MEMRAIN_AGENT_ENABLED", price: upTo("MEMRAIN_AGENT_MAX_USD", "0.25", "a report") }] }),
     ],
@@ -259,9 +258,10 @@ export const FEATURE_GROUPS: readonly FeatureGroup[] = [
   },
 ];
 
-/** The feature a `#features/<id>` page shows; null for an id no feature has. */
+/** The feature a `#features/<id>` page shows; null for an id no feature has. Two older features are parts of Search quality now, and their saved links open it. */
 export function featureById(id: string | null): Feature | null {
-  return FEATURE_GROUPS.flatMap((g) => g.features).find((f) => f.id === id) ?? null;
+  const now = id === "rerank" || id === "contextual" ? "search-mode" : id;
+  return FEATURE_GROUPS.flatMap((g) => g.features).find((f) => f.id === now) ?? null;
 }
 
 /** The address of a feature's own page. */
@@ -284,7 +284,7 @@ export function rerankPrice(usdPer1000: number | null): string {
   return usdPer1000 === null ? "price unknown" : usdPer1000 === 0 ? "free" : `about $${usdPer1000.toFixed(2)} per 1000 searches`;
 }
 
-/** Best match first's cost line: the model the switch uses, with its own price. */
+/** What sorting the results again costs: the model in use, with its own price. */
 export function rerankCost(r: { settings: { provider: SettingView | null }; cost_per_1000: Record<"haiku" | "bedrock", number | null> }): string {
   const p = r.settings.provider;
   const id = p && chosen(p) === "bedrock" ? "bedrock" : "haiku";
@@ -540,6 +540,15 @@ export function missingNeeds(f: Feature, ctx: NeedsContext): Missing[] {
 /** Whether the feature's own on-and-off switch is on; a choice, an amount and what is always on are not one. */
 export function switchedOn(f: Feature, item: FeatureItem, s: SettingView): boolean {
   return !item.kind && !f.always && isOn(s);
+}
+
+/** A feature with a main switch over its parts: what is chosen, whether any of it runs, and what switching on would start. */
+export function partsOf(f: Feature, settings: readonly SettingView[]): { on: boolean; stopped: boolean; start: FeatureItem[] } {
+  const row = (key: string) => settings.find((s) => s.key === key);
+  const main = row(f.items[0]!.key);
+  const stopped = main !== undefined && !isOn(main);
+  const picked = f.items.slice(1).filter((i) => { const s = row(i.key); return s !== undefined && isOn(s); });
+  return { on: !stopped && picked.length > 0, stopped, start: picked.length > 0 ? picked : f.items.filter((i) => i.key === f.starts) };
 }
 
 /** Whether something missing keeps the feature from working even when it is on. A daily limit counts only where nothing works without one. */

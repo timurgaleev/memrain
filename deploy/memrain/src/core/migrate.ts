@@ -388,6 +388,40 @@ function logMigrationNotice(id: number, n: ServerNotice): void {
   console.error(`[memrain] migration ${id}: ${n.message ?? ""}`);
 }
 
+/**
+ * Refuse a database that holds tables but no `migrations` table of ours: many
+ * table names are common (`pages`, `tags`, `jobs`), and a migration would take
+ * another program's for its own. Ours is made before any other table, and has
+ * had the same columns since the first release (`name` came later), its `id`
+ * without a default: a home-made runner often has `applied_at` too, but counts
+ * its ids itself or keeps other columns. Tables of an extension do not
+ * count, nor do other schemas, nor what Memrain's own tools put there first
+ * (the scale bench marks its scratch database). Read-only.
+ */
+async function refuseForeignDatabase(engine: Engine): Promise<void> {
+  const r = await engine.query<{ name: string; ours: boolean }>(
+    `SELECT c.relname AS name,
+            (SELECT count(*) FILTER (WHERE a.attname IN ('id', 'applied_at')) = 2
+                    AND bool_and(CASE a.attname WHEN 'id' THEN a.atttypid = 'int4'::regtype AND NOT a.atthasdef AND a.attidentity = ''
+                                                WHEN 'applied_at' THEN a.atttypid = 'timestamptz'::regtype
+                                                WHEN 'name' THEN a.atttypid = 'text'::regtype
+                                                ELSE false END)
+               FROM pg_attribute a
+              WHERE a.attrelid = to_regclass('migrations') AND a.attnum > 0 AND NOT a.attisdropped) AS ours
+       FROM pg_class c
+      WHERE c.relnamespace = current_schema()::regnamespace AND c.relkind IN ('r', 'p') AND NOT starts_with(c.relname::text, 'memrain_')
+        AND NOT EXISTS (SELECT 1 FROM pg_depend d
+                         WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
+      ORDER BY 1`,
+  );
+  if (r.rows.length === 0 || r.rows[0]!.ours) return;
+  const names = r.rows.map((t) => t.name);
+  throw new Error(
+    `this database holds the tables of another program (${names.slice(0, 6).join(", ")}${names.length > 6 ? `, and ${names.length - 6} more` : ""}) ` +
+      "and no Memrain brain. Nothing was changed. Give Memrain a database of its own and point its database URL at it.",
+  );
+}
+
 async function applyPending(engine: Engine, dir: string): Promise<MigrationResult> {
   // Read before writing: a database with nothing pending sees no DDL at all,
   // not even the idempotent bootstrap below.
@@ -396,6 +430,7 @@ async function applyPending(engine: Engine, dir: string): Promise<MigrationResul
   if (recorded && onDisk.every((f) => recorded.has(f.id))) {
     return { applied: [], skipped: onDisk.length, fresh: false };
   }
+  await refuseForeignDatabase(engine);
   // recorded is also null for a pre-name `migrations` table, which is an old brain, not a new one.
   const fresh = recorded === null
     && (await engine.query<{ present: boolean }>(`SELECT to_regclass('migrations') IS NOT NULL AS present`)).rows[0]?.present !== true;

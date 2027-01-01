@@ -163,8 +163,9 @@ describe("linearity", () => {
         return performance.now() - t;
       };
       time(2000);
-      const small = Math.max(time(10_000), 0.5);
-      expect(time(40_000) / small).toBeLessThan(10);
+      // The best of three: a pause of the runtime is not the scan's time.
+      const best = (n: number) => Math.min(time(n), time(n), time(n));
+      expect(best(40_000) / Math.max(best(10_000), 0.5)).toBeLessThan(10);
     }
   });
 });

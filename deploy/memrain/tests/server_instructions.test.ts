@@ -10,6 +10,7 @@ import {
   resolveServerInstructions,
   type InstructionTools,
 } from "../src/mcp/server-instructions.ts";
+import { isPublicMcpToolForbidden } from "../src/http/public_guard.ts";
 import { TOOL_DEFS } from "../src/mcp/tool_defs.ts";
 import { type CallerContext, visibleToolDefs } from "../src/mcp/visibility.ts";
 
@@ -92,7 +93,7 @@ function token(scopes: string[]): AuthInfo {
 }
 
 /** Backticked names in the contract that are result fields, not tools. */
-const FIELD_NAMES = new Set(["version", "expected_version", "version_conflict", "current_version", "triggers", "usable_tools", "error", "suggestion"]);
+const FIELD_NAMES = new Set(["version", "expected_version", "version_conflict", "current_version", "triggers", "usable_tools", "error", "suggestion", "replaces"]);
 
 describe("the contract per caller", () => {
   it("asks both readers and writers to recall before answering and to use the effective date", () => {
@@ -121,6 +122,23 @@ describe("the contract per caller", () => {
     for (const fragment of ["`list_skills`", "`get_skill`", "`usable_tools`", "`context_pack`", "`volunteer_context`", "`expected_version`", "`version_conflict`", "`run_doctor`", "`stats`"]) {
       expect(MEMRAIN_OPERATING_CONTRACT).toContain(fragment);
     }
+  });
+
+  // Value: protects=an agent saves what it is asked to keep and repairs a wrong fact; fails_when=the line is missing, or names a tool
+  // the caller does not have; why_new=the start text never said it; seam=none
+  it("tells a writer to save what the user asks to keep and to correct a wrong fact, and a reader neither", () => {
+    const writer = resolveServerInstructions({}, callerTools({ isPublic: false, authInfo: token(["read", "write"]) }));
+    expect(writer).toMatch(/asks you to (?:keep|remember)[^\n]*`add_fact`/);
+    expect(writer).toMatch(/`replaces` corrects a wrong one[^\n]*`correct`[^\n]*rule/);
+    const everyday = resolveServerInstructions({}, callerTools({ isPublic: false, authInfo: { ...token(["read", "write"]), toolSurface: "starter" } }));
+    expect(everyday).toContain("`add_fact`");
+    for (const ctx of [{ isPublic: false, authInfo: token(["read"]) }, { isPublic: true }]) {
+      const out = resolveServerInstructions({}, { callable: (name) => visibleToolDefs(ctx, isPublicMcpToolForbidden).some((t) => t.name === name) });
+      expect(out).not.toContain("`add_fact`");
+      expect(out).not.toContain("`correct`");
+      expect(out.length).toBeLessThanOrEqual(MAX_CONTRACT_CHARS);
+    }
+    for (const out of [writer, everyday]) expect(out.length).toBeLessThanOrEqual(MAX_CONTRACT_CHARS);
   });
 
   it("never tells a read-only token to write or to run operator tools", () => {

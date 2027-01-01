@@ -45,6 +45,14 @@ function errMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err ?? "");
 }
 
+/** Codes of a database that is away for a moment: its connection dropped, or a new one finds no database (or no way to it) yet. */
+const DB_AWAY_CODES = new Set([
+  "ECONNRESET", "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH", "EPIPE",
+  "CONNECT_TIMEOUT", "CONNECTION_ENDED", "CONNECTION_CLOSED", "CONNECTION_DESTROYED",
+  "53300", // too_many_connections
+  "57P01", "57P02", "57P03", // shutting down, crashed, starting up
+]);
+
 /**
  * True for a transient CONNECTION error worth retrying. Excludes
  * statement_timeout (57014) and lock_timeout (55P03) — those are not
@@ -54,28 +62,10 @@ export function isRetryableConnError(err: unknown): boolean {
   const code = errCode(err);
   if (code === "57014" || code === "55P03") return false; // statement/lock timeout
   if (code.startsWith("08")) return true; // Class 08 — connection exception
-  if (
-    code === "CONNECTION_ENDED" ||
-    code === "ECONNRESET" ||
-    code === "53300" // too_many_connections
-  ) {
-    return true;
-  }
+  if (DB_AWAY_CODES.has(code)) return true;
   return /ECONNRESET|Connection terminated unexpectedly|connection.*closed|server closed the connection|could not connect to server|the database system is starting up|too many clients already|remaining connection slots are reserved/i.test(
     errMessage(err),
   );
-}
-
-/** Codes a connect fails with while the database (or its name, or the way to it) is not there yet. */
-const DB_AWAY_CODES = new Set([
-  "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH", "EPIPE",
-  "CONNECT_TIMEOUT", "CONNECTION_CLOSED", "CONNECTION_DESTROYED",
-  "57P01", "57P02", "57P03", // shutting down, crashed, starting up
-]);
-
-/** True when a first connect failed because no database answers, not because it refused this caller. */
-export function isDbAwayError(err: unknown): boolean {
-  return DB_AWAY_CODES.has(errCode(err)) || isRetryableConnError(err);
 }
 
 /**

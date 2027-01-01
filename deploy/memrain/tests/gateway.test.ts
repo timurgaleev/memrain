@@ -79,6 +79,15 @@ describe("generationFields", () => {
   it("leaves thinking at the model default on Fable, which takes neither switch here", () => {
     expect(generationFields("eu.anthropic.claude-fable-5-2", 64, 0)).toEqual({ inferenceConfig: { maxTokens: 64 } });
   });
+
+  it("asks the 5.6 models for low effort only, as they refuse disabled and between_tools", () => {
+    for (const model of ["global.anthropic.claude-opus-5-6", "global.anthropic.claude-sonnet-5-6"]) {
+      expect(generationFields(model, 64, 0)).toEqual({
+        inferenceConfig: { maxTokens: 64 },
+        additionalModelRequestFields: { output_config: { effort: "low" } },
+      });
+    }
+  });
 });
 
 describe("responseText", () => {

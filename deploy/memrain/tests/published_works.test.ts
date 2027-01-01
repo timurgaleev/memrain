@@ -3,7 +3,7 @@
  * loopback fake (allowed through the guard's test hook only), one `work` page
  * per entry, no model call and no fact extraction, owner edits kept.
  */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,7 +12,7 @@ import { getPage, putPage } from "../src/core/pages.ts";
 import { getFactsQueue } from "../src/core/facts-queue.ts";
 import { EXTRACTION_ELIGIBLE_TYPES } from "../src/core/facts-extract.ts";
 import { __allowLoopbackForTests } from "../src/core/net/guarded-fetch.ts";
-import { feedLabel, parseFeed, renderWork, syncPublishedWorks, WORK_PAGE_TYPE, workSlug } from "../src/core/published-works.ts";
+import { countWorks, feedLabel, parseFeed, renderWork, syncPublishedWorks, WORK_PAGE_TYPE, workSlug } from "../src/core/published-works.ts";
 import { extractMarkdownLinks, extractWikilinks } from "../src/core/links.ts";
 import { parsePublishedFeeds, publishedWorksTargets } from "../src/core/published-works-config.ts";
 import { validateConfigValue } from "../src/core/runtime-config-schema.ts";
@@ -23,14 +23,14 @@ const fixture = (name: string): string => readFileSync(join(import.meta.dir, "fi
 let server: ReturnType<typeof Bun.serve>;
 let base: string;
 /** Feeds a test makes up, by path. */
-const served: Record<string, string> = {};
+const served: Record<string, string | Uint8Array<ArrayBuffer>> = {};
 const rss = (...items: Array<{ id: string; title: string }>) =>
   `<rss version="2.0"><channel><title>Notes</title>${items.map((i) => `<item><guid>${i.id}</guid><title>${i.title}</title></item>`).join("")}</channel></rss>`;
 let tmp: string;
 let storage: Storage;
 const embedFn = async (t: string) => deterministicEmbed(t);
 
-beforeAll(() => {
+beforeAll(async () => {
   server = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
@@ -45,20 +45,20 @@ beforeAll(() => {
     },
   });
   base = `http://127.0.0.1:${server.port}`;
-});
-afterAll(() => server.stop(true));
-
-beforeEach(async () => {
   tmp = mkdtempSync(join(tmpdir(), "memrain-works-"));
   storage = new Storage({ dbPath: join(tmp, "db") });
   await storage.init();
   __allowLoopbackForTests(true);
 });
-
-afterEach(async () => {
+afterAll(async () => {
   __allowLoopbackForTests(false);
   await storage.close();
+  server.stop(true);
   rmSync(tmp, { recursive: true, force: true });
+});
+// One brain for the file, emptied after each test: opening one takes seconds.
+afterEach(async () => {
+  for (const t of ["tags", "pages"]) await storage.engine().query(`DELETE FROM ${t}`);
 });
 
 describe("parseFeed", () => {
@@ -95,6 +95,24 @@ describe("parseFeed", () => {
       url: "https://www.youtube.com/watch?v=vid00000001",
       summary: "A short demo of the search.",
     });
+  });
+
+  // Value: protects=a feed whose first lines name another "feed…" tag; fails_when=the root tag is matched as a prefix.
+  it("reads an RSS feed that carries feedburner tags", () => {
+    const feed = parseFeed(`<?xml version="1.0"?><rss xmlns:feedburner="http://rssnamespace.example/feedburner"><channel><title>Burned</title>
+      <feedburner:info uri="burned"/><feedburner:browserFriendly/><item><title>One</title><link>https://blog.example/one</link></item></channel></rss>`);
+    expect(feed.title).toBe("Burned");
+    expect(feed.works.map((w) => w.title)).toEqual(["One"]);
+  });
+
+  // Value: protects=an episode without a page of its own keeps a way to open it; fails_when=the audio file is ignored,
+  // or a private feed's audio address (which opens the paid episode) is written to the page.
+  it("links an episode without a page to its audio file, never to a private one", () => {
+    const episode = (audio: string) => parseFeed(`<rss><channel><title>Pod</title><item><guid>e1</guid><title>Episode 1</title>
+      <enclosure url="${audio}" length="1" type="audio/mpeg"/></item></channel></rss>`).works[0]!;
+    expect(episode("https://cdn.example/audio/episode-1.mp3?source=feed").url).toBe("https://cdn.example/audio/episode-1.mp3");
+    expect(episode("https://cdn.example/audio/episode-1.mp3?token=abc").url).toBeNull();
+    expect(episode("https://cdn.example/private/8f14e45fceea167a5a36dedd4bea2543/1.mp3").url).toBeNull();
   });
 
   it("refuses a page that is not a feed", () => {
@@ -178,7 +196,7 @@ describe("syncPublishedWorks", () => {
     expect((await syncPublishedWorks(storage, { feeds, embedFn }))[0]).toMatchObject({ written: 0, unchanged: 1 });
     await putPage(storage, { slug, markdown_body: "My own notes on this talk.", written_by: "owner" });
     expect((await syncPublishedWorks(storage, { feeds, embedFn }))[0]).toMatchObject({ written: 0, kept: 1 });
-    expect((await getPage(storage, slug))?.markdown_body).toBe("My own notes on this talk.");
+    expect((await getPage(storage, slug))?.markdown_body).toContain("My own notes on this talk.");
   });
 
   // Value: protects=one page per work through a title edit upstream, and the same entry id in another feed staying a
@@ -241,6 +259,25 @@ describe("syncPublishedWorks", () => {
     spy.mockRestore();
     expect(r).toMatchObject({ ok: false, works: 3, written: 2 });
     expect(r!.error).toContain("1 of 3 works could not be stored");
+  });
+
+  // Value: protects=a feed that is not in UTF-8 reads as written; fails_when=the bytes are always decoded as UTF-8.
+  it("reads a feed in the character set it names", async () => {
+    const xml = (charset: string) => `<?xml version="1.0" encoding="${charset}"?><rss><channel><title>Caf\u00E9</title><item><guid>1</guid><title>Gr\u00FC\u00DFe aus Z\u00FCrich</title></item></channel></rss>`;
+    served["latin.xml"] = new Uint8Array(Buffer.from(xml("ISO-8859-1"), "latin1"));
+    // Names one, sends the other: the bytes decide.
+    served["utf8.xml"] = new Uint8Array(Buffer.from(xml("ISO-8859-1"), "utf8"));
+    await syncPublishedWorks(storage, { feeds: [`${base}/latin.xml`, `${base}/utf8.xml`], embedFn });
+    const titles = (await storage.engine().query<{ title: string }>(`SELECT title FROM pages WHERE type = 'work'`)).rows.map((r) => r.title);
+    expect(titles).toEqual(["Gr\u00FC\u00DFe aus Z\u00FCrich", "Gr\u00FC\u00DFe aus Z\u00FCrich"]);
+  });
+
+  // Value: protects=the card counts the catalog this job writes; fails_when=a page of the same type in another source is counted.
+  it("counts the works of the catalog only", async () => {
+    await syncPublishedWorks(storage, { feeds: [`${base}/atom.xml`], embedFn });
+    await storage.engine().query(`INSERT INTO sources (id, kind, path_prefix) VALUES ('notes', 'vault', 'page://notes/')`);
+    await putPage(storage, { slug: "works/someone-elses", type: WORK_PAGE_TYPE, allowAdHocType: true, title: "Other", markdown_body: "x", written_by: "owner", source_id: "notes" });
+    expect(await countWorks(storage.engine())).toBe(1);
   });
 
   it("a feed that resolves to a private address is refused and writes nothing", async () => {

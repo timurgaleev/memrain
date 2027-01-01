@@ -10,6 +10,7 @@ const NAMES: Record<string, string> = {
   // Jobs
   "jobs.smoke_noop": "Self-test",
   chronicle_extract: "Write the daily diary",
+  code_sweep: "Read the code folders",
   connector_revoke: "Hand back access to an account",
   ingest_capture: "Save sent-in text",
   page_mirror: "Copy pages to files",
@@ -25,7 +26,7 @@ const NAMES: Record<string, string> = {
   concepts: "Find topics",
   contradictions: "Find facts that disagree",
   conversation_facts_backfill: "Find facts in older pages",
-  drift: "Check for outdated facts",
+  drift: "Outdated opinions",
   embedding: "Make text searchable",
   facts_extract: "Find facts",
   friction_propose: "Suggest fixes",

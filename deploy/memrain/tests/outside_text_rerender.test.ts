@@ -184,8 +184,9 @@ describe("re-rendered pages keep brain-added fences (PGLite)", () => {
       written_by: "agent",
       source_id: "default",
     });
-    // Seed the historical state directly: a current metadata-only write now keeps its marker.
+    // Seed the historical state directly: a current metadata-only write now keeps its marker, and that release had none in the history either.
     await storage.engine().query("UPDATE pages SET compiled_truth=$2::text::jsonb WHERE slug=$1", [slug, JSON.stringify(preTruth)]);
+    await storage.engine().query("UPDATE page_versions SET compiled_truth_snapshot = compiled_truth_snapshot - $2::text WHERE slug=$1", [slug, OUTSIDE_NEUTRALIZED]);
     expect(parseFactsFence((await getPage(storage, slug))!.markdown_body).map((f) => f.claim)).toEqual(["planted"]);
     const edited: TranscriptSession = {
       ...s,

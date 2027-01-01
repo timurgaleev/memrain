@@ -16,7 +16,7 @@ type Saves = Array<{ changes: Array<{ key: string; value: string | null }> }>;
 const NOW = "2026-11-09T09:00:00Z";
 const TOOL = "**/admin/api/tool";
 /** A passkey that says yes. */
-const PASSKEY = () => {
+export const PASSKEY = () => {
   const bytes = () => new Uint8Array([1, 2, 3]).buffer;
   const credential = {
     id: "AQID", rawId: bytes(), type: "public-key", authenticatorAttachment: "platform", getClientExtensionResults: () => ({}),
@@ -325,17 +325,30 @@ export async function stateChecks(check: Check, shots: string, settings: (budget
     await page.getByRole("alert").filter({ hasText: /Choose 1 to \d+ days\. Nothing was changed\. 10 now\. 20 after restart\./ }).waitFor();
   }, { before: () => { ready(); settings(true, true, { MEMRAIN_LOOPS_EXTRACT_DAYS: { default: "10", dbValue: "20", dbRevision: 1, pendingRestart: true } }); } });
 
-  await check("States: saved questions are one click from their switch", "app#features/overnight", async (page) => {
-    const link = page.getByRole("link", { name: "Set the questions" });
-    assert.match((await link.getAttribute("href"))!, /MEMRAIN_AUTO_THINK_QUESTIONS/);
+  await check("States: the owner's saved questions are on the page of their switch", "app#features/overnight", async (page) => {
+    const panel = page.getByRole("region", { name: "Saved questions" });
+    await panel.getByText(/^Answered \d+\w ago\.$/).waitFor();
+    await panel.getByText("You deleted its answer", { exact: false }).waitFor();
+    await panel.getByText("The list is full. Waiting for a free place: Who pays?", { exact: false }).waitFor();
+    await panel.getByText("Not asked since the update.", { exact: false }).waitFor();
     await sizes(page, "saved-questions");
-    await link.click();
-    const rows = page.locator(".setting-row");
-    await rows.first().waitFor();
-    assert.equal(await rows.count(), 1, "one row, not every row whose help names the key");
-    await page.waitForFunction(() => document.activeElement?.textContent?.includes("Saved questions"));
-    await sizes(page, "saved-questions-row");
-  }, { before: () => { ready(); settings(true, true, { MEMRAIN_AUTO_THINK: { doc: "Answers the questions in MEMRAIN_AUTO_THINK_QUESTIONS." }, MEMRAIN_AUTO_THINK_QUESTIONS: { label: "Saved questions" } }); } });
+    await panel.getByLabel("New question").fill("What did the bank say?");
+    await panel.getByRole("button", { name: "Save question" }).click();
+    await panel.getByText("Saved. It is answered in one of the next nights.").waitFor();
+    await panel.getByText("Not answered yet.").waitFor();
+    await panel.getByRole("button", { name: "Keep as it is: What is still open with the landlord?" }).click();
+    await panel.getByText(/^Kept as it is, written \d+\w ago\.$/).waitFor();
+    assert.equal(await panel.getByRole("button", { name: /^Answer again/ }).count(), 1, "a kept answer is not written again, a question that waits can be asked");
+    await panel.getByRole("button", { name: "Remove: What did the bank say?" }).click();
+    await panel.getByText("Removed. The page with its answer stays.").waitFor();
+  }, { before: () => {
+    ready(); settings(true, true);
+    const q = (question: string, over: object) => ({ slug: `synthesis/${question.length}`, question, pinned: false, answered: false, removed: false, answered_at: null, quiet: false, ...over });
+    automation.reset({ ...scenario(), questions: { waiting: ["Who pays?"], questions: [
+      q("What is still open with the landlord?", { answered: true, answered_at: new Date(Date.now() - 2 * 86_400_000).toISOString() }), q("What is late?", { removed: true }),
+      q("Who pays the rent?", { quiet: true }),
+    ] } });
+  } });
   await check("States: a setting this server does not have is said, not another one shown", "app#settings/q=MEMRAIN_AUTO_THINK_ANSWERS", async (page) => {
     await page.getByText("This setting is unavailable.", { exact: false }).waitFor();
     assert.equal(await page.locator(".setting-row").count(), 0);
@@ -344,24 +357,12 @@ export async function stateChecks(check: Check, shots: string, settings: (budget
     await page.locator(".settings-group").first().waitFor();
   }, { before: () => { ready(); settings(true, true, { MEMRAIN_AUTO_THINK: { doc: "Goes with MEMRAIN_AUTO_THINK_ANSWERS." } }); } });
 
-  await check("States: Best match first is switched in one place, and a save takes the old test result away", "app#features/rerank", async (page) => {
-    const card = page.locator("section.panel").filter({ has: page.getByRole("heading", { name: /^Search result ranking/ }) });
-    await card.getByRole("radio", { name: /^Amazon Rerank/ }).check();
-    assert.equal(await page.locator("main").getByRole("button", { name: "Best match first", exact: true }).count(), 0, "no second switch");
-    await card.getByRole("button", { name: "Test", exact: true }).click();
-    await card.getByText("No permission to call", { exact: false }).waitFor();
-    await sizes(page, "ranking-test");
-    await card.getByRole("button", { name: "Save", exact: true }).click();
-    await card.getByText("Saved.", { exact: false }).waitFor();
-    assert.equal(await card.getByText("No permission to call", { exact: false }).count(), 0);
-    assert.deepEqual(saves[0]!.changes.map((c) => [c.key, c.value]), [["MEMRAIN_RERANK", "1"], ["MEMRAIN_RERANK_PROVIDER", "bedrock"]]);
-    await page.reload();
-    await page.evaluate(() => { window.location.hash = "#search"; });
-    const to = page.locator("main").getByRole("link", { name: "Best match first" });
-    assert.equal(await to.getAttribute("href"), "#features/rerank");
+  await check("States: the search page names Search quality as the place that decides how apps search", "app#search", async (page) => {
+    const to = page.locator("main").getByRole("link", { name: "Search quality" });
+    assert.equal(await to.getAttribute("href"), "#features/search-mode");
     assert.equal(await page.getByRole("radio").count(), 0);
-    await sizes(page, "search-ranking-link");
-  }, { before: () => { ready(); saves = settings(true, true); } });
+    await sizes(page, "search-quality-link");
+  }, { before: () => { ready(); settings(true, true); } });
 
   await check("States: the problem of an unread source opens that source, and one that is gone says so", "app#collections/inbox", async (page) => {
     const source = page.getByLabel("Source", { exact: true });

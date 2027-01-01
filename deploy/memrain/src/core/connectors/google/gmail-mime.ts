@@ -93,7 +93,7 @@ const MAX_HTML_PART_CHARS = 320_000;
  * comes back as html; when plain and html-only segments mix, the html ones are
  * converted to text in place. Never inside an attachment.
  */
-export function extractBody(root: GmailMimePart | undefined): { text: string; isHtml: boolean } {
+export function extractBody(root: GmailMimePart | undefined): { text: string; isHtml: boolean; pieces?: Array<{ text: string; isHtml: boolean }> } {
   if (!isPart(root)) return { text: "", isHtml: false };
   const attached: string[] = [];
   const alternatives: string[] = [];
@@ -116,7 +116,8 @@ export function extractBody(root: GmailMimePart | undefined): { text: string; is
   const kept = texts.filter(t => !t.html || !alternatives.some(a => within(t.path, a) && texts.some(x => !x.html && within(x.path, a))));
   if (kept.length > 0 && kept.every(t => t.html)) return { text: kept.map(t => partText(t.part, t.data)).join("\n"), isHtml: true };
   if (kept.length > 0) {
-    return { text: kept.map(t => (t.html ? htmlToText(partText(t.part, t.data).slice(0, MAX_HTML_PART_CHARS)) : partText(t.part, t.data))).join("\n\n"), isHtml: false };
+    return { text: kept.map(t => (t.html ? htmlToText(partText(t.part, t.data).slice(0, MAX_HTML_PART_CHARS)) : partText(t.part, t.data))).join("\n\n"), isHtml: false,
+      ...(kept.some(t => t.html) ? { pieces: kept.map(t => ({ text: partText(t.part, t.data), isHtml: t.html })) } : {}) };
   }
   // A single-part message sometimes carries its data at the top with no usable type.
   if (!root.mimeType && !root.filename && typeof root.body?.data === "string") return { text: partText(root, root.body.data), isHtml: false };

@@ -158,17 +158,39 @@ describe("admin-api data routes (authed)", () => {
     expect(new Set(all.recent.map((j) => j.kind))).toEqual(new Set(["sweep", "webhook_voicenotes", "ingest_capture"]));
   });
 
+  // Value: protects=after a bad night Tasks says per kind of work how much worked, how much failed and why; fails_when=an
+  // older run is counted, runs are counted together over kinds, or an error's own text reaches the page.
+  it("jobs/watch sums up the last 24 hours per kind, with fixed reasons", async () => {
+    const e = storage.engine();
+    await e.query(`INSERT INTO jobs (id, kind, status, last_error, finished_at, updated_at) VALUES
+      ('d1','connector_sync','succeeded','timed out after 600s', now(), now()),
+      ('d2','connector_sync','succeeded',NULL, now() - interval '23 hours', now() - interval '23 hours'),
+      ('d3','connector_sync','failed','timed out after 600s', now(), now()),
+      ('d4','connector_sync','failed','timed out after 601s', now(), now()),
+      ('d5','connector_sync','failed','page private/slug-text broke', now(), now()),
+      ('d6','connector_sync','failed','timed out after 600s', now() - interval '25 hours', now()),
+      ('d7','digest','succeeded',NULL, now(), now()),
+      ('d8','digest','pending',NULL, NULL, now())`);
+    const body = (await (await call("/admin/api/jobs/watch", authed()))!.json()) as { day: unknown[] };
+    expect(body.day).toEqual([
+      { kind: "connector_sync", worked: 2, failed: 3, reasons: [{ error_code: "timeout", n: 2 }, { error_code: "unknown", n: 1 }] },
+      { kind: "digest", worked: 1, failed: 0, reasons: [] },
+    ]);
+    expect(JSON.stringify(body)).not.toContain("slug-text");
+    const one = (await (await call("/admin/api/jobs/watch?kind=digest", authed()))!.json()) as { day: Array<{ kind: string }> };
+    expect(one.day.map((d) => d.kind)).toEqual(["digest"]);
+  });
+
   it("requests + jobs/watch 401 without a session", async () => {
     expect((await call("/admin/api/requests"))?.status).toBe(401);
     expect((await call("/admin/api/jobs/watch"))?.status).toBe(401);
   });
 
-  it("calibration/profile returns null when none computed, gated when unauth", async () => {
-    expect((await call("/admin/api/calibration/profile"))?.status).toBe(401);
-    const r = await call("/admin/api/calibration/profile", authed());
+  it("predictions/summary says there is nothing yet on a fresh brain, gated when unauth", async () => {
+    expect((await call("/admin/api/predictions/summary"))?.status).toBe(401);
+    const r = await call("/admin/api/predictions/summary", authed());
     expect(r?.status).toBe(200);
-    const body = (await r!.json()) as { profile: unknown };
-    expect(body.profile).toBeNull(); // fresh brain — no synthesis calibration run yet
+    expect(await r!.json()).toMatchObject({ counts: { answer: 0, open: 0, resolved: 0, undated: 0 }, record: { all: { known: 0 } }, statements: [], paid: true, judge_again: null });
   });
 });
 

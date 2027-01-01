@@ -12,6 +12,7 @@
  * temporal, never a lexical string compare across the "…T…" vs "… …+00" gap.
  */
 import { isPageKind, PAGE_KINDS, searchKindSql, type PageKind } from "../meetings.ts";
+import { KIND_WORDS_MAX } from "../kinds.ts";
 import { OperationError } from "../operation-error.ts";
 import { validateSlugPrefix } from "../pages.ts";
 import { documentPageSlugsSql } from "../model-read-opt-out.ts";
@@ -31,8 +32,11 @@ export interface PageFilters {
   minTrust?: TrustTier;
 }
 
-export function validatePageFilters(f: PageFilters): void {
-  if (f.types !== undefined && (!Array.isArray(f.types) || f.types.length > 20 ||
+/** A caller names at most 20 types (mcp/dispatch.ts checks that); each brings the other words of its kind (core/kinds.ts). */
+const TYPE_WORDS_MAX = 20 * (KIND_WORDS_MAX + 2);
+
+export function validatePageFilters(f: PageFilters, maxTypes = TYPE_WORDS_MAX): void {
+  if (f.types !== undefined && (!Array.isArray(f.types) || f.types.length > maxTypes ||
       f.types.some(t => typeof t !== "string" || !/^[a-z][a-z0-9_-]{0,63}$/.test(t)))) {
     throw new OperationError("invalid_params", "types must contain at most 20 lower-case page type names.",
       "Use names such as person, note or meeting; each name must have at most 64 characters.");

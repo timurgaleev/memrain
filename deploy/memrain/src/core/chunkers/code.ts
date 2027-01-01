@@ -22,7 +22,7 @@
  *     could extract — partial coverage beats zero coverage. Sweep
  *     escalates parse errors to a per-file warning.
  */
-import { getParser, withParsedTree, type CodeLanguage } from "./parsers.ts";
+import { getParser, isJsFamily, withParsedTree, type CodeLanguage } from "./parsers.ts";
 
 /**
  * Code chunker version (migration 052). Stamped onto `documents.chunker_version`
@@ -150,7 +150,7 @@ function symbolStart(node: TSNode, lang: CodeLanguage): { index: number; row: nu
     return { index: at.startIndex, row: at.startPosition.row };
   }
   let at: TSNode = node;
-  if (lang === "typescript" || lang === "tsx") {
+  if (isJsFamily(lang)) {
     let sib = node.previousNamedSibling;
     while (sib && sib.type === "decorator") {
       at = sib;
@@ -169,7 +169,7 @@ function memberStart(node: TSNode, lang: CodeLanguage): number {
   if (lang === "python") {
     return node.parent?.type === "decorated_definition" ? node.parent.startIndex : node.startIndex;
   }
-  if (lang === "typescript" || lang === "tsx") return jsLeadingRun(node).startIndex;
+  if (isJsFamily(lang)) return jsLeadingRun(node).startIndex;
   return node.startIndex;
 }
 
@@ -302,6 +302,12 @@ const SYMBOL_NODE_TYPES: Record<CodeLanguage, ReadonlyMap<string, SymbolKind>> =
     ["type_alias_declaration", "const"],
     ["enum_declaration", "class"],
   ]),
+  javascript: new Map<string, SymbolKind>([
+    ["function_declaration", "function"],
+    ["generator_function_declaration", "function"],
+    ["class_declaration", "class"],
+    ["method_definition", "method"],
+  ]),
   python: new Map<string, SymbolKind>([
     ["function_definition", "function"],
     ["class_definition", "class"],
@@ -374,7 +380,7 @@ function symbolName(node: TSNode, lang: CodeLanguage): string | null {
   const named = node.childForFieldName("name");
   if (named) return named.text;
   // type_alias_declaration uses the unique TS field name as well.
-  if (lang === "typescript" || lang === "tsx") {
+  if (isJsFamily(lang)) {
     // Some node types (e.g. variable_declarator inside a const) need
     // a different field. We fall back to the first identifier child.
     for (let i = 0; i < node.namedChildCount; i++) {
@@ -409,6 +415,42 @@ function arrowBindingFromLexicalDecl(node: TSNode): { name: string; arrow: TSNod
     }
   }
   return null;
+}
+
+const isFunctionValue = (node: TSNode | null): boolean =>
+  node?.type === "arrow_function" || node?.type === "function_expression" || node?.type === "function";
+
+/** `const a = () => …, b = () => …`: more than one function in a single declaration. */
+function declaresFunctions(node: TSNode): boolean {
+  if (node.type !== "lexical_declaration" && node.type !== "variable_declaration") return false;
+  return node.namedChildren.filter((d) => d?.type === "variable_declarator" && isFunctionValue(d.childForFieldName("value"))).length > 1;
+}
+
+/**
+ * A function named by what it is assigned to. In JavaScript also by a property
+ * (`exports.load = function () {}`, `Shop.prototype.open = …`): a CommonJS file
+ * defines most of its names that way. Each function of one declaration is its
+ * own symbol there, and `module.exports = function read() {}` keeps its name.
+ * TypeScript leaves those in the module chunk, or in the declaration's first
+ * function; reading them there too would split the stored corpus again.
+ */
+function functionBinding(node: TSNode, lang: CodeLanguage): { name: string; arrow: TSNode } | null {
+  if (!isJsFamily(lang)) return null;
+  if (lang === "javascript") {
+    if (declaresFunctions(node)) return null; // each of its declarators is met by itself
+    if (node.type === "variable_declarator" && node.parent && declaresFunctions(node.parent)) {
+      const [id, fn] = [node.childForFieldName("name"), node.childForFieldName("value")];
+      return id && fn && isFunctionValue(fn) ? { name: id.text, arrow: fn } : null;
+    }
+  }
+  const assign = lang === "javascript" && node.type === "expression_statement" ? node.namedChild(0) : null;
+  if (assign?.type !== "assignment_expression") return arrowBindingFromLexicalDecl(node);
+  const left = assign.childForFieldName("left");
+  const value = assign.childForFieldName("right");
+  if (!left || !value || !isFunctionValue(value)) return null;
+  const own = left.text === "module.exports" ? value.childForFieldName("name")?.text : undefined;
+  const name = own ?? left.childForFieldName("property")?.text;
+  return name ? { name, arrow: value } : null;
 }
 
 /**
@@ -448,13 +490,9 @@ function visitSymbols(
       }
     }
 
-    // const foo = () => { ... } pattern (TS only).
-    if (
-      !emittedName &&
-      (lang === "typescript" || lang === "tsx") &&
-      (node.type === "lexical_declaration" || node.type === "variable_declaration")
-    ) {
-      const binding = arrowBindingFromLexicalDecl(node);
+    // const foo = () => { ... } pattern (TS and JS only).
+    if (!emittedName) {
+      const binding = functionBinding(node, lang);
       if (binding) {
         emittedName = binding.name;
         emittedKind = "arrow";
@@ -521,6 +559,7 @@ function visitSymbols(
 const IMPORT_NODE_TYPES_PER_LANG: Record<CodeLanguage, ReadonlySet<string>> = {
   typescript: new Set(["import_statement"]),
   tsx: new Set(["import_statement"]),
+  javascript: new Set(["import_statement"]),
   python: new Set(["import_statement", "import_from_statement"]),
   // bash `source`/`.` and Go/SQL imports are path strings, not identifier
   // graphs — nothing useful to hang a file-level import entity on.
@@ -532,7 +571,7 @@ const IMPORT_NODE_TYPES_PER_LANG: Record<CodeLanguage, ReadonlySet<string>> = {
 /** Preserve offsets while removing separately indexed declarations and imports. */
 function moduleSymbol(root: TSNode, source: string, filename: string, lang: CodeLanguage): CodeSymbol | null {
   const calls = lang === "python" ? new Set(["call"]) :
-    ["typescript", "tsx", "go"].includes(lang) ? new Set(["call_expression", "new_expression"]) : new Set<string>();
+    isJsFamily(lang) || lang === "go" ? new Set(["call_expression", "new_expression"]) : new Set<string>();
   const ranges: { start: number; end: number }[] = [];
   const stack = [root];
   let hasCall = false;
@@ -545,7 +584,7 @@ function moduleSymbol(root: TSNode, source: string, filename: string, lang: Code
       continue;
     }
     const declaration = SYMBOL_NODE_TYPES[lang].has(node.type) && symbolName(node, lang);
-    const arrow = (lang === "typescript" || lang === "tsx") && arrowBindingFromLexicalDecl(node);
+    const arrow = functionBinding(node, lang);
     if (declaration || arrow || IMPORT_NODE_TYPES_PER_LANG[lang].has(node.type)) {
       const wrapper = node.parent?.type === "export_statement" ? node.parent : node;
       const start = wrapper === node ? symbolStart(node, lang).index : wrapper.startIndex;

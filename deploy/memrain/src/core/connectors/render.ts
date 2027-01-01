@@ -18,7 +18,9 @@ import { neutralizeOutsideText } from "../neutralize-outside-text.ts";
 import { CUT_NOTE } from "../cut-text.ts";
 import { OUTSIDE_NEUTRALIZED } from "../fence-carry.ts";
 import { calendarLoopSignals, chatLoopSignals, mailLoopSignals, type LoopSignals } from "../loops/signals.ts";
-import { FORWARD_MARKER } from "../loops/detect.ts";
+import { htmlToText } from "./html-text.ts";
+import { earlierMailText } from "./mail-body-earlier.ts";
+import { messageBody } from "./mail-body.ts";
 import { redactMeetingCredentials } from "./meeting-redact.ts";
 import { classifyMailTier } from "./mail-tiers.ts";
 import {
@@ -37,6 +39,8 @@ import {
   type Person,
 } from "./model.ts";
 
+export { htmlToText };
+
 export interface RenderedConnectorPage {
   slug: string;
   type: string;
@@ -54,6 +58,8 @@ export interface RenderedConnectorPage {
   bulk: boolean;
   /** Reply state for the loop detector; no message text (loops/signals.ts). */
   loop?: LoopSignals;
+  /** The page as releases before 2027 rendered it, when that differs: an item stored that way and not changed since stays as it is (sync-engine.ts). */
+  earlier?: RenderedConnectorPage;
 }
 
 export const CONNECTOR_PAGE_TYPES: Readonly<Record<ConnectorDataKind, string>> = {
@@ -95,109 +101,6 @@ const NOISE_LOCAL_SUFFIXES = ["notifications", "notification"];
 const NOISE_LOCAL_PART = /(?:^|[-._+])(?:no[._]reply|do[-._]not[-._]reply|no[-._]?responder|ne[-._]?pas[-._]?repondre|keine[-._]?antwort)|notifica(?:ciones|coes)$/;
 /** Google system addresses that carry no human message, matched by equality. */
 const SYSTEM_SENDERS: ReadonlySet<string> = new Set(["gemini-notes@google.com"]);
-
-// ---------------------------------------------------------------------------
-// HTML to text: indexOf scans only, so hostile markup stays linear.
-
-const DROPPED_BLOCKS = ["script", "style", "head", "noscript", "template"];
-const BREAK_TAGS = new Set(["br", "p", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "table"]);
-const HTML_TAGS = new Set([
-  ...BREAK_TAGS, "html", "body", "span", "a", "b", "i", "u", "s", "em", "strong", "small", "big", "sub", "sup", "font",
-  "ul", "ol", "dl", "dt", "dd", "td", "th", "thead", "tbody", "tfoot", "col", "colgroup", "caption", "center",
-  "img", "hr", "pre", "code", "blockquote", "section", "article", "header", "footer", "nav", "main", "meta", "link",
-  "title", "label", "button", "input", "form", "select", "option", "textarea", "wbr", "abbr", "cite", "q", "mark",
-  "del", "ins", "figure", "figcaption", "picture", "source", "svg", "path", "style", "script", "head", "noscript", "template",
-]);
-const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'", nbsp: " " };
-
-/** ASCII-only lowercase, so every index into it is an index into the original. */
-function asciiLower(text: string): string {
-  return text.replace(/[A-Z]/g, c => c.toLowerCase());
-}
-
-/** A tag name ends at whitespace, `>` or `/`: `<scripture>` is not `<script`. */
-function endsTagName(text: string, at: number): boolean {
-  const c = text[at];
-  return c === undefined || c === ">" || c === "/" || c === " " || c === "\t" || c === "\n" || c === "\r" || c === "\f";
-}
-
-/** Next `<tag` at or after `from` whose name ends there, or -1. */
-function findOpen(lower: string, tag: string, from: number): number {
-  let at = lower.indexOf(`<${tag}`, from);
-  while (at !== -1 && !endsTagName(lower, at + tag.length + 1)) at = lower.indexOf(`<${tag}`, at + 1);
-  return at;
-}
-
-function dropBlocks(html: string): string {
-  const lower = asciiLower(html);
-  // Each tag's next opening, recomputed only once the scan has passed it, so
-  // the whole pass stays linear however the blocks interleave.
-  const next = new Map(DROPPED_BLOCKS.map(t => [t, findOpen(lower, t, 0)]));
-  let out = "";
-  let from = 0;
-  for (;;) {
-    let at = -1;
-    let tag = "";
-    for (const t of DROPPED_BLOCKS) {
-      let pos = next.get(t)!;
-      if (pos !== -1 && pos < from) {
-        pos = findOpen(lower, t, from);
-        next.set(t, pos);
-      }
-      if (pos !== -1 && (at === -1 || pos < at)) {
-        at = pos;
-        tag = t;
-      }
-    }
-    if (at === -1) break;
-    out += html.slice(from, at);
-    const close = lower.indexOf(`</${tag}`, at);
-    if (close === -1) return out;
-    const end = lower.indexOf(">", close);
-    from = end === -1 ? html.length : end + 1;
-  }
-  return out + html.slice(from);
-}
-
-function decodeEntities(text: string): string {
-  return text.replace(/&(#x[0-9a-f]{1,6}|#\d{1,7}|[a-z]{2,6});/gi, (whole, name: string) => {
-    if (name[0] === "#") {
-      const code = name[1] === "x" || name[1] === "X" ? Number.parseInt(name.slice(2), 16) : Number(name.slice(1));
-      return Number.isInteger(code) && code > 0 && code <= 0x10FFFF ? String.fromCodePoint(code) : whole;
-    }
-    return ENTITIES[name.toLowerCase()] ?? whole;
-  });
-}
-
-export function htmlToText(html: string): string {
-  const body = dropBlocks(html);
-  let out = "";
-  let from = 0;
-  while (from < body.length) {
-    const open = body.indexOf("<", from);
-    if (open === -1) break;
-    out += body.slice(from, open);
-    const close = body.indexOf(">", open);
-    // Only a known HTML element, a namespaced Office tag or a comment is markup;
-    // `Budget < $5k`, `<baseline>` and `<https://...>` in plain text stay text.
-    const head = /^<(!|\/?\s*([a-z][a-z0-9]*)(:[a-z])?)/i.exec(body.slice(open, Math.min(close === -1 ? body.length : close + 1, open + 40)));
-    const name = head?.[2]?.toLowerCase();
-    if (close === -1 || !head || (head[1] !== "!" && !HTML_TAGS.has(name!) && head[3] === undefined)) {
-      out += "<";
-      from = open + 1;
-      continue;
-    }
-    if (name !== undefined && BREAK_TAGS.has(name)) out += "\n";
-    from = close + 1;
-  }
-  out += body.slice(from);
-  return decodeEntities(out)
-    .split("\n")
-    .map(line => line.replace(/[ \t]+/g, " ").trim())
-    .join("\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-}
 
 // ---------------------------------------------------------------------------
 // Shared helpers.
@@ -280,47 +183,15 @@ function finish(lines: string[]): string {
 // ---------------------------------------------------------------------------
 // Mail.
 
-const REPLY_MARKER = /^(?:On .{4,200} wrote:|-{2,}\s*Original Message\s*-{2,})$/i;
 const BULK_PRECEDENCE = new Set(["bulk", "list", "junk"]);
-/** A mail client's own footer line, only ever cut at the end of a message. */
-const CLIENT_FOOTER = /^(?:Sent from my [\w .'-]{1,40}|Sent from (?:Mail|Outlook|Yahoo Mail|Gmail)(?: for [\w .-]{1,30})?|Get Outlook for (?:iOS|Android|Mac|Windows))$/i;
 
-/**
- * Drop quoted history, a `-- ` signature and a trailing mail-client footer
- * ("Sent from my iPhone"). A reply marker ("On ... wrote:",
- * an Outlook "Original Message" line) ends the message: what follows repeats
- * an earlier message of the thread. A forward before any reply marker keeps
- * the body whole, since forwarded text is new to the brain. Otherwise `>`
- * lines go, with the "wrote:" line before them.
- */
-export function trimMailBody(text: string): string {
-  const lines = text.replace(/\r\n?/g, "\n").split("\n");
-  for (const line of lines) {
-    const l = line.trim();
-    if (FORWARD_MARKER.test(l)) return lines.join("\n").trim();
-    if (REPLY_MARKER.test(l)) break;
-  }
-  const kept: string[] = [];
-  for (const line of lines) {
-    if (line === "-- " || line === "--") break;
-    if (REPLY_MARKER.test(line.trim())) break;
-    if (line.trimStart().startsWith(">")) {
-      const prev = kept.at(-1);
-      if (prev !== undefined && /wrote:\s*$/i.test(prev)) kept.pop();
-      continue;
-    }
-    kept.push(line);
-  }
-  while (kept.length > 0 && (kept.at(-1)!.trim() === "" || CLIENT_FOOTER.test(kept.at(-1)!.trim()))) kept.pop();
-  return kept.join("\n").trim();
-}
+const cutText = (text: string): string => text.length > MAX_MAIL_MESSAGE_CHARS ? `${text.slice(0, MAX_MAIL_MESSAGE_CHARS)}\n[message truncated]` : text;
 
 /** One message's text, cut at MAX_MAIL_MESSAGE_CHARS with a marker. */
 function messageText(m: MailMessage): string {
   // Cut long HTML before converting it: only the first part survives anyway.
-  const raw = m.bodyText ?? (m.bodyHtml === null ? "" : htmlToText(m.bodyHtml.slice(0, MAX_MAIL_MESSAGE_CHARS * 16)));
-  const text = trimMailBody(raw);
-  return text.length > MAX_MAIL_MESSAGE_CHARS ? `${text.slice(0, MAX_MAIL_MESSAGE_CHARS)}\n[message truncated]` : text;
+  const pieces = m.bodyPieces ?? [m.bodyText !== null ? { text: m.bodyText, isHtml: false } : { text: m.bodyHtml ?? "", isHtml: true }];
+  return cutText(messageBody(pieces.map(({ text, isHtml }) => ({ text: isHtml ? text.slice(0, MAX_MAIL_MESSAGE_CHARS * 16) : text, isHtml }))));
 }
 
 export function isNoiseSender(email: string | null): boolean {
@@ -343,6 +214,12 @@ function isBulk(messages: readonly MailMessage[]): boolean {
 }
 
 export function renderMailThread(ctx: ConnectorContext, thread: MailThread): RenderedConnectorPage {
+  const page = renderMailWith(ctx, thread, messageText);
+  const earlier = renderMailWith(ctx, thread, (m) => cutText(earlierMailText(m)));
+  return earlier.body === page.body ? page : { ...page, earlier };
+}
+
+function renderMailWith(ctx: ConnectorContext, thread: MailThread, textOf: (m: MailMessage) => string): RenderedConnectorPage {
   if (thread.messages.length === 0) throw new Error("connector mail thread has no messages");
   const messages = [...thread.messages].sort((a, b) => Date.parse(a.date) - Date.parse(b.date));
   const first = iso(messages[0]!.date, "message date");
@@ -365,7 +242,7 @@ export function renderMailThread(ctx: ConnectorContext, thread: MailThread): Ren
     if (m.attachments.length) {
       lines.push(`Attachments: ${m.attachments.map(a => `${g.line(a.name, 200)} (${g.line(a.mime, 100)}, ${Math.max(0, Math.trunc(a.size))} bytes)`).join("; ")}`);
     }
-    const body = g.invite(messageText(m)).trim();
+    const body = g.invite(textOf(m)).trim();
     bodies.push(body);
     lines.push("", body === "" ? "_No text._" : body, "");
   });
@@ -484,8 +361,12 @@ export function renderChatDay(ctx: ConnectorContext, day: ChatDay): RenderedConn
   // Which speaker is the account's own, only when the provider marked every message.
   const owner = messages.every((m) => m.fromSelf !== undefined) ? speakerOwnerFromTurns(turns, "is_from_me", ctx.member ?? null) : null;
   if (owner) truth[SPEAKER_OWNER_KEY] = owner;
+  const earlier = day.messages.some(m => m.earlierText !== undefined)
+    ? renderChatDay(ctx, { ...day, messages: day.messages.map(({ earlierText, ...m }) => ({ ...m, text: earlierText ?? m.text })) })
+    : undefined;
   return {
     slug, type: CONNECTOR_PAGE_TYPES.chat, title, body: finish(lines), truth, findings: g.findings,
+    ...(earlier ? { earlier } : {}),
     kind: "chat", externalId: `${day.channelId}:${day.day}`, occurredAt: dayStart,
     participants: messages.map(m => m.author),
     bulk: false,

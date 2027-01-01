@@ -23,16 +23,16 @@ afterEach(() => {
 
 describe("full tier map", () => {
   it("carries the full tier order: curated > entities > meetings > bulk > extracts", () => {
-    expect(DEFAULT_CURATION_BOOST["originals/"]).toBe(1.5);
-    expect(DEFAULT_CURATION_BOOST["writing/"]).toBe(1.4);
-    expect(DEFAULT_CURATION_BOOST["concepts/"]).toBe(1.3);
-    expect(DEFAULT_CURATION_BOOST["people/"]).toBe(1.2);
-    expect(DEFAULT_CURATION_BOOST["companies/"]).toBe(1.2);
-    expect(DEFAULT_CURATION_BOOST["deals/"]).toBe(1.2);
-    expect(DEFAULT_CURATION_BOOST["meetings/"]).toBe(1.1);
-    expect(DEFAULT_CURATION_BOOST["media/articles/"]).toBe(1.1);
-    expect(DEFAULT_CURATION_BOOST["media/repos/"]).toBe(1.1);
-    expect(DEFAULT_CURATION_BOOST["daily/"]).toBe(0.8);
+    expect(DEFAULT_CURATION_BOOST["originals/"]).toBe(1.1);
+    expect(DEFAULT_CURATION_BOOST["writing/"]).toBe(1.08);
+    expect(DEFAULT_CURATION_BOOST["concepts/"]).toBe(1.06);
+    expect(DEFAULT_CURATION_BOOST["people/"]).toBe(1.04);
+    expect(DEFAULT_CURATION_BOOST["companies/"]).toBe(1.04);
+    expect(DEFAULT_CURATION_BOOST["deals/"]).toBe(1.04);
+    expect(DEFAULT_CURATION_BOOST["meetings/"]).toBe(1.02);
+    expect(DEFAULT_CURATION_BOOST["media/articles/"]).toBe(1.02);
+    expect(DEFAULT_CURATION_BOOST["media/repos/"]).toBe(1.02);
+    expect(DEFAULT_CURATION_BOOST["daily/"]).toBe(0.95);
     expect(DEFAULT_CURATION_BOOST["media/x/"]).toBe(0.7);
     expect(DEFAULT_CURATION_BOOST["chat/"]).toBe(0.5);
     expect(DEFAULT_CURATION_BOOST["archive/"]).toBe(0.5);

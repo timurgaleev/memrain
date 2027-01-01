@@ -140,6 +140,24 @@ export async function daemonsStatus(engine: Engine, env: NodeJS.ProcessEnv = pro
   };
 }
 
+/**
+ * The same report for an app, which may read only `reads`: the other rows are a
+ * number, and who paused a task, why, and the host's name are left out.
+ */
+export function daemonsForApp(report: DaemonsReport, reads: ReadonlySet<string>) {
+  const when = (p: PauseInfo | null) => p && { at: p.at };
+  const leader = report.scheduler.leader;
+  return {
+    ...report,
+    scheduler: { ...report.scheduler, leader: leader && { tick_age_s: leader.tick_age_s, live: leader.live } },
+    paused_all: when(report.paused_all),
+    daemons: report.daemons.map((d) => {
+      const sources = d.sources.filter((s) => reads.has(s.source_id)).map((s) => ({ ...s, paused: when(s.paused) }));
+      return { ...d, paused: when(d.paused), sources, sources_elsewhere: d.sources.length - sources.length };
+    }),
+  };
+}
+
 const SOURCE_RE = /^[A-Z0-9][\w.-]{0,63}$/i;
 const MAX_REASON = 200;
 

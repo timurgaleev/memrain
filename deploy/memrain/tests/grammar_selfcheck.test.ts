@@ -42,7 +42,7 @@ test("vendored blobs match wasm/manifest.json", () => {
   const r = verifyGrammarManifest();
   expect(r.problems).toEqual([]);
   expect(r.ok).toBe(true);
-  expect(r.checked).toBe(Object.keys(WASM_FILES).length);
+  expect(r.checked).toBe(new Set(Object.values(WASM_FILES)).size);
 });
 
 test("every declared grammar has a parse probe", () => {

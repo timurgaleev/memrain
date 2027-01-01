@@ -23,6 +23,8 @@ import { haltOf, llmHaltEnabled, noteHalt } from "./llm-halt.ts";
 import { isProviderLeaseBusy } from "./rate-leases.ts";
 import type { Queue } from "./queue.ts";
 import { waitingTtlHours } from "./admission.ts";
+import { databaseOperationError } from "../database-error.ts";
+import { isStatementTimeoutError } from "../retry.ts";
 import { DeferJobError, type JobRow, UnrecoverableJobError, jobSpendClient } from "./types.ts";
 import { workerNameFor, type JobActivity } from "./activity.ts";
 import type { Engine } from "../engine/interface.ts";
@@ -33,6 +35,10 @@ import {
   DEFAULT_WORKER_LOCK_ID,
 } from "./worker-lock.ts";
 
+/** Pause between tries to save a finished job while the database is away. */
+const SAVE_RETRY_MS = 1000;
+/** Statement timeouts in a row after which a save counts as refused. */
+const SAVE_TIMEOUTS = 3;
 /** Queue.claim's default lock seconds — mirrored so lock-vs-timeout math agrees. */
 const DEFAULT_LOCK_SECONDS = 300;
 /** Times a job may wait out an outage before it fails the ordinary way. At
@@ -139,6 +145,8 @@ export class Worker {
   private inflight = 0;
   private longInflight = 0;
   private laneInflight = 0;
+  /** Claims (`id:generation`) of finished jobs the database has not closed: this worker's sweep must not hand them out again. */
+  private readonly unsaved = new Set<string>();
   private stopping = false;
   private stopped = true;
   private lastStallSweep = 0;
@@ -322,7 +330,7 @@ export class Worker {
 
   /** Run one stall sweep. Public so tests can advance it deterministically. */
   async sweepStalls(now: Date = new Date()): Promise<void> {
-    const r = await this.queue.handleStalled({ now });
+    const r = await this.queue.handleStalled({ now, except: [...this.unsaved] });
     this.stats.stallsRequeued += r.requeued;
     this.stats.stallsTerminallyFailed += r.terminallyFailed;
     this.lastStallSweep = now.getTime();
@@ -481,6 +489,7 @@ export class Worker {
     const lease = this.renewLease(job, gen, abort);
     // The whole body is guarded: a persistence failure (complete/fail) must
     // never crash the worker tick or escape as an unhandledRejection.
+    let finished = false;
     try {
       try {
         // An abandoned handler keeps running; the scope flag stops its paid
@@ -520,22 +529,25 @@ export class Worker {
           );
         } catch (e) {
           scope.stopped = true;
+          lease.stop();
           // The timed-out handler is abandoned: stop its in-flight calls.
           if (e instanceof JobTimeoutError && !abort.signal.aborted) abort.abort(e);
           throw e;
-        } finally {
-          lease.stop();
         }
-        const done = await this.queue.complete(
-          job.id,
-          gen,
-          result === undefined ? {} : result,
-        );
-        if (done || !(await this.claimLost(job.id, gen))) {
+        finished = true;
+        // The lease is renewed until the save is through, so that no other worker takes the job meanwhile.
+        const done = await this.saveDone(job, gen, result ?? {});
+        lease.stop();
+        if (done?.status === "failed") {
+          this.stats.failed++;
+          emit("end", false);
+        } else if (done || !(await this.claimLost(job.id, gen))) {
           this.stats.succeeded++;
           if (done) emit("end", true);
         }
       } catch (e) {
+        // The work is done, only the bookkeeping failed: fail() would queue it to run, and be paid, again.
+        if (finished) throw e;
         if (e instanceof WorkerShutdownError) {
           // Not a failure: the worker is leaving. Hand the row back so the
           // next worker picks it up at once, budgets untouched.
@@ -600,6 +612,50 @@ export class Worker {
     } finally {
       lease.stop();
       this.running.delete(job.id);
+    }
+  }
+
+  /**
+   * Close a job whose work has run, and never by running it again. A fault
+   * that passes (the database is away) is waited out for as long as this
+   * worker lives. What the database refuses for good is tried with less: the
+   * result, then a note in its place, then `failed` with the reason. When even
+   * that is refused, or the worker leaves, the row stays `running`. A save that
+   * times out again and again is refused too: the result may be what is slow.
+   */
+  private async saveDone(job: JobRow, gen: number, result: Record<string, unknown>): Promise<JobRow | null> {
+    const claim = `${job.id}:${gen}`;
+    let refusal = "";
+    const saves = [
+      () => this.queue.complete(job.id, gen, result),
+      () => this.queue.complete(job.id, gen, { result_not_saved: refusal }),
+      () => this.queue.fail(job.id, gen, `the work is done, but the database refused to save it: ${refusal}`, { terminal: true }),
+    ];
+    let timeouts = 0;
+    this.unsaved.add(claim);
+    for (let attempt = 1; ; attempt++) {
+      try {
+        let closed = await saves[0]!();
+        if (!closed && attempt > 1) {
+          // An earlier try may have landed and lost only its answer.
+          const row = await this.queue.get(job.id);
+          if (row?.claimGeneration === gen && (row.status === "succeeded" || row.status === "failed")) closed = row;
+        }
+        this.unsaved.delete(claim);
+        return closed;
+      } catch (e) {
+        this.log("error", `[${job.id}] ${job.kind} is done, but saving that failed (try ${attempt}): ${asMessage(e)}`);
+        timeouts = isStatementTimeoutError(e) ? timeouts + 1 : 0;
+        if (!passes(e) || timeouts >= SAVE_TIMEOUTS) {
+          timeouts = 0;
+          refusal = asMessage(e).slice(0, 300);
+          saves.shift();
+          if (saves.length === 0) throw e;
+          continue;
+        }
+        if (this.drainExpired) throw e;
+        await sleep(SAVE_RETRY_MS);
+      }
     }
   }
 
@@ -784,6 +840,11 @@ export class Worker {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
+}
+
+/** Whether a refused save is worth another try: the database is away, busy, out of room, or read-only during a failover. */
+function passes(e: unknown): boolean {
+  return databaseOperationError(e) !== null || /^(?:53|57|58)...$|^25006$/.test(String((e as { code?: unknown } | null)?.code));
 }
 
 function asMessage(e: unknown): string {

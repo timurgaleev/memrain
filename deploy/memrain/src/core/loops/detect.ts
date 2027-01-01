@@ -95,7 +95,7 @@ const HOUR = 3_600_000;
 const URL_RE = /\b(?:https?:\/\/|www\.)\S+/gi;
 
 /** The separator line a mail client writes above a forwarded message. */
-export const FORWARD_MARKER = /^(?:-{2,}\s*Forwarded message\s*-{2,}|Begin forwarded message:)$/i;
+export const FORWARD_MARKER = /^(?:-{2,}\s*(?:Forwarded message|Weitergeleitete Nachricht|Пересылаемое сообщение|Пересланное сообщение|Перенаправленное сообщение)\s*-{2,}|Begin forwarded message:|Anfang der weitergeleiteten Nachricht:|Начало переадресованного сообщения:)$/i;
 
 /**
  * The sender's own words in a stored message body: the text above the first
@@ -160,11 +160,10 @@ export function makesPromise(text: string): boolean {
 const POLITE_RES = [
   /\b(?:please|kindly)\s+(?:also\s+)?(?:find|see|note|accept|excuse|ignore|disregard|be (?:advised|aware)|feel free|do(?:n['’]t| not) hesitate)\b/giu,
   /\b(?:let (?:me|us) know|contact (?:me|us)|call (?:me|us)|reach out)\s+(?:if|should)\s+(?:you\s+(?:have|need|require|run into)|there|any|something|that|this)[^.!?\n]*/giu,
-  // eslint-disable-next-line regexp/no-super-linear-move -- the rules read at most 500 characters of a sentence
-  /[^.!?\n]*(?<!\p{L})bei\s+(?:\p{L}+\s+)?(?:rück)?fragen(?!\p{L})[^.!?\n]*/giu,
+  // Tried only where a sentence starts: from every letter of it a long mail took seconds.
+  /(?<![^.!?\n])[^.!?\n]*(?<!\p{L})bei\s+(?:\p{L}+\s+)?(?:rück)?fragen(?!\p{L})[^.!?\n]*/giu,
   /(?<!\p{L})bitte\s+(?:sehr|schön|beachten|entschuldigen|verzeihen|nicht\s+zögern)(?!\p{L})/giu,
-  // eslint-disable-next-line regexp/no-super-linear-move -- the rules read at most 500 characters of a sentence
-  /[^.!?\n]*(?<!\p{L})если(?!\p{L})[^.!?\n]+(?:вопрос|что-то|что-нибудь|понадоб)[^.!?\n]*/giu,
+  /(?<![^.!?\n])[^.!?\n]*(?<!\p{L})если(?!\p{L})[^.!?\n]+(?:вопрос|что-то|что-нибудь|понадоб)[^.!?\n]*/giu,
   /(?<!\p{L})(?:по)?смотрите[^.!?\n]*вложени\p{L}*/giu,
   /(?<!\p{L})(?:прошу\s+прощения|прошу\s+извинить)(?!\p{L})/giu,
 ];

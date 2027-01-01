@@ -17,6 +17,7 @@ import { forgetEmbeddingVectorType } from "./embedding-column.ts";
 import type { Config } from "./config.ts";
 import { applyRuntimeEnvOverlay } from "./runtime-config.ts";
 import { applyFreshInstallDefaults } from "./fresh-install.ts";
+import { nightNeedsNoUpdate } from "./night-at-update.ts";
 import { setSpendLedgerEngine } from "./budget.ts";
 import { assertNotWrapped } from "./startup-guard.ts";
 import { loadSecretMarkerKey } from "./secret-marker-key.ts";
@@ -99,6 +100,7 @@ export class Storage {
     await loadSecretMarkerKey(this._engine);
     // Behind a pooler the migrations ran on another engine object.
     if (result.applied.length > 0) forgetEmbeddingVectorType(this._engine);
+    if (result.fresh) await nightNeedsNoUpdate(this._engine);
     if (result.fresh && opts.freshInstallDefaults) {
       const set = await applyFreshInstallDefaults(this._engine);
       if (set.settings.length + set.daemons.length > 0) {

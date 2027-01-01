@@ -32,6 +32,7 @@
  * `memrain attendance backfill` previews and then applies the same
  * derivation to the pages already stored.
  */
+import { withoutOwnText } from "./own-text.ts";
 import { createHash } from "node:crypto";
 import type { Engine } from "./engine/interface.ts";
 import { isJunkEntityName } from "./entity-junk.ts";
@@ -301,7 +302,7 @@ export async function planAttendance(
 ): Promise<AttendancePlan> {
   const plan: AttendancePlan = { targets: [], ambiguous: 0, unmatched: 0, skipped: 0 };
   const targets = new Set<string>();
-  const entries = extractAttendees(page.body, page.compiledTruth, { transcriptLike: isTranscriptLike(page) });
+  const entries = extractAttendees(withoutOwnText(page.body), page.compiledTruth, { transcriptLike: isTranscriptLike(page) });
   for (const r of await resolveAttendees(engine, entries, page.sourceId)) {
     if (r.status === "matched" && r.slug !== page.slug) targets.add(r.slug);
     else if (r.status === "ambiguous") plan.ambiguous++;

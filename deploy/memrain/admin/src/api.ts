@@ -1,11 +1,14 @@
+import type { CallerAddresses } from "./lib/callers.ts";
 import { normalizeToolResponse, ToolError } from "./lib/tool-result.ts";
 import { expectOk, passkeyFetch, ApiError } from "./lib/passkey-fetch.ts";
 import type { ClientGrant, GrantSource } from "./components/ClientGrant.tsx";
 import type { ForgetAnswer } from "./lib/page-types.ts";
+import type { PurgedItem, PurgedPage } from "./lib/purged.ts";
 import type { SetAsideKind, SetAsidePage } from "./lib/set-aside.ts";
+import { predictionCalls } from "./lib/predictions.ts";
 import { promisesQuery, type PromiseAction, type PromiseAsk, type PromisePage, type PromiseResult } from "./lib/promises.ts";
 import type { DigestAdvice, DigestDestinations, DigestItem, DigestWanted, EvalCandidateList, NotificationList } from "./admin-types.ts";
-import type { Numbers } from "./lib/page-types.ts";
+import { learnNames, type Numbers } from "./lib/page-types.ts";
 import { adminSession } from "./lib/return-to.ts";
 
 const BASE = "";
@@ -77,6 +80,9 @@ export const api = {
   renameClient: (client_id: string, name: string, previous_name: string) => sessionCall<unknown>("/admin/api/rename-client", post({ client_id, name, previous_name })),
   revokeClient: (client_id: string) =>
     apiFetch("/admin/api/revoke-client", { method: "POST", body: JSON.stringify({ client_id }) }),
+  /** Ends every sign-in through an app and keeps the app. */
+  signOutClient: (client_id: string) =>
+    apiFetch("/admin/api/invalidate-tokens", { method: "POST", body: JSON.stringify({ client_id }) }),
   setRedirectUris: (client_id: string, redirect_uris: string[], expected_revision?: number) =>
     sessionCall<unknown>("/admin/api/set-redirect-uris", post({ client_id, redirect_uris, ...(expected_revision !== undefined ? { expected_revision } : {}) })),
   enrollments: (client_id: string) =>
@@ -86,6 +92,8 @@ export const api = {
     apiFetch("/admin/api/revoke-enrollment", { method: "POST", body: JSON.stringify({ id }) }),
   revokeGrant: (id: string) =>
     apiFetch("/admin/api/revoke-grant", { method: "POST", body: JSON.stringify({ id }) }),
+  /** Where the calls of a key (its name) or an app (its client id) came from. */
+  callerAddresses: (agent: string): Promise<CallerAddresses> => apiFetch(`/admin/api/requests/addresses?agent=${encodeURIComponent(agent)}`),
   requests: (page = 1, agent?: string) =>
     apiFetch(`/admin/api/requests?page=${page}${agent ? `&agent=${encodeURIComponent(agent)}` : ""}`),
   // /health answers 503 with {ok:false} while degraded; that body is still
@@ -100,7 +108,7 @@ export const api = {
   healthIndicators: () => apiFetch("/admin/api/health-indicators"),
   valueCard: () => apiFetch("/admin/api/value"),
   /** How many pages of each type and how many facts there are. */
-  numbers: (signal?: AbortSignal): Promise<Numbers> => apiFetch("/admin/api/numbers", signal ? { signal } : undefined),
+  numbers: (signal?: AbortSignal): Promise<Numbers> => apiFetch("/admin/api/numbers", signal ? { signal } : undefined).then((n: Numbers) => { learnNames(n.names); return n; }),
   spendReport: (days: number) => apiFetch(`/admin/api/spend/report?days=${days}`),
   /** The current UTC month so far. */
   spendMonth: () => apiFetch("/admin/api/spend/report?month=1"),
@@ -108,7 +116,6 @@ export const api = {
   jobsWatch: (signal?: AbortSignal, kind?: string | null) =>
     apiFetch(kind ? `/admin/api/jobs/watch?kind=${encodeURIComponent(kind)}` : "/admin/api/jobs/watch", signal ? { signal } : undefined),
   office: (signal?: AbortSignal) => apiFetch("/admin/api/office", signal ? { signal } : undefined),
-  calibrationProfile: () => apiFetch("/admin/api/calibration/profile"),
   timeseries: (days: number, signal?: AbortSignal) => apiFetch(`/admin/api/timeseries?days=${days}`, signal ? { signal } : undefined),
   graphHubs: (limit = 20, signal?: AbortSignal) => apiFetch(`/admin/api/graph/hubs?limit=${limit}`, signal ? { signal } : undefined),
   /** What the facts are about, by name. */
@@ -125,6 +132,11 @@ export const api = {
   setAside: (kind: SetAsideKind, cursor: string | null): Promise<SetAsidePage> =>
     apiFetch(`/admin/api/loops/set-aside?kind=${kind}${cursor === null ? "" : `&cursor=${encodeURIComponent(cursor)}`}`),
   bringBack: (id: number) => apiFetch("/admin/api/loops/set-aside/bring-back", { method: "POST", body: JSON.stringify({ id }) }),
+  /** The pages the owner purged, and letting one in again (http/purged-items.ts). */
+  purged: (offset: number): Promise<PurgedPage> => apiFetch(`/admin/api/purged?offset=${offset}`),
+  allowAgain: ({ source_id, slug }: PurgedItem) => apiFetch("/admin/api/purged/allow", { method: "POST", body: JSON.stringify({ source_id, slug }) }),
+  /** The predictions in the notes (http/predictions.ts). */
+  predictions: predictionCalls("/admin/api/predictions", sessionCall),
   /** One page of the owner's own open promises (http/promises.ts), and the answer to one. */
   promises: (ask: PromiseAsk, signal?: AbortSignal): Promise<PromisePage> => apiFetch(`/admin/api/loops/promises?${promisesQuery(ask)}`, signal ? { signal } : undefined),
   actOnPromise: (id: number, action: PromiseAction, days?: number, answer?: string | null): Promise<PromiseResult> =>

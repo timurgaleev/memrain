@@ -39,3 +39,9 @@ export const VOICENOTES_WEBHOOK_JOB_KIND = "webhook_voicenotes";
  * its handler (serve does).
  */
 export const TELEGRAM_UPDATE_JOB_KIND = "telegram_update";
+/**
+ * The read of the configured code roots (core/code-sweep-job.ts), queued at
+ * each start. One row, its id the kind. Accepted only by a process that
+ * registered its handler (serve does).
+ */
+export const CODE_SWEEP_JOB_KIND = "code_sweep";

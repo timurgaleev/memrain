@@ -29,7 +29,8 @@
  *
  * Retention never deletes what a person wrote: a page whose latest connector
  * write was followed by a version an authenticated caller wrote (not one of
- * the brain's own writers; see humanEdited) is detached instead, with its parts.
+ * the brain's own writers; see humanEdited), or that still carries a person's
+ * notes under a later import, is detached instead, with its parts.
  * Its compiled truth keeps everything but the connector's claim
  * (`origin: connector_detached`, no `last_activity_at`), so no sweep, upstream
  * deletion or disconnect reaches it again, and the page keeps its text, its
@@ -58,9 +59,10 @@ import type { Engine } from "../engine/interface.ts";
 import { lockPageSlugs, softDeleteLockedPage } from "../pages.ts";
 import { leftovers } from "../pages-purge.ts";
 import { pageSourcePath, pageTruthSourcePath } from "../page-index.ts";
-import { bumpClock, bumpDocumentClock, bumpPageGeneration } from "../generation.ts";
+import { bumpDocumentClock, bumpPageGeneration } from "../generation.ts";
 import { logIngest } from "../ingest-log.ts";
 import { OperationError } from "../operation-error.ts";
+import { holdsTextSql, OWN_TEXT_END } from "../own-text.ts";
 import { PART_WRITERS, partPages } from "../part-pages.ts";
 import { deadlockSafeTransaction } from "../retry.ts";
 import { slugifyTitle } from "../synthesis/atoms.ts";
@@ -141,7 +143,7 @@ const ownedPageScope = `p.source_id = $1 AND p.compiled_truth->>'origin' = 'conn
 // The connector wrote the page itself at some time. A part is told by it besides its header, which anyone can copy: a
 // person's page that names an item is not the item's. A prune keeps each writer's newest version, a rename takes them along.
 // scope: upstream who wrote the page that the query around it selects within one account
-const connectorWrote = `EXISTS (SELECT 1 FROM page_versions cw WHERE cw.slug = p.slug AND cw.written_by LIKE '${PART_WRITERS.part_of}' AND cw.written_by_principal IS NULL)`;
+export const connectorWrote = `EXISTS (SELECT 1 FROM page_versions cw WHERE cw.slug = p.slug AND cw.written_by LIKE '${PART_WRITERS.part_of}' AND cw.written_by_principal IS NULL)`;
 
 function hash(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex").slice(0, 16);
@@ -241,10 +243,11 @@ async function automaticPages(tx: Engine, where: string, params: unknown[], type
 }
 
 /**
- * Whether a person edited any of `slugs` since the connector last wrote it: a
- * version newer than the page's latest connector write that arrived on a
- * credential. `written_by` is a label any caller picks, so only the credential
- * decides: an authenticated caller is a person whatever writer name it used,
+ * Whether any of `slugs` holds what a person wrote: notes the connector's own
+ * write carried along (outside text cannot hold their mark), or an edit since
+ * the connector last wrote it, a version newer than the page's latest connector
+ * write that arrived on a credential. `written_by` is a label any caller picks,
+ * so only the credential decides: an authenticated caller is a person whatever writer name it used,
  * while the brain's own writers that touch other pages (secrets-audit
  * redactions, enrichment, the importers and the cycle) carry no principal, so a
  * redaction or an enrichment pass never keeps an aged page alive. The
@@ -253,15 +256,18 @@ async function automaticPages(tx: Engine, where: string, params: unknown[], type
  * the operator, so an `operator` version always counts.
  */
 async function humanEdited(tx: Engine, slugs: readonly string[]): Promise<boolean> {
-  const connectorWrite = (v: string) => `(${v}.written_by LIKE 'connector-%' AND ${v}.written_by_principal IS NULL)`;
+  const connectorWrite = (v: string) => `(${v}.written_by LIKE 'connector-%' AND ${v}.written_by_principal IS NULL AND ${holdsTextSql(v)})`;
   const r = await tx.query(
     // scope: upstream slugs are the owned page and its parts, locked by the caller
     `SELECT 1 FROM page_versions v
       WHERE v.slug = ANY($1::text[]) AND v.written_by_principal IS NOT NULL
         AND v.version_n > COALESCE((SELECT max(c.version_n) FROM page_versions c
                                      WHERE c.slug = v.slug AND ${connectorWrite("c")}), 0)
+     UNION ALL
+     SELECT 1 FROM pages p JOIN page_versions v ON v.slug = p.slug
+      WHERE p.slug = ANY($1::text[]) AND strpos(p.markdown_body, $2) > 0 AND strpos(v.body_snapshot, $2) > 0 AND ${connectorWrite("v")}
       LIMIT 1`,
-    [[...slugs]],
+    [[...slugs], OWN_TEXT_END],
   );
   return r.rows.length > 0;
 }
@@ -397,7 +403,6 @@ async function deleteOwnedPage(
     counts.concept_pages++;
   }
   if (counts.documents > 0) await bumpDocumentClock(tx);
-  await bumpClock(tx);
   return counts;
 }
 
@@ -644,13 +649,15 @@ async function softDeletePages(tx: Engine, slugs: readonly string[], sourceId: s
  * text-free receipt. The page stays restorable with page_restore until the
  * purge hard-deletes it once it has been deleted longer than
  * PAGE_SOFT_DELETE_TTL_HOURS, retiring the facts written on it then. A page
- * that is not this account's connector page is refused untouched. `fence` runs
+ * that is not this account's connector page is refused untouched. An item that
+ * moved names the text its new page took the notes from (`copied`, hash by
+ * page): when one of its pages has another by now, nothing is deleted and it throws. `fence` runs
  * last, as in deleteStaleParts.
  */
 export async function softDeleteUpstreamPage(
   storage: Storage,
   scope: ConnectorScope,
-  item: { slug: string; externalId?: string },
+  item: { slug: string; externalId?: string; copied?: ReadonlyMap<string, string> },
   fence?: (tx: Engine) => Promise<void>,
 ): Promise<UpstreamDeleteResult> {
   const engine = storage.engine();
@@ -658,6 +665,9 @@ export async function softDeleteUpstreamPage(
   return deadlockSafeTransaction(engine, async (tx) => {
     const owned = await lockOwnedItem(tx, scope, item.slug);
     if (owned === null) return { deleted: false, refused: "not_connector_page", pages: 0 };
+    if (item.copied !== undefined && [{ slug: item.slug, content_hash: owned.contentHash }, ...owned.parts].some(p => item.copied!.get(p.slug) !== p.content_hash)) {
+      throw new OperationError("conflict", "the page changed while its item moved to another one");
+    }
     const counts: DeleteCounts = { ...EMPTY_COUNTS };
     const pages = await softDeletePages(tx, [item.slug, ...owned.parts.map(p => p.slug)], scope.sourceId, counts);
     if (pages > 0) {

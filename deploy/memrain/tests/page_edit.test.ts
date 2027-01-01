@@ -427,9 +427,9 @@ describe("request_id replay", () => {
     const engine = storage.engine();
     const query = engine.query.bind(engine);
     let failed = false;
-    // The derived work after the commit (link watermark) throws once.
+    // The derived work after the commit (link watermark) throws, and the full answer is not stored: only the write's own receipt is left.
     engine.query = (async (sql: string, params?: unknown[]) => {
-      if (!failed && sql.includes("links_extracted_at = NOW()")) {
+      if (sql.includes("links_extracted_at = NOW()") || (sql.includes("UPDATE write_requests SET result") && !sql.includes("result IS NULL"))) {
         failed = true;
         throw new Error("derived sync failed");
       }
@@ -448,7 +448,8 @@ describe("request_id replay", () => {
       engine.query = query;
     }
     expect(failed).toBe(true);
-    expect(first.isError).toBe(true);
+    expect(first.isError).toBeUndefined();
+    expect(payload(first).unfinished).toContain("is saved");
 
     const retry = payload(await edit(args));
     expect(retry).toMatchObject({ ok: true, replayed: true, slug: "notes/plan", version: 2, changed: true, edits_applied: 1 });

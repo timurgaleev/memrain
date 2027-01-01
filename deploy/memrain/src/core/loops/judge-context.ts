@@ -31,6 +31,7 @@
  *
  * Bounded SQL in the same shape as the digest's reads; no model, no network.
  */
+import { withoutOwnText } from "../own-text.ts";
 import type { Engine } from "../engine/interface.ts";
 import { readBrainAccess } from "../caller-access.ts";
 import { chatOwnerAccess } from "../chat/chat-access.ts";
@@ -170,10 +171,11 @@ export function saidSince(row: MentionRow, since: string, needles: readonly stri
     return later.length > 0 && (names(row.title ?? "") || later.some(p => names(p.text)))
       ? { at: later.at(-1)!.at, text: later.map(p => p.text).join("\n") } : null;
   };
+  const said = withoutOwnText(row.markdown_body);
   const eventAt = toIso(row.event_at);
   if (eventAt === null || eventAt <= since) return null;
   if (row.type === "connector-mail") {
-    const turns = mailTurns(row.markdown_body, row.signals);
+    const turns = mailTurns(said, row.signals);
     return turns === null ? null : latest(turns.flatMap(t => {
       const at = toIso(t.at);
       return at === null ? [] : [{ at, text: `${t.from}${t.header}: ${t.text}` }];
@@ -183,7 +185,7 @@ export function saidSince(row: MentionRow, since: string, needles: readonly stri
     const day = toIso(row.compiled_truth?.["occurred_at"])?.slice(0, 10);
     if (day === undefined) return null;
     const parts: Array<{ at: string; text: string }> = [];
-    for (const line of row.markdown_body.split("\n")) {
+    for (const line of said.split("\n")) {
       const stamp = CHAT_HEAD_RE.test(line) ? /^(?:(\d{4}-\d{2}-\d{2}) )?(\d{2}:\d{2}) /.exec(line) : null;
       // The page tells the minute only: a message in the very minute of the loop's last activity is not later.
       if (stamp) parts.push({ at: `${stamp[1] ?? day}T${stamp[2]}:00.000Z`, text: line });
@@ -193,8 +195,8 @@ export function saidSince(row: MentionRow, since: string, needles: readonly stri
   }
   // A page that dates itself earlier than it was stored (an imported note) is as old as it says.
   const declared = row.compiled_truth?.["origin"] === "connector" ? null : resolveEffectiveDate(row.compiled_truth, row.slug);
-  if (declared !== null && declared.slice(0, 10) < eventAt.slice(0, 10)) return declared > since ? { at: declared, text: row.markdown_body } : null;
-  return { at: eventAt, text: row.markdown_body };
+  if (declared !== null && declared.slice(0, 10) < eventAt.slice(0, 10)) return declared > since ? { at: declared, text: said } : null;
+  return { at: eventAt, text: said };
 }
 
 /** Plain words for how another loop with the same person ended. */
@@ -244,8 +246,9 @@ export async function gatherJudgeContext(engine: Engine, loop: JudgeLoop, reader
       for (const row of r.rows) {
         // The owner's own message to them, not the thread's end: someone else may have written last.
         const keys = ((row.signals as { messages?: Array<{ toKey?: unknown }> } | null)?.messages ?? []).map(m => m.toKey);
-        const own = mailTurns(row.markdown_body, row.signals)?.filter((t, i) => t.mine && keys[i] === loop.counterparty_key && (toIso(t.at) ?? "") > since).at(-1);
-        items.push({ kind: "owner_wrote", slug: row.slug, at: toIso(own?.at ?? row.at), text: `the owner wrote to them later: ${flat(row.title ?? "")} — ${snippetAround(own?.text || row.markdown_body, [], CONTEXT_ITEM_CHARS - 80)}` });
+        const said = withoutOwnText(row.markdown_body);
+        const own = mailTurns(said, row.signals)?.filter((t, i) => t.mine && keys[i] === loop.counterparty_key && (toIso(t.at) ?? "") > since).at(-1);
+        items.push({ kind: "owner_wrote", slug: row.slug, at: toIso(own?.at ?? row.at), text: `the owner wrote to them later: ${flat(row.title ?? "")} — ${snippetAround(own?.text || said, [], CONTEXT_ITEM_CHARS - 80)}` });
       }
     }
 

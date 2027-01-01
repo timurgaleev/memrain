@@ -1,10 +1,11 @@
 /**
  * calibration_profile synthesis phase — a narrative bias/calibration profile,
- * written ONLY to `synth_calibration_profile`. Reads `synth_take_grades`; never
- * touches authored notes.
+ * written ONLY to `synth_calibration_profile`. Reads the takes that count
+ * (countedTakeSql) with their result: what a person recorded, else the newest
+ * grade. Never touches authored notes.
  *
  * Grades are grouped by the owning tenant (`source_id`, derived from the take's
- * source page or document) and each tenant with enough graded takes gets its OWN
+ * source page or document) and each tenant with enough known results gets its OWN
  * scorecard + profile row — a source-scoped caller never sees a figure blended
  * from another tenant's track record. Each per-source scorecard (counts +
  * accuracy) is turned into 2-4 plain-language pattern statements + a few
@@ -13,28 +14,26 @@
  *
  * Safety: opt-in; the LLM call budget is bounded by the number of tenants with
  * gradable data (one or two Haiku calls per source, not a per-item loop);
- * idempotent in the sense that it appends an immutable history row per source
- * each run (a profile is a point-in-time snapshot, not a mutable record) and
- * skips any source with too little graded data; fail-open (an LLM error falls
+ * a source whose results are the same as in its latest profile, or too few,
+ * costs no call and gets no row (each row is an immutable snapshot); fail-open (an LLM error falls
  * back to a deterministic template, never aborts).
  */
 import type { Engine } from "../engine/interface.ts";
-import { takeOwnerSourceSql, currentTakeGradeSql } from "./takes-owner.ts";
+import { countedTakeSql, currentTakeGradeSql, takeOwnerSourceSql } from "./takes-owner.ts";
+import { MIN_RESOLVED_FOR_PROFILE } from "./reads.ts";
 import { resolveLlmFn, type LlmFn } from "../llm/haiku.ts";
 import { parseModelJson } from "../llm/json-output.ts";
+import { sanitizeForPrompt } from "../llm/sanitize.ts";
 import { gateVoice } from "./voice-gate.ts";
 import { excludeEmptyExtractionTombstone } from "./takes.ts";
 import { phaseFenceCheck } from "../cycle/phase-context.ts";
 
 export const CALIBRATION_PROMPT_VERSION = "v1-nova";
 
-/** Minimum graded takes before a profile is meaningful. */
-const MIN_GRADED = 5;
-
 export interface CalibrationProfileOptions {
   llmFn?: LlmFn;
   modelId?: string;
-  /** Override the minimum-graded gate (tests). */
+  /** Override how many known results a profile needs (tests). */
   minGraded?: number;
 }
 
@@ -66,7 +65,7 @@ export interface CalibrationSourceProfile {
   brier: number | null;
   /** partial / resolved; null when nothing is resolved. */
   partialRate: number | null;
-  /** Graded / total takes for this tenant, in [0, 1]. */
+  /** Takes with a verdict / takes that count for this tenant, in [0, 1]. */
   gradeCompletion: number;
   /** Per-domain breakdown keyed by take domain. */
   domainScorecards: DomainScorecards;
@@ -76,7 +75,7 @@ export interface CalibrationSourceProfile {
    *  false = template fallback was used; attempts = generations consumed. */
   voiceGatePassed: boolean;
   voiceGateAttempts: number;
-  skippedReason?: string;
+  skippedReason?: "insufficient_data" | "unchanged";
 }
 
 export interface CalibrationProfileResult {
@@ -89,8 +88,8 @@ export interface CalibrationProfileResult {
   /** Single-source runs mirror the sole profile here; multi-source: see `profiles`. */
   patternStatements: string[];
   biasTags: string[];
-  /** Set to "insufficient_data" only when NO source cleared the min-graded gate. */
-  skippedReason?: string;
+  /** Set when no source got a profile: "unchanged" when one cleared the gate, else "insufficient_data". */
+  skippedReason?: "insufficient_data" | "unchanged";
   /** Per-tenant breakdown. */
   profiles: CalibrationSourceProfile[];
   errors: string[];
@@ -121,6 +120,9 @@ interface GradedTake {
   domain: string | null;
 }
 
+/** Topics the model sees, the ones with most results first. */
+const MAX_TOPICS = 12;
+
 /** Takes with a NULL/empty domain aggregate under this bucket. */
 const UNCLASSIFIED_DOMAIN = "unclassified";
 
@@ -149,13 +151,16 @@ can see their patterns. Below is a JSON scorecard over their resolved takes.
 Write 2 to 4 short pattern statements, ONE per line. Each statement names a
 direction (right / wrong / over-confident / under-calibrated), includes one
 concrete number, and sounds like a smart friend recapping the record. Under 25
-words each. No "the data shows", no jargon.
+words each. "topics" holds the record per topic; brier is the mean squared gap
+between how sure they were and what happened, 0 is best. Say nothing about a
+topic with fewer than 3 results. Claim over-confidence only from brier, never
+from a count alone. No "the data shows", no jargon.
 
 Output the 2-4 statements only, one per line. No numbering, no surrounding prose.`;
 
 const BIAS_TAGS_SYSTEM_PROMPT = `From the pattern statements below, emit 1-4
 kebab-case bias tags combining an axis (over-confident, under-confident, early,
-late, well-calibrated) with a domain. Examples: "over-confident-macro",
+late, well-calibrated) with a topic named in the scorecard. Examples: "over-confident-macro",
 "well-calibrated-on-tactics".
 
 Output ONLY a JSON array of strings. If no clear pattern, return [].`;
@@ -185,7 +190,8 @@ function buildScorecard(rows: GradedTake[]): Scorecard {
     }
   }
   const resolved = correct + incorrect + partial;
-  const accuracy = resolved > 0 ? (correct + 0.5 * partial) / resolved : null;
+  const decided = correct + incorrect;
+  const accuracy = decided > 0 ? correct / decided : null;
   return {
     total: rows.length,
     correct,
@@ -270,8 +276,8 @@ export function parseBiasTags(raw: string): string[] {
 function templatePatterns(s: Scorecard): string[] {
   const resolved = s.correct + s.incorrect + s.partial;
   if (resolved === 0) return ["Not enough resolved takes to read a pattern yet."];
-  const acc = s.accuracy !== null ? Math.round(s.accuracy * 100) : 0;
-  return [`Overall ${acc}% accurate across ${resolved} resolved takes (${s.correct} right, ${s.incorrect} wrong).`];
+  if (s.accuracy === null) return [`All ${resolved} resolved takes were only partly right.`];
+  return [`${Math.round(s.accuracy * 100)}% right of ${s.correct + s.incorrect} takes (${s.correct} right, ${s.incorrect} wrong${s.partial > 0 ? `, ${s.partial} more partly right` : ""}).`];
 }
 
 /**
@@ -288,7 +294,7 @@ async function loadTotalTakesBySource(
   const { rows } = await engine.query<{ source_id: string | null; total: number }>(
     `SELECT ${takeOwnerSourceSql("t")} AS source_id, COUNT(*)::int AS total
        FROM synth_takes t
-      WHERE ${takeOwnerSourceSql("t")} IS NOT NULL${noTombstone}
+      WHERE ${countedTakeSql("t")} AND ${takeOwnerSourceSql("t")} IS NOT NULL${noTombstone}
       GROUP BY 1`,
     params,
   );
@@ -364,6 +370,12 @@ async function generateNarrative(
       partial: scorecard.partial,
       unresolvable: scorecard.unresolvable,
       accuracy: scorecard.accuracy,
+      brier: scorecard.brier,
+      topics: Object.fromEntries(Object.entries(scorecard.domainScorecards)
+        .filter(([domain]) => domain !== UNCLASSIFIED_DOMAIN)
+        .sort(([, a], [, b]) => b.n - a.n)
+        .slice(0, MAX_TOPICS)
+        .map(([domain, d]) => [sanitizeForPrompt(domain).text, d])),
     },
     null,
     2,
@@ -402,7 +414,9 @@ async function generateNarrative(
     modelId = fallbackModelId;
   }
 
-  if (patternStatements.length > 0) {
+  // A tag names a topic, so without one there is nothing to ask for.
+  const hasTopic = Object.entries(scorecard.domainScorecards).some(([domain, d]) => domain !== UNCLASSIFIED_DOMAIN && d.n > 0);
+  if (patternStatements.length > 0 && hasTopic) {
     try {
       // Indirect chain: corpus -> Haiku (patterns) -> here -> Haiku (bias tags).
       // The patterns are length-clamped (<=200 chars, <=4 items) but otherwise
@@ -411,7 +425,7 @@ async function generateNarrative(
       // caller. parseBiasTags additionally accepts only kebab-case tokens.
       const resp = await llm({
         system: BIAS_TAGS_SYSTEM_PROMPT,
-        user: patternStatements.map((p) => `- ${p}`).join("\n"),
+        user: `${patternStatements.map((p) => `- ${p}`).join("\n")}\n\nScorecard:\n${scorecardJson}`,
         maxTokens: 120,
       });
       biasTags = parseBiasTags(resp.text);
@@ -427,6 +441,17 @@ async function generateNarrative(
     voiceGatePassed: gate.passed,
     voiceGateAttempts: gate.attempts,
   };
+}
+
+/** The source's latest profile was written over these same results: a new one would say the same. */
+async function sameAsLatest(engine: Engine, sourceId: string, s: Scorecard): Promise<boolean> {
+  const { rows } = await engine.query<{ same: boolean }>(
+    `SELECT graded_take_ids = $2::text::jsonb AND domain_scorecards = $3::text::jsonb
+            AND correct = $4 AND incorrect = $5 AND partial = $6 AS same
+       FROM synth_calibration_profile WHERE source_id = $1 ORDER BY generated_at DESC, id DESC LIMIT 1`,
+    [sourceId, JSON.stringify(s.gradedTakeIds), JSON.stringify(s.domainScorecards), s.correct, s.incorrect, s.partial],
+  );
+  return rows[0]?.same === true;
 }
 
 /** Append one immutable profile snapshot for a tenant. */
@@ -475,7 +500,7 @@ export async function calibrationProfilePhase(
   engine: Engine,
   opts: CalibrationProfileOptions = {},
 ): Promise<CalibrationProfileResult> {
-  const minGraded = opts.minGraded ?? MIN_GRADED;
+  const minGraded = opts.minGraded ?? MIN_RESOLVED_FOR_PROFILE;
   const llm = resolveLlmFn(opts.llmFn, opts.modelId ? { modelId: opts.modelId } : {});
   const fallbackModelId = opts.modelId ?? "deterministic";
   const result: CalibrationProfileResult = {
@@ -496,13 +521,18 @@ export async function calibrationProfilePhase(
     domain: string | null;
     source_id: string | null;
   }>(
-    `SELECT DISTINCT ON (g.take_id)
-            g.take_id, g.verdict, t.weight, t.domain,
+    `WITH latest AS (
+       SELECT DISTINCT ON (g.take_id) g.take_id, g.verdict
+         FROM synth_take_grades g JOIN synth_takes gt ON gt.id = g.take_id
+        WHERE ${currentTakeGradeSql("g", "gt")}
+        ORDER BY g.take_id, g.generated_at DESC, g.id DESC
+     )
+     SELECT t.id AS take_id, COALESCE(t.resolved_quality, l.verdict) AS verdict, t.weight, t.domain,
             ${takeOwnerSourceSql("t")} AS source_id
-       FROM synth_take_grades g
-       JOIN synth_takes t ON t.id = g.take_id
-      WHERE ${takeOwnerSourceSql("t")} IS NOT NULL AND ${currentTakeGradeSql("g", "t")}
-      ORDER BY g.take_id, g.id DESC`,
+       FROM synth_takes t LEFT JOIN latest l ON l.take_id = t.id
+      WHERE ${countedTakeSql("t")} AND COALESCE(t.resolved_quality, l.verdict) IS NOT NULL
+        AND ${takeOwnerSourceSql("t")} IS NOT NULL
+      ORDER BY t.id`,
     [],
   );
 
@@ -513,8 +543,7 @@ export async function calibrationProfilePhase(
   const sourceIds = Array.from(groups.keys()).sort();
 
   let pooledCorrect = 0;
-  let pooledPartial = 0;
-  let pooledResolved = 0;
+  let pooledDecided = 0;
 
   for (const sourceId of sourceIds) {
     const scorecard = buildScorecard(groups.get(sourceId) ?? []);
@@ -539,8 +568,13 @@ export async function calibrationProfilePhase(
       voiceGateAttempts: 0,
     };
 
-    if (scorecard.total < minGraded) {
+    if (scorecard.correct + scorecard.incorrect < minGraded) {
       per.skippedReason = "insufficient_data";
+      result.profiles.push(per);
+      continue;
+    }
+    if (await sameAsLatest(engine, sourceId, scorecard)) {
+      per.skippedReason = "unchanged";
       result.profiles.push(per);
       continue;
     }
@@ -568,16 +602,14 @@ export async function calibrationProfilePhase(
       per.profileWritten = true;
       result.profileWritten = true;
       pooledCorrect += scorecard.correct;
-      pooledPartial += scorecard.partial;
-      pooledResolved += scorecard.correct + scorecard.incorrect + scorecard.partial;
+      pooledDecided += scorecard.correct + scorecard.incorrect;
     } catch (e) {
       result.errors.push(`${sourceId}: profile write: ${e instanceof Error ? e.message : String(e)}`);
     }
     result.profiles.push(per);
   }
 
-  result.accuracy =
-    pooledResolved > 0 ? (pooledCorrect + 0.5 * pooledPartial) / pooledResolved : null;
+  result.accuracy = pooledDecided > 0 ? pooledCorrect / pooledDecided : null;
 
   // Single-tenant contract: when exactly one profile is written, surface it at
   // the top level so existing single-holder callers read the same fields.
@@ -587,7 +619,7 @@ export async function calibrationProfilePhase(
     result.biasTags = written[0].biasTags;
   }
   if (!result.profileWritten) {
-    result.skippedReason = "insufficient_data";
+    result.skippedReason = result.profiles.some((p) => p.skippedReason === "unchanged") ? "unchanged" : "insufficient_data";
   }
 
   return result;

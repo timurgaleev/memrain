@@ -5,6 +5,7 @@ import { PAGE_MIRROR_PATH_SQL, PAGE_TRUTH_PATH_SQL } from "../page-index.ts";
 import { quarantineFilterFragment } from "../quarantine.ts";
 import { isStatementTimeoutError } from "../retry.ts";
 import { pageRowFilterClauses, validatePageFilters } from "./filters.ts";
+import { pageKinds, withAllWords } from "../kinds.ts";
 
 export interface ExactSearchOptions {
   caseSensitive?: boolean;
@@ -40,6 +41,7 @@ export async function searchExact(storage: Storage, phrase: string, opts: ExactS
   }
   const filters = { types: opts.type ? [opts.type] : undefined, slugPrefix: opts.slugPrefix };
   validatePageFilters(filters);
+  if (filters.types) filters.types = withAllWords(await pageKinds(storage.engine()), filters.types);
   const params: unknown[] = [phrase, limit + 1];
   const scope = andSourceScope("p.source_id", opts.sourceIds, params);
   const filtered = pageRowFilterClauses(params, filters);

@@ -90,7 +90,7 @@ export function observeRetrievalUse(
   principal: string,
 ): void {
   if (!feedbackEnabled() || result.isError) return;
-  if (name !== "search" && name !== "page_get" && name !== "get_chunks") return;
+  if (name !== "search" && name !== "page_get" && name !== "fetch" && name !== "get_chunks") return;
   const tier = voterTier(principal);
   if (tier === null) return;
   const now = Date.now();
@@ -99,7 +99,7 @@ export function observeRetrievalUse(
     if (first?.type === "text" && typeof first.text === "string") recent.note(principal, returnedSlugs(first.text), now);
     return;
   }
-  const slug = args["slug"];
+  const slug = args[name === "fetch" ? "id" : "slug"];
   if (typeof slug !== "string" || !recent.take(principal, slug, now)) return;
   void (async () => {
     const engine = storage.engine();

@@ -23,6 +23,7 @@
  */
 import { hostname } from "node:os";
 import type { Engine } from "./engine/interface.ts";
+import { isRetryableConnError } from "./retry.ts";
 
 export interface DbLockHandle {
   id: string;
@@ -46,6 +47,9 @@ export interface DbLockHandle {
 
 /** Lock id for the broad cycle lock — serializes a single cycle invocation. */
 export const CYCLE_LOCK_ID = "memrain-cycle";
+
+/** How long a release keeps trying while the database is away: a row left behind blocks the next run until its TTL. */
+const RELEASE_RETRY_MS = 15_000;
 
 /** Default TTL: 30 minutes, same as cycle lock. */
 const DEFAULT_TTL_MINUTES = 30;
@@ -258,7 +262,16 @@ export async function tryAcquireDbLock(
       },
       release: async () => {
         deregister();
-        await releaseOwnRow();
+        const until = Date.now() + RELEASE_RETRY_MS;
+        for (;;) {
+          try {
+            return await releaseOwnRow();
+          } catch (e) {
+            // CONNECTION_ENDED: this process closed its own pool, so no later try can work.
+            if ((e as { code?: unknown } | null)?.code === "CONNECTION_ENDED" || !isRetryableConnError(e) || Date.now() >= until) throw e;
+            await new Promise((r) => setTimeout(r, 500));
+          }
+        }
       },
     };
   };

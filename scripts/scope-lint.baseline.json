@@ -25,9 +25,9 @@
   "core/destructive-guard.ts": 1,
   "core/doctor-embed.ts": 3,
   "core/doctor-maintenance.ts": 1,
+  "core/doctor-oauth.ts": 3,
   "core/doctor-ops.ts": 14,
   "core/doctor-storage.ts": 1,
-  "core/doctor-oauth.ts": 3,
   "core/embed-backfill.ts": 4,
   "core/entity-merge.ts": 3,
   "core/eval-replay.ts": 1,
@@ -85,6 +85,5 @@
   "core/timeline.ts": 1,
   "core/transcripts/origin-repair.ts": 3,
   "core/usage-insights.ts": 2,
-  "core/wanted-links.ts": 1,
-  "mcp/dispatch.ts": 1
+  "core/wanted-links.ts": 1
 }

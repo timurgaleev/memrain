@@ -38,8 +38,16 @@ export interface FakeFetch {
   inits: RequestInit[];
 }
 
-/** Replay `responses` in order; a request past the end is a test failure. */
-export function replay(responses: Array<Recorded | Error>): FakeFetch {
+/** One item, or its comments or reviews; asked between the recorded lists. */
+const TALK_RE = /\/(?:issues|pulls)\/\d+(?:\/(?:comments|reviews)\?|$)/;
+
+/**
+ * Replay `responses` in order; a request past the end is a test failure. A
+ * comment or review list answers from `talk` by its path (`<path>@2` for its
+ * second page), or with none, and takes no recorded response; so does one item
+ * by its number.
+ */
+export function replay(responses: Array<Recorded | Error>, talk: Record<string, Recorded> = {}): FakeFetch {
   const queue = [...responses];
   const urls: string[] = [];
   const inits: RequestInit[] = [];
@@ -49,6 +57,11 @@ export function replay(responses: Array<Recorded | Error>): FakeFetch {
     fetch: async (url, init) => {
       urls.push(url);
       inits.push(init);
+      if (TALK_RE.test(url)) {
+        const { pathname, searchParams } = new URL(url);
+        const page = searchParams.get("page");
+        return toResponse(talk[page === null ? pathname : `${pathname}@${page}`] ?? { status: 200, headers: {}, body: [] });
+      }
       const next = queue.shift();
       if (next === undefined) throw new Error(`unexpected request ${url}`);
       if (next instanceof Error) throw next;

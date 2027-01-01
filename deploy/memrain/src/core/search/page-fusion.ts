@@ -35,6 +35,8 @@ export interface PageFusionResult {
 export interface PageFusionOptions {
   k?: number;
   weights?: readonly number[];
+  /** What one row's vote in a list is worth, on top of the list's weight; 1 when absent. */
+  rowWeight?: (list: number, chunkId: string) => number;
   /** Page identity for a chunk id; a chunk without one is its own page. */
   pageOf: (chunkId: string) => string | undefined;
 }
@@ -53,12 +55,13 @@ export function fuseByPage(
   for (let li = 0; li < lists.length; li++) {
     const list = lists[li]!;
     const weight = opts.weights?.[li] ?? 1;
-    const listK = weight > 0 ? k / weight : k;
     const voted = new Set<string>();
     for (let i = 0; i < list.length; i++) {
       const id = list[i];
       if (!id) continue;
       const rank = i + 1;
+      const vote = weight * (opts.rowWeight?.(li, id) ?? 1);
+      const listK = vote > 0 ? k / vote : k;
       const contribution = 1 / (listK + rank);
       own.set(id, (own.get(id) ?? 0) + contribution);
       ownVotes.set(id, [...(ownVotes.get(id) ?? []), { list: li, rank }]);

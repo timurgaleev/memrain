@@ -115,6 +115,9 @@ async function seedMatrixExtras(): Promise<void> {
     await call("log_ingest", { source_type: "matrix", source_ref: `${tag}_INGEST_ref`, summary: `${tag}_INGEST_summary` }, a);
     await call("ontology_propose", { entity: ENTITY_SLUG, dimension: "role", value: `${tag}_ONTO_first`, visibility: "world" }, a);
     await call("ontology_propose", { entity: ENTITY_SLUG, dimension: "role", value: `${tag}_ONTO_second`, visibility: "world" }, a);
+    // Two notes disagree about one trait.
+    await call("ontology_propose", { entity: ENTITY_SLUG, dimension: "employer", value: `${tag}_ONTO_now`, source: slug, visibility: "world" }, a);
+    await call("ontology_propose", { entity: ENTITY_SLUG, dimension: "employer", value: `${tag}_ONTO_before`, source: who === A ? "hub-a" : "hub-b", valid_from: "2020-01-01", visibility: "world" }, a);
     await call("add_tag", { slug, tag: `${tag}_TAG_label` }, a);
     await call("add_timeline_event", { slug, occurred_at: `${recentDate}T12:00:00Z`, event: `${tag}_EVENT_recent` }, a);
     // A retired fact with a replacement pointer is what the supersession audit lists.

@@ -11,6 +11,7 @@
  * path.
  */
 import { isKnownTool } from "../mcp/param-redaction.ts";
+import { OPERATIONS, operationAnnotations } from "../mcp/operations.ts";
 import { isKnownJobKind } from "../core/jobs/handlers.ts";
 import { getDaemon } from "../core/daemons/registry.ts";
 
@@ -22,7 +23,11 @@ export interface AdminEvent {
   timestamp: string;
   kind: "tool" | "job";
   phase: "start" | "end";
+  /** A tool call that changes memory, by the annotation apps see. */
+  writes?: boolean;
 }
+
+const WRITING_TOOLS = new Set(OPERATIONS.filter((op) => !operationAnnotations(op).readOnlyHint).map((op) => op.name));
 
 const MAX_SUBSCRIBERS = 50;
 const encoder = new TextEncoder();
@@ -121,6 +126,7 @@ export function publishToolCallEvent(e: {
       timestamp: new Date().toISOString(),
       kind: "tool",
       phase: "end",
+      writes: WRITING_TOOLS.has(e.tool),
     });
   } catch {
     /* never break the request path */

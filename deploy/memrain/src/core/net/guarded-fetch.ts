@@ -169,6 +169,8 @@ export interface GuardedFetchOptions {
   timeoutMs: number;
   maxRedirects?: number;
   accept?: string;
+  /** Request headers besides the ones set here (host, accept, encoding, agent). */
+  headers?: Record<string, string>;
   /** Test seam: name resolution. */
   lookup?: Lookup;
 }
@@ -268,6 +270,7 @@ export async function guardedFetch(raw: string, opts: GuardedFetchOptions): Prom
         redirect: "manual",
         signal: controller.signal,
         headers: {
+          ...opts.headers,
           host: url.host,
           accept: opts.accept ?? "*/*",
           "accept-encoding": "identity",

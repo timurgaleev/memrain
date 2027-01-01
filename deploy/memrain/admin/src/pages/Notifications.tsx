@@ -9,6 +9,7 @@ import { DIGEST_BLOCKED_PAGE, digestLine } from "../lib/automation.ts";
 import { type ActionLink, actionLink, kindLabel, linkedNotificationId, refLabel } from "../lib/notifications.ts";
 import type { AdminNotification, NotificationList } from "../admin-types.ts";
 import { ChannelsCard } from "./NotificationChannels.tsx";
+import { PurgedItems } from "../components/PurgedItems.tsx";
 import { SetAsideList } from "../components/SetAsideList.tsx";
 import { AlertSettings } from "../components/AlertSettings.tsx";
 import { errorSentence } from "../lib/error-text.ts";
@@ -147,6 +148,7 @@ export function NotificationsPage({ param, onChange }: { param: string | null; o
       <ChannelsCard />
 
       <SetAsideList load={api.setAside} bringBack={api.bringBack} />
+      <PurgedItems load={api.purged} allow={api.allowAgain} />
 
       <AlertSettings />
     </>

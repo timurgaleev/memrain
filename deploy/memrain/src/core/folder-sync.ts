@@ -69,6 +69,8 @@ import {
   type FolderFileRow,
   type FolderSourceRow,
 } from "./folder-source.ts";
+import { purgedSlugs } from "./purged-items.ts";
+import { addedKindOf, pageKinds } from "./kinds.ts";
 
 const LOCK_TTL_SEC = 600;
 /** Beat well inside the lock's TTL: one file can take the whole extraction timeout. */
@@ -76,6 +78,8 @@ const HEARTBEAT_MS = 60_000;
 const MASS_DELETE_COUNT = 50;
 const MASS_DELETE_SHARE = 0.25;
 const FAILURE_SAMPLE = 20;
+/** `reason_code` of a file whose page a person purged: it is followed, and not read into a page. */
+const PURGED = "purged";
 /** The reason code of a file held back because its page was edited. */
 const EDITED = "page_edited";
 /** Marks an unsupported refusal made while image OCR was on: such a file is not an image, and is not read again for OCR. */
@@ -169,6 +173,8 @@ class FolderRun {
   private readonly maxBytes = extractLimitsFromEnv().maxBytes;
   /** Pages whose file may hold more than they do. */
   private maybeParts = new Set<string>();
+  /** Pages a person purged: their files stay out, also once they change or move. */
+  private purged = new Set<string>();
 
   constructor(
     private readonly storage: Storage,
@@ -197,6 +203,7 @@ class FolderRun {
       this.slugs.add(row.slug);
     }
     this.maybeParts = await maybePartSlugs(engine, this.id);
+    this.purged = await purgedSlugs(engine, this.id);
     if (walk.entries.length === 0 && [...this.rows.values()].some(hasPage)) {
       return this.offline(`${this.source.root_path} is empty; an unmounted share or drive looks like this, so nothing was retired`);
     }
@@ -292,6 +299,19 @@ class FolderRun {
       this.result.unchanged++;
       return;
     }
+    const before = row ?? this.movedFrom(sha256, r => this.purged.has(r.slug));
+    if (before !== undefined && this.purged.has(before.slug)) {
+      if (before !== row) {
+        this.consumed.add(before.rel_path);
+        await deleteFolderFile(this.storage.engine(), this.id, before.rel_path);
+      }
+      await upsertFolderFile(this.storage.engine(), this.id, {
+        rel_path: entry.rel, slug: before.slug, size: entry.size, mtime_ms: entry.mtimeMs, sha256,
+        status: "synced", retryable: false, reason_code: PURGED, reason: "its page was purged, so the file stays out until the page is allowed again",
+      });
+      this.result.unchanged++;
+      return;
+    }
     const ocr = imageOcrEnabled(this.opts.env) && (isImageName(entry.rel) || imageFormat(bytes) !== null)
       ? await ocrImage(this.storage.engine(), bytes, { ...(this.opts.ocrFn ? { llmFn: this.opts.ocrFn } : {}), ...(this.opts.env ? { env: this.opts.env } : {}) })
       : null;
@@ -375,14 +395,19 @@ class FolderRun {
     return slug;
   }
 
+  /** The row of a file that vanished this run and held these bytes. */
+  private movedFrom(sha256: string, which: (row: FolderFileRow) => boolean = () => true): FolderFileRow | undefined {
+    return (this.goneByHash.get(sha256) ?? []).find(r =>
+      which(r) && !this.consumed.has(r.rel_path) && !existsSync(join(this.source.root_path, r.rel_path)));
+  }
+
   /**
    * A new file holding the bytes of a file that vanished this run is that file
    * moved: its page moves to the new slug, keeping its history. When the slug
    * is taken the old page is retired and the caller writes a new one.
    */
   private async moveFrom(sha256: string, slug: string): Promise<"with its page" | "alone" | null> {
-    const old = (this.goneByHash.get(sha256) ?? []).find(r =>
-      !this.consumed.has(r.rel_path) && !existsSync(join(this.source.root_path, r.rel_path)));
+    const old = this.movedFrom(sha256);
     if (!old) return null;
     this.consumed.add(old.rel_path);
     const renamed = await this.leaving(old.slug, async (within) =>
@@ -411,9 +436,12 @@ class FolderRun {
     const unsaid = cut && moved && staysUnsaid(await lastImport(this.storage.engine(), slug, this.id), asStored(slug, file.text));
     const text = cut && !unsaid ? withCutNote(file.text) : file.text;
     const title = basename(entry.rel);
+    // A new page takes the added kind of its folder, or is a note. A stored one keeps the kind it has: only a move the owner saw changes it.
+    // scope: upstream whether this folder's own page is stored already
+    const stored = (await this.storage.engine().query(`SELECT 1 FROM pages WHERE slug = $1 AND source_id = $2`, [slug, this.id])).rows.length > 0;
     const put = await putPage(this.storage, {
       slug,
-      type: "note",
+      ...(stored ? {} : { type: addedKindOf(slug, await pageKinds(this.storage.engine())) ?? "note" }),
       title,
       markdown_body: text,
       compiled_truth: {
@@ -432,6 +460,7 @@ class FolderRun {
       // The original stays in the file; the brain keeps no sealed copy of a redacted credential.
       sealSecrets: false,
       outsideText: true,
+      keepOwnText: true,
       beforeWrite: async (tx) => {
         await assertImportFits(tx, slug, { text, cut, ...(moved ? {} : { again }) }, this.id);
         await restoreTableMark(tx, slug, this.id);

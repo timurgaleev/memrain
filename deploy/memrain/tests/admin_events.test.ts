@@ -43,6 +43,15 @@ describe("admin SSE feed", () => {
     await reader.cancel();
   });
 
+  it("marks a tool that changes memory, and only that one", async () => {
+    const { reader, next } = await openFeed();
+    for (const [tool, writes] of [["loops_update", true], ["page_put", true], ["search", false], ["../evil", false]] as const) {
+      publishToolCallEvent({ tool, agent: "x", latencyMs: 1, ok: true });
+      expect([tool, (await next()).writes]).toEqual([tool, writes]);
+    }
+    await reader.cancel();
+  });
+
   it("redacts an unknown tool name to 'unknown'", async () => {
     const r = handleAdminEventsRoute(req(), () => true)!;
     const reader = r.body!.getReader();

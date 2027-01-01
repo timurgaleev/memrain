@@ -32,7 +32,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { Engine } from "../engine/interface.ts";
 import { hashBody, lockPageSlugs, softDeleteLockedPage } from "../pages.ts";
 import { pageSourcePath, pageTruthSourcePath } from "../page-index.ts";
-import { bumpClock, bumpDocumentClock, bumpPageGeneration } from "../generation.ts";
+import { bumpDocumentClock, bumpPageGeneration } from "../generation.ts";
 import { OperationError } from "../operation-error.ts";
 import { slugifyTitle } from "./atoms.ts";
 import { atomSourceLiveSql, CONCEPT_WRITER, conceptPageBody, deterministicNarrative, tierFor } from "./concepts.ts";
@@ -444,7 +444,6 @@ export async function applyDerivedCleanup(tx: Engine, plan: DerivedCleanupPlan, 
   out.takes = counts.takes;
   out.contradictions = counts.contradictions;
   if (mirrors > 0) await bumpDocumentClock(tx);
-  if (out.atoms + out.takes + out.contradictions + out.concepts + out.concepts_regenerated + out.atom_pages + out.facts > 0) await bumpClock(tx);
   return out;
 }
 

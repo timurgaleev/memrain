@@ -28,6 +28,7 @@ import { createHash } from "node:crypto";
 export type CodeLanguage =
   | "typescript"
   | "tsx"
+  | "javascript"
   | "python"
   | "bash"
   | "go"
@@ -36,6 +37,8 @@ export type CodeLanguage =
 export const WASM_FILES: Record<CodeLanguage, string> = {
   typescript: "tree-sitter-typescript.wasm",
   tsx: "tree-sitter-tsx.wasm",
+  // JavaScript and JSX are a subset of what the TSX grammar reads, so they need no file of their own.
+  javascript: "tree-sitter-tsx.wasm",
   python: "tree-sitter-python.wasm",
   bash: "tree-sitter-bash.wasm",
   go: "tree-sitter-go.wasm",
@@ -47,6 +50,10 @@ const EXTENSION_TO_LANG: Record<string, CodeLanguage> = {
   ".mts": "typescript",
   ".cts": "typescript",
   ".tsx": "tsx",
+  ".js": "javascript",
+  ".jsx": "javascript",
+  ".mjs": "javascript",
+  ".cjs": "javascript",
   ".py": "python",
   ".sh": "bash",
   ".bash": "bash",
@@ -58,6 +65,12 @@ const EXTENSION_TO_LANG: Record<string, CodeLanguage> = {
 export const SUPPORTED_EXTENSIONS = Object.freeze(
   Object.keys(EXTENSION_TO_LANG),
 ) as readonly string[];
+
+/** The languages whose trees have the node types of the TypeScript grammars. */
+const JS_FAMILY: ReadonlySet<CodeLanguage> = new Set(["typescript", "tsx", "javascript"]);
+export function isJsFamily(lang: CodeLanguage): boolean {
+  return JS_FAMILY.has(lang);
+}
 
 /** Pick a parser language from a filename. Returns null for unsupported types. */
 export function languageForFile(filename: string): CodeLanguage | null {
@@ -189,7 +202,8 @@ export function withParsedTree<T>(
 }
 
 let initPromise: Promise<void> | null = null;
-const languageCache = new Map<CodeLanguage, Promise<Language>>();
+/** By grammar file: two languages may share one, and a linked grammar is never unloaded. */
+const languageCache = new Map<string, Promise<Language>>();
 const parserCache = new Map<CodeLanguage, Parser>();
 
 /**
@@ -208,9 +222,9 @@ export function ensureParserInit(): Promise<void> {
  */
 export async function loadLanguage(lang: CodeLanguage): Promise<Language> {
   await ensureParserInit();
-  let cached = languageCache.get(lang);
+  const filename = WASM_FILES[lang];
+  let cached = languageCache.get(filename);
   if (!cached) {
-    const filename = WASM_FILES[lang];
     const path = join(wasmDir(), filename);
     if (!existsSync(path)) {
       throw new Error(
@@ -238,7 +252,7 @@ export async function loadLanguage(lang: CodeLanguage): Promise<Language> {
       const detail = e instanceof Error && e.message ? e.message : "(empty error — link-time failure)";
       throw new GrammarLoadError(lang, path, bytes.byteLength, detail);
     });
-    languageCache.set(lang, cached);
+    languageCache.set(filename, cached);
   }
   return cached;
 }
@@ -347,6 +361,10 @@ export const GRAMMAR_PROBES: Readonly<
     root: "program",
   },
   tsx: { source: "export const A = () => <div>hi</div>;\n", root: "program" },
+  javascript: {
+    source: "const fs = require('fs');\nmodule.exports = { a: async (x) => <b>{x?.y ?? /z/g}</b> };\nclass T { #n = 1; static s = 2; }\n",
+    root: "program",
+  },
   sql: { source: "SELECT id FROM users WHERE id = 1;\n", root: "program" },
 });
 

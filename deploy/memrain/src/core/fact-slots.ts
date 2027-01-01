@@ -14,6 +14,7 @@ import { assertSqlAlias, factSourceEligibleSql } from "./quarantine.ts";
 import { factRemoteEligibleSql } from "./fact-visibility.ts";
 import { ownerOnlyLineageSql } from "./owner-only.ts";
 import { factRankSql } from "./trust-tier.ts";
+import { statesChange } from "./fact-change-words.ts";
 
 /** The dimensions a fact may carry as a slot. Each holds one value at a time. */
 export const SLOT_DIMENSIONS: ReadonlySet<string> = new Set(["location", "employer", "role"]);
@@ -235,7 +236,8 @@ export interface SlotEnd { at: Date; by: number }
  * in valid_from order; consecutive rows of one value are one stint (a
  * restatement continues it). A stint ends where the next distinct value starts
  * when that value's first row is on a page one of the stint's rows came from,
- * or its fact matches CHANGE_CUE, and only when it starts later than the stint.
+ * or its fact states the change (CHANGE_CUE, read in context by statesChange),
+ * and only when it starts later than the stint.
  * A value less trusted than a row of the stint never ends it: replacing a more
  * trusted value is the owner's decision (core/trust-proposals.ts); such a stint
  * is compared with each later value until one ends it or no longer can.
@@ -282,7 +284,7 @@ export function deriveSlotEnds(rows: readonly SlotRow[], cue: RegExp = activeCha
 function slotEndVerdict(stint: readonly SlotRow[], next: SlotRow, time: (r: SlotRow) => number, cue: RegExp): "end" | "keep" | "less-trusted" {
   if (time(next) <= time(stint[0]!)) return "keep";
   const samePage = next.source_markdown_slug != null && stint.some((r) => r.source_markdown_slug === next.source_markdown_slug);
-  if (!samePage && !cue.test(cue === CHANGE_CUE ? next.fact : next.fact.slice(0, CUE_TEXT_CHARS))) return "keep";
+  if (!samePage && !statesChange(cue === CHANGE_CUE ? next.fact : next.fact.slice(0, CUE_TEXT_CHARS), cue, next)) return "keep";
   if (next.trust_rank !== undefined && stint.some((r) => r.trust_rank !== undefined && r.trust_rank > next.trust_rank!)) return "less-trusted";
   return "end";
 }

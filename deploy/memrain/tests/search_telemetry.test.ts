@@ -224,9 +224,10 @@ function statsWith(over: Partial<StatsWindow>): StatsWindow {
 }
 
 describe("search tune", () => {
-  it("recommends leaving tokenmax (paid expansion) for balanced", () => {
-    const recs = buildTuneRecommendations(statsWith({}), "tokenmax", {});
-    expect(recs.some((r) => r.apply_command === "memrain config set MEMRAIN_SEARCH_MODE balanced")).toBe(true);
+  it("recommends dropping paid query expansion only where it is switched on", () => {
+    expect(buildTuneRecommendations(statsWith({}), "tokenmax", {})).toEqual([]);
+    const recs = buildTuneRecommendations(statsWith({}), "tokenmax", { MEMRAIN_QUERY_EXPANSION: "1" });
+    expect(recs.map((r) => r.apply_command)).toEqual(["memrain config unset MEMRAIN_QUERY_EXPANSION"]);
   });
 
   it("flags budget pressure on a capped mode", () => {
@@ -285,14 +286,14 @@ describe("search tune", () => {
 
   it("--apply of a generated recommendation writes the MEMRAIN_ row and leaves a legacy row alone", async () => {
     const e = storage.engine();
-    await putRuntimeConfigRow(e, "MEMEX_SEARCH_MODE", "tokenmax");
-    const rec = buildTuneRecommendations(statsWith({}), "tokenmax", {}).find(
-      (r) => r.suggested === "balanced",
+    await putRuntimeConfigRow(e, "MEMEX_SEARCH_MODE", "balanced");
+    const rec = buildTuneRecommendations(statsWith({ total_budget_dropped: 500 }), "balanced", {}).find(
+      (r) => r.suggested === "tokenmax",
     )!;
     await applyTuneRecommendation(e, rec);
-    expect(await getRuntimeConfig(e, "MEMRAIN_SEARCH_MODE")).toBe("balanced");
-    expect(await getRuntimeConfig(e, "MEMEX_SEARCH_MODE")).toBe("tokenmax");
-    expect(buildRevertCommand(rec)).toBe("memrain config set MEMRAIN_SEARCH_MODE tokenmax");
+    expect(await getRuntimeConfig(e, "MEMRAIN_SEARCH_MODE")).toBe("tokenmax");
+    expect(await getRuntimeConfig(e, "MEMEX_SEARCH_MODE")).toBe("balanced");
+    expect(buildRevertCommand(rec)).toBe("memrain config set MEMRAIN_SEARCH_MODE balanced");
     await unsetRuntimeConfig(e, "MEMRAIN_SEARCH_MODE");
     expect(await getRuntimeConfig(e, "MEMEX_SEARCH_MODE")).toBeNull();
   });

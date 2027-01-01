@@ -26,7 +26,9 @@
  *   and a key, token or password label that ends its line (`here is my API
  *   key:`, `password:`, `login: alice /`) with the value alone on the next
  *   line, or on the first non-blank line of the next message
- *   (`leadingDangling`). Prose, short words, paths, versions, code
+ *   (`leadingDangling`). Also a value piped into `sudo -S`, one alone under a
+ *   `Password` heading (one empty line may stand between), and one named right
+ *   after it (`X (the new password)`). Prose, short words, paths, versions, code
  *   references, setting names (`PASSWORD_FILE=`) and stoplisted words are not
  *   values.
  *
@@ -41,7 +43,7 @@
 /* eslint-disable regexp/prefer-w, regexp/no-dupe-characters-character-class, regexp/use-ignore-case, regexp/no-useless-escape, regexp/strict, regexp/negation, regexp/prefer-character-class, regexp/no-useless-flag, regexp/no-contradiction-with-assertion, regexp/no-useless-assertions, regexp/no-trivially-nested-quantifier, regexp/no-empty-alternative */
 
 /** The label form a line leaves for the next one. */
-export type DanglingForm = "single" | "pair" | "key" | "netrc";
+export type DanglingForm = "single" | "pair" | "key" | "netrc" | "heading";
 
 export interface TranscriptClaim {
   kind: "cookie-header" | "netrc-password" | "labeled-credential";
@@ -125,6 +127,16 @@ const NETRC_STANZA_OPEN_RE = /^\s{0,8}(?:machine\s{1,4}\S{1,253}|default)(?:\s{1
 const NETRC_STANZA_LINE_RE = /^\s{0,8}(?:(?:(?:login|account|password)\s{1,4}\S{1,255}\s{0,4}){1,3}|#.*|\s*)$/;
 const NETRC_PRECHECK_RE = /password/i;
 
+/** `echo X | sudo -S`: a small `-s` starts a shell and reads no password. */
+const PIPED_HEAD = String.raw`(?:^|[\s;&|("'\`])(?:echo|printf)\s{1,4}(?:-[neE]{1,3}\s{1,4})?(?:["']%s(?:\\{1,2}n)?["']\s{1,4})?`;
+const PIPED_TAIL = String.raw`\s{0,4}\|\s{0,4}sudo\s{1,4}(?:-\S{1,30}\s(?:[\w-]{1,30}\s)?){0,4}(?:-[A-RT-Za-z]{0,5}S[A-Za-z]{0,5}|--stdin)(?:\s|$)`;
+const PIPED_PRECHECK_RE = /\|\s{0,4}sudo\s/;
+/** `X (the new password)`. */
+const NAMED_AFTER = String.raw`${QUOTE}?\s{1,4}\((?:(?:the|my|your|our)(?:\s(?:new|old|current))?|new|old|current)\s${SINGLE_LABEL}\)`;
+const NAMED_AFTER_PRECHECK_RE = /(?:pass(?:word|wd|code|phrase)|pwd)\)/i;
+/** A heading that is only the label: `## Password`, `**Admin password**`. */
+const LABEL_HEADING_RE = new RegExp(`^\\s{0,3}(?:#{1,6}\\s{1,4}${BOLD}|\\*{2}|_{2})(?:[A-Za-z0-9]{1,32}[ _-])?${SINGLE_LABEL}:?${BOLD}\\s{0,4}$`, "i");
+
 interface LinePattern {
   kind: TranscriptClaim["kind"];
   re: RegExp;
@@ -145,6 +157,11 @@ const LINE_PATTERNS: LinePattern[] = [
   { kind: "labeled-credential", re: new RegExp(`(${CLI_HEAD}${QUOTE})(${QUOTED_VALUE})(?=${QUOTE})`, "gi"), precheck: LABELED_PRECHECK_RE, validate: (v, h) => labeledValueIsCredential(v, "cli", h) },
   { kind: "labeled-credential", re: new RegExp(`(${CLI_HEAD})(${BARE_VALUE})${BARE_END}`, "gi"), precheck: LABELED_PRECHECK_RE, validate: (v, h) => labeledValueIsCredential(v, "cli", h) },
   { kind: "labeled-credential", re: new RegExp(`(${OPENSSL_PASS_HEAD})(${BARE_VALUE})${BARE_END}`, "gi"), precheck: LABELED_PRECHECK_RE, validate: (v, h) => labeledValueIsCredential(v, "cli", h) },
+  { kind: "labeled-credential", re: new RegExp(`(${PIPED_HEAD}\\\\?["'])([^"'\`\\n]{1,256}?)(?=\\\\?["']${PIPED_TAIL})`, "g"), precheck: PIPED_PRECHECK_RE, validate: (v, h) => labeledValueIsCredential(v, "cli", h) },
+  { kind: "labeled-credential", re: new RegExp(`(${PIPED_HEAD})([^\\s"'\`|]{1,256})(?=${PIPED_TAIL})`, "g"), precheck: PIPED_PRECHECK_RE, validate: (v, h) => labeledValueIsCredential(v, "cli", h) },
+  // The label comes after the value, or a line away: the value itself must look like a password, as a pair's does.
+  { kind: "labeled-credential", re: new RegExp(`((?:^|\\s)${QUOTE}?)(${BARE_VALUE})(?=${NAMED_AFTER})`, "gi"), precheck: NAMED_AFTER_PRECHECK_RE, validate: (v) => labeledValueIsCredential(v, "pair") },
+  { kind: "labeled-credential", after: "heading", re: new RegExp(`(^\\s{0,8}${QUOTE}?)(${BARE_VALUE})(?=${QUOTE}?[.,;]?\\s*$)`, "gi"), validate: (v) => labeledValueIsCredential(v, "pair") },
   { kind: "netrc-password", re: new RegExp(`(${NETRC_HEAD}${QUOTE})(${QUOTED_VALUE})(?=${QUOTE})`, "gi"), precheck: NETRC_PRECHECK_RE, validate: (v, h) => labeledValueIsCredential(v, "single", h) },
   { kind: "netrc-password", re: new RegExp(`(${NETRC_HEAD})(${BARE_VALUE})${BARE_END}`, "gi"), precheck: NETRC_PRECHECK_RE, validate: (v, h) => labeledValueIsCredential(v, "single", h) },
   { kind: "netrc-password", after: "netrc", re: new RegExp(`(${NETRC_LINE_HEAD}${QUOTE})(${QUOTED_VALUE})(?=${QUOTE}\\s{0,8}$)`, "gi"), validate: (v, h) => labeledValueIsCredential(v, "single", h) },
@@ -398,7 +415,8 @@ export function transcriptClaims(text: string, leading: DanglingForm | null = nu
       inCurl = curlContinues(prev, inCurl);
     }
     if (i === leadingLine && leading !== null && line.trim() === "") leadingLine = i + 1;
-    const dangling = (i === leadingLine && leading !== null ? leading : i > 0 ? danglingLabel(lines[i - 1]!) : null) ?? (netrc ? "netrc" : null);
+    const dangling = (i === leadingLine && leading !== null ? leading : i > 0 ? danglingLabel(lines[i - 1]!) : null) ??
+      (LABEL_HEADING_RE.test(lines[i - 1]?.trim() === "" ? lines[i - 2] ?? "" : lines[i - 1] ?? "") ? "heading" : netrc ? "netrc" : null);
     for (const c of tableCredentialCells(line, lines[i + 1], table)) out.push({ kind: "labeled-credential", start: lineStart + c.start, value: c.value });
     if (line.length === 0) continue;
     for (const p of LINE_PATTERNS) {

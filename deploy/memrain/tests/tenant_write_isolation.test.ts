@@ -594,6 +594,7 @@ describe("tools that change existing rows, over MCP with no write source", () =>
       ["takes_add", { slug: slug("takes"), expected_version: 1, claim: "Added", kind: "take", holder: "world" }],
       ["takes_resolve", { slug: slug("takes"), expected_version: 2, row_num: 1, quality: "correct", value: 1 }],
       ["takes_update", { slug: slug("takes"), expected_version: 3, row_num: 1, claim: "Revised" }],
+      ["takes_supersede", { slug: slug("takes"), expected_version: 4, row_num: 1, claim: "Instead" }],
       ["remove_tag", { slug: slug("tagged"), tag: "keep" }],
       ["unlink", { source_slug: slug("tagged"), target_slug: slug("delete"), type: "mentions" }],
       ["forget_fact", { id: Number(fact.id) }],

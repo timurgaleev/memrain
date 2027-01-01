@@ -4,7 +4,7 @@
      Do not edit by hand: run `bun scripts/gen-catalogs.ts` in deploy/memrain. -->
 
 Every structured error Memrain returns carries one of these codes. An MCP tool
-error has it in `error`, next to `error_class`, `retryable` and often a
+error has it in `error`, next to `error_class`, `retryable`, `next_step` and often a
 `suggestion`; `memrain call` prints that envelope as it is. Any other CLI
 command run with `--json` reports it as `error.code`, with a `docs` link to
 the entry below.
@@ -12,6 +12,9 @@ the entry below.
 - **Class** says what kind of failure it is, so a caller can act without
   knowing every code.
 - **Retryable** is `yes` when sending the same request again later can succeed.
+- **Next step** is the same advice for an app, in `next_step`: `fix_call` (change
+  the call), `read_again` (read the current state, then try again), `wait` (send
+  the same call later) or `ask_user` (only a person can clear it).
 - **CLI exit** is the exit code of a `memrain` command that fails with this
   code: 2 for an invalid request, 75 for a retryable failure, 1 otherwise.
 
@@ -29,39 +32,39 @@ the entry below.
 
 ## All codes
 
-| Code | Class | Retryable | CLI exit | Meaning |
-|---|---|---|---|---|
-| [`budget_exhausted`](#budget_exhausted) | limit | no | 1 | A spending cap would be exceeded |
-| [`conflict`](#conflict) | conflict | no | 1 | The state changed under the request |
-| [`db_busy`](#db_busy) | transient | yes | 75 | The database is temporarily busy |
-| [`db_timeout`](#db_timeout) | transient | yes | 75 | The database request timed out |
-| [`edit_ambiguous_match`](#edit_ambiguous_match) | invalid_request | no | 2 | The text to replace appears more than once |
-| [`edit_invalid`](#edit_invalid) | invalid_request | no | 2 | The page edit is malformed |
-| [`edit_no_match`](#edit_no_match) | invalid_request | no | 2 | The text to replace is not on the page |
-| [`edit_protected_span`](#edit_protected_span) | invalid_request | no | 2 | The edit touches a protected part of the page |
-| [`embedding_failed`](#embedding_failed) | transient | yes | 75 | The embedding call failed |
-| [`importer_managed`](#importer_managed) | refused | no | 1 | An importer owns this page |
-| [`insufficient_scope`](#insufficient_scope) | permission | no | 1 | The credential lacks the required scope |
-| [`invalid_params`](#invalid_params) | invalid_request | no | 2 | The request's arguments are invalid |
-| [`link_interval_conflict`](#link_interval_conflict) | conflict | no | 1 | The link's dates overlap a recorded value |
-| [`mass_delete_refused`](#mass_delete_refused) | refused | no | 1 | Too many deletions at once |
-| [`not_found`](#not_found) | not_found | no | 1 | Nothing by that name is visible to you |
-| [`page_shrink_refused`](#page_shrink_refused) | refused | no | 1 | The new text may be only a part of the page |
-| [`page_too_large`](#page_too_large) | invalid_request | no | 2 | The page body is over the size limit |
-| [`permission_denied`](#permission_denied) | permission | no | 1 | This credential may not do that |
-| [`precondition_required`](#precondition_required) | invalid_request | no | 2 | The overwrite must name the version it read |
-| [`rate_limited`](#rate_limited) | limit | yes | 75 | Too many requests |
-| [`request_in_progress`](#request_in_progress) | conflict | yes | 75 | A call with this request_id is still running |
-| [`requester_scope_required`](#requester_scope_required) | permission | no | 1 | This brain serves several people and the credential is bound to nobody |
-| [`result_too_large`](#result_too_large) | invalid_request | no | 2 | The result is over the response size limit |
-| [`root_missing`](#root_missing) | not_found | no | 1 | The directory does not exist |
-| [`storage_error`](#storage_error) | transient | yes | 75 | The storage layer failed |
-| [`tenant_limit_reached`](#tenant_limit_reached) | limit | no | 1 | This brain has reached one of its limits |
-| [`tenant_suspended`](#tenant_suspended) | refused | no | 1 | This brain is suspended |
-| [`trust_lowering_refused`](#trust_lowering_refused) | refused | no | 1 | The write would lower a more trusted page |
-| [`unsupported`](#unsupported) | invalid_request | no | 2 | This is not supported here |
-| [`version_conflict`](#version_conflict) | conflict | no | 1 | The page changed since you read it |
-| [`version_not_found`](#version_not_found) | not_found | no | 1 | That page version does not exist |
+| Code | Class | Retryable | Next step | CLI exit | Meaning |
+|---|---|---|---|---|---|
+| [`budget_exhausted`](#budget_exhausted) | limit | no | `ask_user` | 1 | A spending cap would be exceeded |
+| [`conflict`](#conflict) | conflict | no | `read_again` | 1 | The state changed under the request |
+| [`db_busy`](#db_busy) | transient | yes | `wait` | 75 | The database is temporarily busy |
+| [`db_timeout`](#db_timeout) | transient | yes | `wait` | 75 | The database request timed out |
+| [`edit_ambiguous_match`](#edit_ambiguous_match) | invalid_request | no | `fix_call` | 2 | The text to replace appears more than once |
+| [`edit_invalid`](#edit_invalid) | invalid_request | no | `fix_call` | 2 | The page edit is malformed |
+| [`edit_no_match`](#edit_no_match) | invalid_request | no | `read_again` | 2 | The text to replace is not on the page |
+| [`edit_protected_span`](#edit_protected_span) | invalid_request | no | `fix_call` | 2 | The edit touches a protected part of the page |
+| [`embedding_failed`](#embedding_failed) | transient | yes | `wait` | 75 | The embedding call failed |
+| [`importer_managed`](#importer_managed) | refused | no | `ask_user` | 1 | An importer owns this page |
+| [`insufficient_scope`](#insufficient_scope) | permission | no | `ask_user` | 1 | The credential lacks the required scope |
+| [`invalid_params`](#invalid_params) | invalid_request | no | `fix_call` | 2 | The request's arguments are invalid |
+| [`link_interval_conflict`](#link_interval_conflict) | conflict | no | `read_again` | 1 | The link's dates overlap a recorded value |
+| [`mass_delete_refused`](#mass_delete_refused) | refused | no | `ask_user` | 1 | Too many deletions at once |
+| [`not_found`](#not_found) | not_found | no | `fix_call` | 1 | Nothing by that name is visible to you |
+| [`page_shrink_refused`](#page_shrink_refused) | refused | no | `read_again` | 1 | The new text may be only a part of the page |
+| [`page_too_large`](#page_too_large) | invalid_request | no | `fix_call` | 2 | The page body is over the size limit |
+| [`permission_denied`](#permission_denied) | permission | no | `ask_user` | 1 | This credential may not do that |
+| [`precondition_required`](#precondition_required) | invalid_request | no | `read_again` | 2 | The overwrite must name the version it read |
+| [`rate_limited`](#rate_limited) | limit | yes | `wait` | 75 | Too many requests |
+| [`request_in_progress`](#request_in_progress) | conflict | yes | `wait` | 75 | A call with this request_id is still running |
+| [`requester_scope_required`](#requester_scope_required) | permission | no | `ask_user` | 1 | This brain serves several people and the credential is bound to nobody |
+| [`result_too_large`](#result_too_large) | invalid_request | no | `fix_call` | 2 | The result is over the response size limit |
+| [`root_missing`](#root_missing) | not_found | no | `ask_user` | 1 | The directory does not exist |
+| [`storage_error`](#storage_error) | transient | yes | `wait` | 75 | The storage layer failed |
+| [`tenant_limit_reached`](#tenant_limit_reached) | limit | no | `ask_user` | 1 | This brain has reached one of its limits |
+| [`tenant_suspended`](#tenant_suspended) | refused | no | `ask_user` | 1 | This brain is suspended |
+| [`trust_lowering_refused`](#trust_lowering_refused) | refused | no | `ask_user` | 1 | The write would lower a more trusted page |
+| [`unsupported`](#unsupported) | invalid_request | no | `fix_call` | 2 | This is not supported here |
+| [`version_conflict`](#version_conflict) | conflict | no | `read_again` | 1 | The page changed since you read it |
+| [`version_not_found`](#version_not_found) | not_found | no | `read_again` | 1 | That page version does not exist |
 
 ## Codes
 

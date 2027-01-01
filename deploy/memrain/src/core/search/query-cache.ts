@@ -120,9 +120,12 @@ export function cacheTtlSeconds(env: NodeJS.ProcessEnv = process.env): number {
  * hold one); `14` = pages that name a person only by mail address; `15` = the
  * best such page keeps its place through the rerank; `16` = pages holding only
  * the address stored beside a name the query types; `17` = words, titles and
- * facts matched with their accents off.
+ * facts matched with their accents off;
+ * `18` = folder weights that only settle near ties, no popularity, freshness or
+ * importance boost when only the vector arm found candidates, and questions
+ * matched by their content words, with a vote for pages holding most of them.
  */
-const RANKING_VERSION = "17";
+const RANKING_VERSION = "18";
 
 /**
  * Signature of the ranking inputs that are NOT function arguments, so a change

@@ -67,6 +67,8 @@ beforeAll(async () => {
     hostname: "127.0.0.1",
     fetch(req) {
       const p = new URL(req.url).pathname;
+      if (p === "/blog") return new Response(`<html><head><link rel="alternate" type="application/rss+xml" href="/rss"></head></html>`, { headers: { "content-type": "text/html" } });
+      if (p === "/guest-post") return new Response(`<html><head><title>Guest post</title></head><body><article><p>${"A text of mine elsewhere. ".repeat(20)}</p></article></body></html>`, { headers: { "content-type": "text/html" } });
       if (p.startsWith("/rss")) return new Response(RSS, { headers: { "content-type": "application/rss+xml" } });
       return new Response("<html>not a feed</html>", { headers: { "content-type": "text/html" } });
     },
@@ -104,6 +106,7 @@ async function revision(key: string): Promise<number | null> {
 
 const ROUTES: Array<[string, "GET" | "POST"]> = [
   ["/admin/api/works", "GET"], ["/admin/api/works/test", "POST"], ["/admin/api/works/feeds", "POST"], ["/admin/api/works/sync", "POST"],
+  ["/admin/api/works/list", "GET"], ["/admin/api/works/link", "POST"], ["/admin/api/works/refresh", "POST"],
   ["/admin/api/rerank", "GET"], ["/admin/api/rerank/test", "POST"], ["/admin/api/batch-lane", "GET"],
   ["/admin/api/batch-lane/resend", "POST"],
 ];
@@ -124,7 +127,7 @@ describe("Your publications", () => {
 
   it("tests a feed, adds it masked, applies it at once and removes it", async () => {
     const tested = await (await post("/admin/api/works/test", { url: feedUrl() }))!.json() as Record<string, unknown>;
-    expect(tested).toMatchObject({ ok: true, works: 2 });
+    expect(tested).toMatchObject({ ok: true, works: 2, estimate_usd: expect.any(Number) });
     expect(JSON.stringify(tested)).not.toContain(TOKEN);
 
     // Feeds cost embeddings, so a change asks for a fresh step-up like the Settings page.
@@ -170,6 +173,40 @@ describe("Your publications", () => {
     expect(res.results.length).toBe(1);
     expect(res.catalog).toBe(2);
   });
+
+  // Value: protects=an ordinary address works and the person sees the feed it led to; fails_when=the typed page is stored as the feed.
+  it("finds the feed behind a page, and stores the feed and not the page", async () => {
+    fresh = true;
+    expect(await (await post("/admin/api/works/test", { url: `${base}/blog` }))!.json()).toMatchObject({ ok: true, label: `${base}/rss`, works: 2 });
+    expect((await post("/admin/api/works/feeds", { add: `${base}/blog`, expected_revision: null }))!.status).toBe(200);
+    expect(process.env.MEMRAIN_PUBLISHED_FEEDS).toBe(`${base}/rss`);
+    const again = (await post("/admin/api/works/feeds", { add: `${base}/blog`, expected_revision: await revision("MEMRAIN_PUBLISHED_FEEDS") }))!;
+    expect(again.status).toBe(400);
+  });
+
+  it("lists the works, adds one by its link, and names a page that cannot be added", async () => {
+    const added = await (await post("/admin/api/works/link", { url: `${base}/guest-post?utm_source=x` }))!.json() as { slug: string };
+    expect(added).toMatchObject({ ok: true, status: "added", title: "Guest post" });
+    expect(await (await post("/admin/api/works/link", { url: `${base}/guest-post` }))!.json()).toMatchObject({ status: "exists", slug: added.slug });
+    const found = await (await get("/admin/api/works/list?q=guest"))!.json() as { total: number; next: number | null; works: Array<{ slug: string }> };
+    expect(found).toMatchObject({ total: 1, next: null, works: [{ slug: added.slug, edited: false, excerpt: false }] });
+    expect((await get("/admin/api/works/list?offset=-1"))!.status).toBe(400);
+    const feed = (await post("/admin/api/works/link", { url: `${base}/rss` }))!;
+    expect([feed.status, (await feed.json() as { message: string }).message]).toEqual([400, "That is a feed, not one article. Add it to your feeds instead."]);
+    expect((await post("/admin/api/works/refresh", { slug: "people/nobody" }))!.status).toBe(400);
+  });
+
+  // Value: protects=nothing is spent before the person saw the price; fails_when=asking for all full texts starts the run.
+  it("names the pages and the most they cost before it stores the full texts", async () => {
+    await storage.engine().query(`DELETE FROM pages WHERE type = 'work'`);
+    await storage.engine().query(`INSERT INTO pages (slug, type, title, markdown_body, content_hash, source_id) VALUES ('works/old-0123456789', 'work', 'Old', '- Link: https://blog.example/old', 'x', 'default')`);
+    const asked = await (await post("/admin/api/works/refresh", { all: true }))!.json() as { ok: boolean; pages: number; estimate_usd: number };
+    expect(asked).toMatchObject({ ok: false, pages: 1 });
+    expect(asked.estimate_usd).toBeGreaterThan(0);
+    expect(asked.estimate_usd).toBeLessThan(0.01);
+    expect(await (await post("/admin/api/works/refresh", { all: true, confirm: true }))!.json()).toMatchObject({ results: [] });
+    expect(await (await get("/admin/api/works"))!.json()).toMatchObject({ catalog: 1, excerpts: 1 });
+  });
 });
 
 describe("Search result ranking", () => {
@@ -187,6 +224,13 @@ describe("Search result ranking", () => {
     expect(res.status).toBe(200);
     expect(process.env.MEMRAIN_RERANK).toBe("1");
     expect((await (await get("/admin/api/rerank"))!.json() as { running: string }).running).toBe("haiku");
+  });
+
+  it("says a model sorts when the level in use brings it, without the switch", async () => {
+    setEnv("MEMRAIN_SEARCH_MODE", "balanced");
+    expect((await (await get("/admin/api/rerank"))!.json() as { running: string }).running).toBe("haiku");
+    setEnv("MEMRAIN_RERANK", "0");
+    expect((await (await get("/admin/api/rerank"))!.json() as { running: string }).running).toBe("off");
   });
 
   it("the test names the exact problem, and refuses an unknown choice", async () => {

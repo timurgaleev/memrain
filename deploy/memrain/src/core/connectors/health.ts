@@ -14,6 +14,7 @@
  * a broken brain. The detail names the connector and what to do.
  */
 import type { Engine } from "../engine/interface.ts";
+import { linesFor } from "../doctor-categories.ts";
 import type { OpsCheckResult } from "../doctor-ops.ts";
 import { needsReauth } from "./types.ts";
 import { CONNECTOR_RECIPE_PREFIX, listConnectorStates } from "./watermark.ts";
@@ -39,14 +40,20 @@ const NOTICE_TEXT: Record<OpenNotice["kind"], string> = {
   identity_changed: "the provider names it by another address",
 };
 
+/** One line and the source it is about, if it is known; null is the brain itself. */
+interface HealthLine { source: string | null | undefined; text: string }
+
 /**
  * What the sync engine's open notices tell the owner, one line per account and
  * kind. A reconnect is left to the account's own line.
  */
-function noticeProblems(notices: readonly OpenNotice[]): string[] {
+function noticeProblems(notices: readonly OpenNotice[], accounts: readonly AccountStatus[]): HealthLine[] {
   return notices
     .filter((n) => n.kind !== "needs_reconnect")
-    .map((n) => `connector account ${n.account_id}: ${NOTICE_TEXT[n.kind]} since ${n.created_at} (${n.detail})`);
+    .map((n) => ({
+      source: accounts.find((a) => a.id === n.account_id)?.source_id,
+      text: `connector account ${n.account_id}: ${NOTICE_TEXT[n.kind]} since ${n.created_at} (${n.detail})`,
+    }));
 }
 
 /** Provider, id prefix and source: enough to find the account, no address. */
@@ -85,49 +92,52 @@ function accountLine(a: AccountStatus, stallDays: number, now: number): { text: 
   return { text, problem: !Number.isFinite(lastSuccess) && run !== null };
 }
 
-export async function checkConnectorHealth(engine: Engine, now: number = Date.now()): Promise<OpsCheckResult> {
+export async function checkConnectorHealth(engine: Engine, now: number = Date.now(), reads?: ReadonlySet<string>): Promise<OpsCheckResult> {
   const states = await listConnectorStates(engine);
   const runs = states.filter((s) => s.last_run !== null || s.refused.length > 0);
   const today = new Date(now).toISOString().slice(0, 10);
   const secrets = (await endingSecrets(engine, new Date(now))).map((s) =>
     `${s.provider}: the OAuth app's client secret ${s.ends_on > today ? "ends" : "ended"} on ${s.ends_on}; save a new one on Connected accounts, under Providers`);
-  const notices = [...secrets, ...noticeProblems(await listOpenNotices(engine))];
   const accounts = await listAccountStatus(engine, now);
-  if (runs.length === 0 && notices.length === 0 && accounts.length === 0) {
+  const notices = noticeProblems(await listOpenNotices(engine), accounts);
+  if (runs.length === 0 && secrets.length === 0 && notices.length === 0 && accounts.length === 0) {
     return { ok: true, status: "ok", detail: "no connector account and no connector has run" };
   }
 
   const stallDays = connectorStallDays();
-  const lines = accounts.map((a) => accountLine(a, stallDays, now));
-  const problems: string[] = [...lines.filter((l) => l.problem).map((l) => l.text), ...notices];
+  const lines = accounts.map((a) => ({ source: a.source_id, ...accountLine(a, stallDays, now) }));
+  const found: HealthLine[] = [...lines.filter((l) => l.problem), ...secrets.map((text) => ({ source: null, text })), ...notices];
   for (const s of runs) {
     const name = s.recipe_id.slice(CONNECTOR_RECIPE_PREFIX.length);
+    const source = s.last_run?.source_id;
     if (s.refused.length > 0) {
       const named = s.refused.slice(0, REFUSED_NAMED).map((r) => `${r.slug} (${r.code}: ${r.reason})`);
       const more = s.refused.length > REFUSED_NAMED ? ` and ${s.refused.length - REFUSED_NAMED} more` : "";
-      problems.push(`${name}: ${s.refused.length} item(s) refused, ${named.join("; ")}${more}`);
+      // An app is told how many, not the pages' names.
+      found.push({ source, text: `${name}: ${s.refused.length} item(s) refused${reads === undefined ? `, ${named.join("; ")}${more}` : ""}` });
     }
     const run = s.last_run;
     if (run === null) continue;
     if (needsReauth(run.status)) {
-      problems.push(`${name}: re-auth needed (last run ${run.status}${run.http_status ? ` HTTP ${run.http_status}` : ""} at ${run.at})`);
+      found.push({ source, text: `${name}: re-auth needed (last run ${run.status}${run.http_status ? ` HTTP ${run.http_status}` : ""} at ${run.at})` });
       continue;
     }
     const lastSuccess = run.last_success_at === null ? Number.NaN : Date.parse(run.last_success_at);
     if (!Number.isFinite(lastSuccess)) {
-      problems.push(`${name}: no clean run yet (last run ${run.status} at ${run.at})`);
+      found.push({ source, text: `${name}: no clean run yet (last run ${run.status} at ${run.at})` });
     } else if (now - lastSuccess > stallDays * DAY_MS) {
-      problems.push(`${name}: stalled, last clean run ${run.last_success_at} is over ${stallDays} day(s) old (last run ${run.status})`);
+      found.push({ source, text: `${name}: stalled, last clean run ${run.last_success_at} is over ${stallDays} day(s) old (last run ${run.status})` });
     }
   }
+  const problems = linesFor(found, reads, "problem(s) ");
   if (problems.length === 0) {
     const parts = [
-      ...(accounts.length > 0 ? [`${accounts.length} connector account(s): ${lines.map((l) => l.text).join("; ")}`] : []),
+      ...(accounts.length > 0 ? [`${accounts.length} connector account(s): ${linesFor(lines, reads).join("; ")}`] : []),
       ...(runs.length > 0 ? [`${runs.length} connector(s), all current`] : []),
     ];
     return { ok: true, status: "ok", detail: parts.join("; ") };
   }
   // Problems first, then the accounts that are fine, so an incident still shows every account.
-  const healthy = lines.filter((l) => !l.problem).map((l) => l.text);
+  const healthy = linesFor(lines.filter((l) => !l.problem), reads, "account(s) ");
   return { ok: true, status: "warn", detail: [...problems, ...healthy].join("; ") };
 }

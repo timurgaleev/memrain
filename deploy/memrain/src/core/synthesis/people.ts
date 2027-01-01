@@ -27,6 +27,7 @@
  * Sized for many people: every list is one grouped query with a limit, and a
  * run's work is bounded by its page count and its day cap, not by the brain.
  */
+import { withoutOwnText } from "../own-text.ts";
 import type { Engine } from "../engine/interface.ts";
 import type { Storage } from "../storage.ts";
 import { putPage, VersionConflictError } from "../pages.ts";
@@ -259,7 +260,7 @@ async function evidenceFor(engine: Engine, person: string): Promise<{ name: stri
   );
   return {
     name: rows[0]?.surface ?? person.slice("people/".length),
-    pages: rows.map((r) => ({ slug: r.slug, title: r.title ?? r.slug, body: r.body ?? "" })),
+    pages: rows.map((r) => ({ slug: r.slug, title: r.title ?? r.slug, body: withoutOwnText(r.body ?? "") })),
   };
 }
 

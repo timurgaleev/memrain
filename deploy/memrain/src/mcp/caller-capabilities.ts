@@ -15,14 +15,14 @@ import { OperationError } from "../core/operation-error.ts";
 import { toolRefusal, visibleToolDefs, type OwnerGate, type ToolRefusal } from "./visibility.ts";
 import { OPERATIONS } from "./operations.ts";
 import { nearest } from "../core/did-you-mean.ts";
-import { CORE_TOOLS, packForOp, toolPacksEnabled } from "./packs.ts";
+import { packForOp, toolPacksEnabled } from "./packs.ts";
 
 export const EXPLAIN_MAX = 20;
 
 export interface ToolExplanation {
   tool: string;
   callable: boolean;
-  /** Shown by tools/list now (core, or a loaded pack). */
+  /** Shown by tools/list now: from the start, or loaded as a pack or by name. */
   listed?: boolean;
   pack?: string;
   reason?: string;
@@ -54,7 +54,7 @@ function refusalText(r: ToolRefusal): { reason: string; fix: string } {
  */
 export function explainTools(
   names: unknown,
-  input: Pick<DescribeCallerInput, "authInfo" | "isPublic" | "forbidPublic" | "internalAuthOk" | "ownerGate"> & { loadedPacks: readonly string[] },
+  input: Pick<DescribeCallerInput, "authInfo" | "isPublic" | "forbidPublic" | "internalAuthOk" | "ownerGate"> & { listed: ReadonlySet<string> },
 ): ToolExplanation[] {
   if (!Array.isArray(names) || names.length === 0 || names.length > EXPLAIN_MAX || names.some((n) => typeof n !== "string" || n.length === 0 || n.length > 80)) {
     throw new OperationError("invalid_params", `whoami: \`explain\` takes 1 to ${EXPLAIN_MAX} tool names`, "Pass the tool names you want explained, e.g. [\"page_put\"].");
@@ -74,8 +74,8 @@ export function explainTools(
     const refusal = toolRefusal(tool, ctx, input.forbidPublic);
     if (refusal) return { tool, callable: false, ...refusalText(refusal) };
     const pack = packForOp(tool);
-    const listed = !toolPacksEnabled() || CORE_TOOLS.has(tool) || (pack !== null && input.loadedPacks.includes(pack));
-    return { tool, callable: true, listed, ...(pack ? { pack } : {}), ...(listed ? {} : { fix: `Callable now by name; request_tools {"pack": "${pack}"} adds it to your tools/list.` }) };
+    const listed = !toolPacksEnabled() || input.listed.has(tool);
+    return { tool, callable: true, listed, ...(pack ? { pack } : {}), ...(listed ? {} : { fix: `Callable now by name; request_tools ${pack ? `{"pack": "${pack}"}` : `{"tools": ["${tool}"]}`} adds it to your tools/list.` }) };
   });
 }
 

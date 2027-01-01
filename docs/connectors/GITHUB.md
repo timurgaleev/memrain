@@ -1,8 +1,9 @@
 # How to connect GitHub
 
 Memrain reads the issues and pull requests of the GitHub repositories you
-pick. Each one lands in the brain as a page with its title, state, labels and
-description, and `#123` references become links between pages.
+pick. Each one lands in the brain as a page with its title, state, labels,
+description, comments and reviews, and `#123` references become links between
+pages.
 
 There are two ways in:
 
@@ -86,6 +87,25 @@ answers `304 Not Modified`, which does not count against the token's limit.
 About once a week Memrain also checks the full list for items that moved or
 disappeared.
 
+Comments, reviews and comments on the lines of a pull request stand on the
+item's own page, under **Comments**, **Reviews** and **Review comments**, so
+whoever may read the item reads them and nobody else. They are read when an
+item is new or changes on GitHub; a new comment is such a change. An item that
+was stored before Memrain read comments keeps its page as it is until then. A
+review you have not submitted yet is never read. Of a very long discussion the
+first 1,000 comments are read, and the page says so. When the token may not
+read one of these lists, the page says that too, and the item is stored with
+the rest.
+
+A list that breaks off half way, or that GitHub refuses after Memrain has read
+it before, never takes the place of what the page holds. The page stays as it
+was, and Memrain asks for the item again by itself: after an hour, six hours,
+then once a day, ten times at most, and afresh when the item changes. GitHub
+also says how many comments an item has. When that number is another one than
+when they were read, as after a deleted comment, Memrain reads them again, at
+the latest with the weekly check. A comment somebody only edited is read with
+the item's next change.
+
 Pages are named `github/<account>/<owner>/<repo>/issues/<n>` and
 `…/pulls/<n>`, where `<account>` is a short code for your GitHub login, so
 they never clash with the command-line pages.
@@ -93,9 +113,9 @@ they never clash with the command-line pages.
 Each page has **Open in GitHub**
 ([who sees it](./ENABLE.md#the-link-back-to-the-original)).
 
-Issue and pull request text is written by whoever can open one, so it is
-stored as outside text: the write gate reads it, and credentials in it are
-redacted. Issues and pull requests are not read for facts, so the account has
+Issue and pull request text and comments are written by whoever can open or
+answer one, so they are stored as outside text: the write gate reads them, and
+credentials in them are redacted. Issues and pull requests are not read for facts, so the account has
 no fact extraction to turn on; they stay searchable.
 
 GitHub's list of changes does not name a deleted issue, or one moved to
@@ -104,7 +124,10 @@ another repository. So once a week Memrain lists each repository whole and
 that is no longer in the list. Its page goes only when GitHub says the issue
 was deleted or moved. When GitHub answers only "not found", the page stays:
 that is also what it says when the token lost access. The command-line sync
-does not do this check; delete such a page in Memrain yourself.
+does not do this check; delete such a page in Memrain yourself. A
+command-line sync sends about 300 requests, ends as `partial` when more is
+left, and the next one goes on. An item whose comments fail in three runs no
+longer holds the others up; later runs ask for it by its number.
 
 A repository the token can no longer read (access removed, renamed, deleted)
 is skipped with a note and the other repositories go on. If GitHub refuses
@@ -121,7 +144,9 @@ limits. Memrain:
 - keeps every request of one token at least 750 ms apart, so one token never
   sends more than 4,800 an hour, whatever reads it (sync runs, the picker);
 - makes at most 300 requests per sync run and continues where it stopped on
-  the next run;
+  the next run. An item takes one request for its comments when it has any, and
+  a pull request two more for its reviews, so the first sync of a repository
+  with many pull requests takes more runs;
 - when GitHub says the token must wait (`Retry-After`, or no requests left
   until `x-ratelimit-reset`), holds every caller of that token. A wait of up
   to a minute is waited out; a longer one ends the run, and the next run goes

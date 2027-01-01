@@ -3,6 +3,7 @@ import { andMemberLineage } from "./member-isolation.ts";
 import { factSourceEligibleSql } from "./quarantine.ts";
 import { factRemoteEligibleSql } from "./fact-visibility.ts";
 import { andSourceScope } from "./source-scope.ts";
+import { applySlotEnds } from "./fact-slots.ts";
 
 export interface TypedConflictClaim {
   id: string;
@@ -33,8 +34,8 @@ function sameGroup(a: string, b: string): string {
 }
 
 /** Two claims of one group conflict when their values differ over a shared half-open interval. */
-function conflicting(a: string, b: string): string {
-  return `${sameGroup(a, b)} AND ${a}.claim_value <> ${b}.claim_value
+function conflicting(a: string, b: string, group = sameGroup(a, b)): string {
+  return `${group} AND ${a}.claim_value <> ${b}.claim_value
            AND (${a}.valid_until IS NULL OR ${b}.valid_from < ${a}.valid_until)
            AND (${b}.valid_until IS NULL OR ${a}.valid_from < ${b}.valid_until)`;
 }
@@ -93,6 +94,56 @@ export async function contestedWith(
   return new Map(rows.map((r) => [Number(r.id), r.peers.map(Number)]));
 }
 
+/** A trait of one entity (role, employer, …) with two or more values that hold now, newest first. */
+export interface TraitConflict {
+  trait: string;
+  values: Array<{ value: string; facts: Array<{ id: number; fact: string; source_id: string; source_slug: string | null; from: string }> }>;
+}
+
+const MAX_TRAIT_FACTS = 500;
+const FACTS_PER_VALUE = 5;
+
+/**
+ * The traits of one entity its facts disagree on, over the facts the caller
+ * may see. A value that ended, by its own date or because a later fact says it
+ * changed (fact-slots.ts), is history and not a disagreement.
+ */
+export async function findTraitConflicts(engine: Engine, entitySlug: string, opts: { sourceIds?: string[]; remote?: boolean } = {}): Promise<TraitConflict[]> {
+  const params: unknown[] = [entitySlug];
+  const scope = andSourceScope("f.source_id", opts.sourceIds, params);
+  const { rows } = await engine.query<{
+    id: number; source_id: string; entity_slug: string; valid_until: string | null; slot_dimension: string | null;
+    trait: string; value: string; fact: string; source_slug: string | null; from: string;
+  }>(
+    `SELECT f.id, f.source_id, f.entity_slug, f.valid_until::text AS valid_until, f.slot_dimension, f.fact,
+            COALESCE(f.dimension, f.slot_dimension) AS trait, CASE WHEN f.dimension IS NULL THEN f.slot_value ELSE f.value END AS value,
+            COALESCE(f.source_markdown_slug, f.source_slug) AS source_slug, COALESCE(f.valid_from, f.written_at::date)::text AS "from"
+       FROM entity_facts f
+      WHERE f.entity_slug = $1 AND (f.dimension IS NOT NULL OR f.slot_dimension IS NOT NULL)
+        AND btrim(CASE WHEN f.dimension IS NULL THEN f.slot_value ELSE f.value END) <> ''
+        AND f.forgotten_at IS NULL AND f.superseded_by IS NULL AND NOT f.consolidated AND f.consolidated_into IS NULL
+        AND (f.valid_from IS NULL OR f.valid_from <= CURRENT_DATE)
+        AND (f.valid_until IS NULL OR f.valid_until > CURRENT_DATE) AND (f.dim_status IS NULL OR f.dim_status = 'active')
+        AND ${factSourceEligibleSql("f")}${scope}
+        ${opts.remote ? `AND f.visibility = 'world' AND ${factRemoteEligibleSql("f")}` : ""}${andMemberLineage("fact", "f.id")}
+      ORDER BY COALESCE(f.valid_from, f.written_at::date) DESC, f.id DESC LIMIT ${MAX_TRAIT_FACTS}`,
+    params,
+  );
+  const current = await applySlotEnds(engine, {
+    ...(opts.sourceIds !== undefined ? { sourceIds: opts.sourceIds } : {}), ...(opts.remote ? { visibility: ["world"], excludeDiary: true } : {}),
+  }, rows.map((r) => ({ ...r, id: Number(r.id) })), { activeOnly: true });
+  const traits = new Map<string, Map<string, TraitConflict["values"][number]>>();
+  for (const r of current.rows) {
+    const values = traits.get(r.trait) ?? new Map<string, TraitConflict["values"][number]>();
+    traits.set(r.trait, values);
+    const key = r.value.trim().replace(/\s+/g, " ").toLowerCase();
+    const value = values.get(key) ?? { value: r.value.trim(), facts: [] };
+    values.set(key, value);
+    if (value.facts.length < FACTS_PER_VALUE) value.facts.push({ id: r.id, fact: r.fact, source_id: r.source_id, source_slug: r.source_slug, from: r.from });
+  }
+  return [...traits].filter(([, values]) => values.size > 1).map(([trait, values]) => ({ trait, values: [...values.values()] }));
+}
+
 export async function findTypedConflicts(engine: Engine, opts: {
   sourceIds?: string[];
   remote?: boolean;
@@ -146,4 +197,51 @@ export async function findTypedConflicts(engine: Engine, opts: {
     })),
     truncated: rows.length > limit,
   };
+}
+
+/** What writes a pair below: no prompt and no model. */
+export const TYPED_CONFLICT_WRITER = "claim-values-v1";
+/** Most pairs one run records; the rest wait for the next. */
+const RECORD_CAP = 500;
+/**
+ * Statements of one figure compared with each other, newest first: a figure said thousands of times costs no more. Of those
+ * with one value and one first day only the longest counts. A figure is of one month, so more of them than it has days
+ * hold two values from the same day: nothing that disagrees hides behind the newest.
+ */
+const NEWEST_STATEMENTS = 50;
+
+/**
+ * Records figures that disagree for a person to answer (conflict-review.ts), by the rule of `findTypedConflicts` over
+ * every source, each compared within itself. One figure is asked about once at a time, its two newest values first: the
+ * next pair comes when that one was answered or a side of it was withdrawn. Returns how many were recorded.
+ */
+export async function recordTypedConflicts(engine: Engine): Promise<number> {
+  return (await engine.query(
+    // scope: operator-only the night's own pass; a pair is written to the source both its facts are in
+    `WITH eligible AS MATERIALIZED (
+       ${eligibleClaimsSql("", false)}
+     ), numbered AS MATERIALIZED (
+       SELECT e.*, dense_rank() OVER (ORDER BY ${GROUP_KEY}) AS figure FROM eligible e WHERE e.metric <> ''
+     ), known AS MATERIALIZED (
+       SELECT c.a_ref, LEAST(c.a_ref, c.b_ref) AS one, GREATEST(c.a_ref, c.b_ref) AS other,
+              c.reviewed_at IS NULL AND c.a_ref IN (SELECT id::text FROM eligible) AND c.b_ref IN (SELECT id::text FROM eligible) AS waits
+         FROM synth_contradictions c WHERE c.a_kind = 'fact' AND c.b_kind = 'fact'
+     ), said AS (
+       SELECT DISTINCT ON (figure, claim_value, valid_from) n.* FROM numbered n
+        WHERE figure NOT IN (SELECT w.figure FROM numbered w WHERE w.id::text IN (SELECT a_ref FROM known WHERE waits))
+        ORDER BY figure, claim_value, valid_from, valid_until DESC NULLS FIRST, id DESC
+     ), newest AS MATERIALIZED (
+       SELECT * FROM (SELECT s.*, row_number() OVER (PARTITION BY figure ORDER BY id DESC) AS place FROM said s) r WHERE place <= ${NEWEST_STATEMENTS}
+     ), pairs AS (
+       SELECT DISTINCT ON (a.figure) b.id AS older, b.fact AS older_fact, a.id AS newer, a.fact AS newer_fact, a.source_id
+         FROM newest a JOIN newest b ON b.id < a.id AND ${conflicting("a", "b", "a.figure = b.figure")}
+        WHERE NOT EXISTS (SELECT 1 FROM known k WHERE k.one = LEAST(a.id::text, b.id::text) AND k.other = GREATEST(a.id::text, b.id::text))
+        ORDER BY a.figure, a.id DESC, b.id DESC
+     )
+     INSERT INTO synth_contradictions (pair_key, a_ref, a_kind, a_text, b_ref, b_kind, b_text, severity, axis, confidence, source_id, prompt_version, model_id)
+     SELECT '${TYPED_CONFLICT_WRITER}:' || older || ':' || newer, older::text, 'fact', older_fact, newer::text, 'fact', newer_fact,
+            'medium', 'value', 1, source_id, '${TYPED_CONFLICT_WRITER}', 'none'
+       FROM pairs ORDER BY newer DESC LIMIT ${RECORD_CAP}
+     ON CONFLICT (pair_key) DO NOTHING RETURNING id`,
+  )).rows.length;
 }

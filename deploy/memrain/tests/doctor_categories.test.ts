@@ -34,6 +34,8 @@ describe("doctor categorize", () => {
 
   it("KNOWN_CHECK_NAMES is the union of every category set", () => {
     expect([...KNOWN_CHECK_NAMES].sort()).toEqual([
+      "abandoned-threads",
+      "calibration-freshness",
       "chronicle-projection-health",
       "chunker-version-lag",
       "code-grammars",

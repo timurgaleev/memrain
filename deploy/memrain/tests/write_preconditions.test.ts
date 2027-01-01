@@ -117,6 +117,7 @@ describe("expected_version", () => {
       error: "version_conflict",
       error_class: "conflict",
       retryable: false,
+      next_step: "read_again",
       suggestion: expect.any(String),
       current_version: 2,
       expected_version: 1,
@@ -218,9 +219,9 @@ describe("request_id", () => {
     const engine = storage.engine();
     const query = engine.query.bind(engine);
     let failed = false;
-    // The derived work after the commit (link watermark) throws once.
+    // The derived work after the commit (link watermark) throws, and the full answer is not stored: only the write's own receipt is left.
     engine.query = (async (sql: string, params?: unknown[]) => {
-      if (!failed && sql.includes("links_extracted_at = NOW()")) {
+      if (sql.includes("links_extracted_at = NOW()") || (sql.includes("UPDATE write_requests SET result") && !sql.includes("result IS NULL"))) {
         failed = true;
         throw new Error("derived sync failed");
       }
@@ -234,7 +235,8 @@ describe("request_id", () => {
       engine.query = query;
     }
     expect(failed).toBe(true);
-    expect(first.isError).toBe(true);
+    expect(first.isError).toBeUndefined();
+    expect(payload(first).unfinished).toContain("is saved");
     expect((await getPage(storage, "notes/log"))!.markdown_body).toBe("start\nline one");
 
     const retry = payload(await call("page_append", args));

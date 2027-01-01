@@ -151,15 +151,15 @@ describe("runDeepSynthPhase", () => {
     expect(r.budgetExhausted).toBe(false);
   });
 
-  it("saves each synthesis as its standing page and rewrites it on the next run", async () => {
-    const run = () => runDeepSynthPhase(storage, {
+  it("saves each synthesis as its standing page and rewrites it when its evidence changed", async () => {
+    const run = (plan: string) => runDeepSynthPhase(storage, {
       questions: ["what is the plan?"],
       sonnetFn: fakeSonnet(okResponse),
-      pagesFn: fakePages([{ sourcePath: "notes/plan.md", content: "the plan is to migrate" }]),
+      pagesFn: fakePages([{ sourcePath: "notes/plan.md", content: plan }]),
       persistSourceId: "default",
     });
-    expect((await run()).saved).toEqual(["synthesis/what-is-the-plan"]);
-    expect((await run()).saved).toEqual(["synthesis/what-is-the-plan"]);
+    expect((await run("the plan is to migrate")).saved).toEqual(["synthesis/what-is-the-plan"]);
+    expect((await run("the plan is to migrate in May")).saved).toEqual(["synthesis/what-is-the-plan"]);
     const rows = await engine.query<{ slug: string; versions: number }>(
       `SELECT p.slug, (SELECT count(*)::int FROM page_versions v WHERE v.slug = p.slug) AS versions
          FROM pages p WHERE p.slug LIKE 'synthesis/%' AND p.deleted_at IS NULL`,
@@ -190,6 +190,18 @@ describe("runDeepSynthPhase", () => {
     expect(r.syntheses).toHaveLength(1);
     expect(r.syntheses[0]!.question).toBe("High salience concept");
     expect(seen[0]).toContain("High salience concept");
+  });
+
+  it("spends nothing, and does not search either, when its limit is 0", async () => {
+    process.env.MEMRAIN_DEEP_SYNTH_BUDGET_USD = "0";
+    try {
+      let asked = 0;
+      const r = await runDeepSynthPhase(storage, { questions: ["Q?"], sonnetFn: async () => { asked++; throw new Error("no"); }, pagesFn: async () => { asked++; return []; } });
+      expect(asked).toBe(0);
+      expect(r).toMatchObject({ spentUsd: 0, budgetExhausted: true });
+    } finally {
+      delete process.env.MEMRAIN_DEEP_SYNTH_BUDGET_USD;
+    }
   });
 
   it("skips before spending when the budget can't fit one question (pre-flight)", async () => {

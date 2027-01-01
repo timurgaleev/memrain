@@ -24,7 +24,7 @@ import { scopeIfNone } from "./collections.ts";
 export const REQUESTER_SCOPE_EXEMPT: ReadonlySet<string> = new Set(["whoami", "get_brain_identity"]);
 
 /** Write-scoped operations that still read the brain (a dry run returns the row), so they stay covered. */
-export const READING_WRITES: ReadonlySet<string> = new Set(["think", "takes_update", "takes_resolve"]);
+export const READING_WRITES: ReadonlySet<string> = new Set(["think", "takes_update", "takes_supersede", "takes_resolve"]);
 
 export function requiresRequesterScope(op: { name: string; scope?: string } | undefined, name: string): boolean {
   if (REQUESTER_SCOPE_EXEMPT.has(name)) return false;

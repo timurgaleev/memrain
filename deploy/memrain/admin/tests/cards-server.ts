@@ -28,11 +28,18 @@ export async function cardsRoute(request: Request): Promise<Response | null> {
       case "/admin/api/works/test":
         return Response.json(String(body.url).includes("nofeed")
           ? { ok: false, error: "It could not be read as a feed: not an RSS or Atom feed." }
-          : { ok: true, label: "https://news.example.org/rss", title: "Field notes", works: 12 });
+          : { ok: true, label: "https://news.example.org/rss", title: "Field notes", works: 12, estimate_usd: 0.0004 });
       case "/admin/api/works/feeds":
         if ("add" in body) cards.feeds.push({ index: cards.feeds.length, label: "https://news.example.org/rss", kind: "feed" });
         else cards.feeds = cards.feeds.filter((f) => f.index !== body.remove).map((f, i) => ({ ...f, index: i }));
         return Response.json({ ok: true, applied: "live", feeds: cards.feeds });
+      case "/admin/api/works/link":
+        return String(body.url).includes("gone")
+          ? Response.json({ error: "invalid", message: "The address answered HTTP 404." }, { status: 400 })
+          : Response.json({ ok: true, status: "added", slug: "works/guest-post-0000000001", title: "Guest post" });
+      case "/admin/api/works/refresh":
+        if (body.all !== true) return Response.json({ ok: true, status: "updated", slug: body.slug, title: "An edited post" });
+        return Response.json(body.confirm === true ? { ok: true, results: [], catalog: 12 } : { ok: false, pages: 3, estimate_usd: 0.0015 });
       case "/admin/api/works/sync":
         return Response.json({ ok: true, catalog: 14, results: cards.feeds.map((f) => ({ feed: f.label, ok: true, works: 7, written: 2, unchanged: 5, kept: 0 })) });
       case "/admin/api/batch-lane/resend":
@@ -45,10 +52,25 @@ export async function cardsRoute(request: Request): Promise<Response | null> {
         return Response.json({ ok: true });
     }
   }
+  if (path === "/admin/api/works/list") {
+    const query = new URL(request.url).searchParams;
+    const row = (n: number, more: object = {}) => ({
+      slug: `works/post-${n}`, title: `Post ${n}`, published: "2026-10-04", kind: "Article", link: `https://blog.example.com/post-${n}`,
+      feed: "Example blog", excerpt: false, edited: false, same_as: [], ...more,
+    });
+    const all = [
+      row(1, { title: "An edited post", edited: true }),
+      row(2, { title: "An older post", excerpt: true }),
+      row(3, { same_as: [{ slug: "works/post-4", title: "Post 4" }] }),
+      ...Array.from({ length: 57 }, (_, i) => row(i + 4)),
+    ].filter((w) => w.title.toLowerCase().includes((query.get("q") ?? "").toLowerCase()) && (query.get("repeated") !== "1" || w.same_as.length > 0));
+    const offset = Number(query.get("offset") ?? 0);
+    return Response.json({ total: all.length, repeated: 1, works: all.slice(offset, offset + 50), next: offset + 50 < all.length ? offset + 50 : null });
+  }
   if (path === "/admin/api/works") {
     return Response.json({
       setting: row({ key: "MEMRAIN_PUBLISHED_FEEDS", label: "Published feeds", origin: "db", dbRevision: 4, masked: true, value: cards.feeds.map((f) => f.label).join(" "), dbValue: cards.feeds.map((f) => f.label).join(" ") }),
-      database: "ok", feeds: cards.feeds, max: 20, catalog: 12, last_run: { at: "2026-11-09T06:17:00Z", outcome: "ok" }, scheduler: true,
+      database: "ok", feeds: cards.feeds, max: 20, catalog: 12, excerpts: 3, last_run: { at: "2026-11-09T06:17:00Z", outcome: "ok" }, scheduler: true,
     });
   }
   if (path === "/admin/api/rerank") {

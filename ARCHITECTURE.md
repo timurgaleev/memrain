@@ -78,7 +78,7 @@ ingress configured before the rename to Memrain keeps working.
 | `core/facts*` | Facts about entities: on-write and on-demand extraction (paid, default off), reconcile, supersession and contested values; `add_fact` / `forget_fact` write them. |
 | `core/synthesis/*` + `core/llm/*` | Opt-in synthesis: atoms, concepts, takes and their grading, reflections, patterns, contradiction probes, deep synthesis and `think`. Each phase runs only when its switch is on and under its own budget. |
 | `core/chronicle*` + `core/timeline*` | Timelines and the chronicle: day, since and last-seen views built from dated events. |
-| `core/code-graph.ts` + `core/code-*.ts` + `core/chunkers/code.ts` | The code index: definitions, callers, callees, references, flow and blast radius for TypeScript, Python and Go. |
+| `core/code-graph.ts` + `core/code-*.ts` + `core/chunkers/code.ts` | The code index: definitions, callers, callees, references, flow and blast radius for TypeScript, JavaScript, Python and Go. |
 | `core/connectors/*` | Connectors: provider adapters (Google, Microsoft Graph, Slack, Fireflies, GitHub), the token vault, the sync engine, retention and meeting-credential redaction. See [Connectors](#connectors). |
 | `core/file-extract*` | Text out of PDF, Office, OpenDocument, Outlook and RTF files, in a bounded child process. |
 | `core/cycle/*` + `core/daemons/*` + `core/jobs/*` | The maintenance cycle, the daemon scheduler and the jobs worker. See [Background work](#background-work). |

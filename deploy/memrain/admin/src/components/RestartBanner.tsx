@@ -5,6 +5,7 @@ import { ApiError } from "../lib/passkey-fetch.ts";
 import { CeremonyError, failureCode, withReauth } from "../lib/passkey-ceremony.ts";
 import { passkeyErrorCopy } from "../lib/passkey.ts";
 import {
+  isNewProcess,
   observeHealth,
   restartBlock,
   restartErrorText,
@@ -27,7 +28,7 @@ export function RestartButton({ report, variant = "primary" }: { report: Setting
   const [confirming, setConfirming] = useState(false);
   const [restarting, setRestarting] = useState(false);
 
-  if (restarting) return <RestartScreen />;
+  if (restarting) return <RestartScreen startedAt={report.process.started_at} />;
   return (
     <div className="restart-banner-action">
       <button type="button" className={`btn btn-${variant}`} disabled={block !== null} onClick={() => setConfirming(true)}>
@@ -69,7 +70,7 @@ export function RestartBanner({ report }: { report: SettingsReport }) {
             </strong>{" "}
             {pending.slice(0, 5).map((s) => plainLabel(s.label)).join(", ")}
             {pending.length > 5 ? ` and ${pending.length - 5} more` : ""}. Memrain keeps running on the old values until it
-            restarts. Requests in progress finish first; you will sign in again.
+            restarts. Requests in progress finish first.
           </p>
           <RestartButton report={report} />
         </div>
@@ -114,7 +115,7 @@ function RestartDialog({ pending, onClose, onStarted }: { pending: string[]; onC
       )}
       <ul className="restart-dialog-effects">
         <li>Requests in progress, including calls from connected AI apps, finish first. New ones are turned away until Memrain is back.</li>
-        <li><strong>You are signed out on every device.</strong> Sign in again with your passkey once it is back.</li>
+        <li><strong>You stay signed in.</strong> Before a sensitive change Memrain asks for your passkey again.</li>
         <li>Memrain is unavailable while it starts. Background work picks up where it stopped.</li>
       </ul>
       {error && <p className="error-text restart-dialog-error" role="alert">{error}</p>}
@@ -145,23 +146,19 @@ async function healthOk(): Promise<boolean> {
   }
 }
 
-// While the old process still answers, this session still works; a 401 means a new process answered.
-async function sessionGone(): Promise<boolean> {
+async function newProcessAnswers(startedAt: string): Promise<boolean> {
   try {
-    return (await fetch("/admin/api/system", { cache: "no-store", credentials: "same-origin" })).status === 401;
+    const r = await fetch("/admin/api/system", { cache: "no-store", credentials: "same-origin" });
+    return isNewProcess(r.status, r.ok ? await r.json() : null, startedAt);
   } catch {
     return false;
   }
 }
 
-function goToSignIn() {
-  window.location.hash = "#login";
-  window.location.reload();
-}
 
 // Full screen while Memrain restarts: polls /health until it has gone down,
-// come back and stayed up for 5 s, then sends the operator to sign in.
-function RestartScreen() {
+// come back and stayed up for 5 s, then loads the page again.
+function RestartScreen({ startedAt }: { startedAt: string }) {
   const [watch, setWatch] = useState<RestartWatch>(() => startRestartWatch(Date.now()));
   const watchRef = useRef(watch);
   watchRef.current = watch;
@@ -171,18 +168,18 @@ function RestartScreen() {
 
   useEffect(() => {
     if (watch.phase === "back") {
-      const t = setTimeout(goToSignIn, 600);
+      const t = setTimeout(() => window.location.reload(), 600);
       return () => clearTimeout(t);
     }
     if (watch.phase === "stuck") return;
     let live = true;
     const t = setTimeout(async () => {
       const ok = await healthOk();
-      const newProcess = ok && !watchRef.current.downSeen ? await sessionGone() : false;
+      const newProcess = ok && !watchRef.current.downSeen ? await newProcessAnswers(startedAt) : false;
       if (live) setWatch(observeHealth(watchRef.current, ok, Date.now(), { newProcess }));
     }, RESTART_POLL_MS);
     return () => { live = false; clearTimeout(t); };
-  }, [watch]);
+  }, [watch, startedAt]);
 
   const at = STEPS.findIndex((s) => s.phase === watch.phase);
   const stuck = watch.phase === "stuck";
@@ -200,7 +197,7 @@ function RestartScreen() {
               running, and <code>docker compose logs memrain</code> why not.
             </p>
             <div className="dialog-actions restart-actions">
-              <button type="button" className="btn btn-secondary" onClick={goToSignIn}>Go to sign-in</button>
+              <button type="button" className="btn btn-secondary" onClick={() => window.location.reload()}>Load the page again</button>
               <button type="button" className="btn btn-primary" onClick={() => setWatch(startRestartWatch(Date.now(), watch))}>
                 Keep waiting
               </button>
@@ -221,7 +218,7 @@ function RestartScreen() {
               })}
             </ol>
             <p className="restart-copy muted">
-              {watch.phase === "back" ? "Taking you to sign in." : "You will be asked to sign in again when it is back."}
+              {watch.phase === "back" ? "Loading the page again." : "This page loads again when it is back."}
             </p>
           </>
         )}

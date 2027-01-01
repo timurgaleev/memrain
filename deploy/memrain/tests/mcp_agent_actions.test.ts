@@ -37,8 +37,8 @@ beforeAll(async () => {
   storage = new Storage({ dbPath: join(tmp, "db") });
   await storage.init();
   await storage.engine().query(`INSERT INTO members (id) VALUES ('ann'), ('bob')`);
-  await addRule(storage.engine(), { verb: "send", decision: "allow", merchant: null, recipient: "self", currency: null, max_amount: null, budget_window: null, budget_amount: null, enforce: false, member_id: null }, "test");
-  await addRule(storage.engine(), { verb: "spend", decision: "allow", merchant: null, recipient: null, currency: "USD", max_amount: 20, budget_window: null, budget_amount: null, enforce: false, member_id: "ann" }, "test");
+  await addRule(storage.engine(), { verb: "send", decision: "allow", merchant: null, recipient: "self", currency: null, max_amount: null, budget_window: null, budget_amount: null, enforce: false, member_id: null, approval: "none" }, "test");
+  await addRule(storage.engine(), { verb: "spend", decision: "allow", merchant: null, recipient: null, currency: "USD", max_amount: 20, budget_window: null, budget_amount: null, enforce: false, member_id: "ann", approval: "none" }, "test");
 });
 
 afterAll(async () => {
@@ -78,6 +78,58 @@ describe("MCP agent actions", () => {
     );
     const r = await call("log_action", { verb: "send", summary: "sent the receipt", minutes_saved: 5, evidence: ["receipts/open", "receipts/held"] }, ann);
     expect(r.body.evidence).toEqual([{ ref: "receipts/open", readable: true }, { ref: "receipts/held", readable: false }]);
+  });
+
+  it("tells how much of a budget is used and left before anything is held", async () => {
+    const e = storage.engine();
+    const { id } = await addRule(e, { verb: "book", decision: "allow", merchant: null, recipient: null, currency: "EUR", max_amount: null, budget_window: "month", budget_amount: 100, enforce: false, member_id: "ann", approval: "none" }, "test");
+    await call("log_action", { verb: "book", summary: "a room", spent: 60, currency: "EUR", estimated: true }, ann);
+    await call("policy_reserve", { verb: "book", amount: 10, currency: "EUR", summary: "a table" }, ann);
+    const check = async (amount?: number) => (await call("policy_check", { verb: "book", ...(amount === undefined ? {} : { amount, currency: "EUR" }) }, ann)).body;
+    expect((await check()).budgets).toEqual([{ rule_id: id, window: "month", amount: 100, currency: "EUR", enforce: false, used: 60, held: 10, left: 30 }]);
+    expect([(await check(30)).decision, (await check(31)).decision, (await check(31)).requires_approval]).toEqual(["allow", "ask", true]);
+    await e.query("UPDATE agent_policy_rules SET retired_at = now() WHERE id = $1", [id]);
+  });
+
+  it("knows an action that disputes, returns, uses or reminds", async () => {
+    for (const verb of ["dispute", "return", "use", "remind"]) expect((await call("policy_check", { verb }, ann)).body.verb).toBe(verb);
+  });
+
+  it("has no way for an agent to write or loosen a rule", async () => {
+    const before = (await storage.engine().query("SELECT * FROM agent_policy_rules ORDER BY id")).rows;
+    for (const args of [{ verb: "spend", decision: "allow", approval: "none" }, { action: "add", verb: "spend", decision: "allow" }, { action: "retire", id: 1 }]) await call("policy_check", args, bob);
+    await call("policy_reserve", { verb: "spend", amount: 500, currency: "USD", summary: "big", approval: "none", approved_by_owner: true }, ann);
+    await call("log_action", { verb: "spend", summary: "big", approved_by_owner: true, approval_by: "owner" }, ann);
+    expect((await storage.engine().query("SELECT * FROM agent_policy_rules ORDER BY id")).rows).toEqual(before);
+    expect((await storage.engine().query<{ n: number }>("SELECT count(*)::int AS n FROM agent_actions WHERE approval_by = 'owner'")).rows[0]!.n).toBe(0);
+  });
+
+  it("refuses a request id the store cannot keep, before anything is held", async () => {
+    for (const request_id of ["short", "x".repeat(101)]) {
+      const r = await call("policy_reserve", { verb: "spend", amount: 1, currency: "USD", summary: "ink", request_id }, ann);
+      expect([r.r.isError, r.body.error]).toEqual([true, "invalid_params"]);
+    }
+  });
+
+  it("gives an agent no way to confirm its own minutes", async () => {
+    for (const claim of [{ minutes_confirmed: true }, { claim_basis: "confirmed" }]) {
+      expect((await call("log_action", { verb: "send", summary: "mail", minutes_saved: 7, ...claim }, ann)).body.error).toBe("invalid_params");
+    }
+    const r = await call("log_action", { verb: "send", summary: "mail", minutes_saved: 7 }, ann);
+    await call("ledger", { action_id: r.body.action_id, confirm: true, minutes: 7 }, ann);
+    const row = (await storage.engine().query<{ claim_basis: string; minutes_confirmed: boolean }>("SELECT claim_basis, minutes_confirmed FROM agent_actions WHERE action_id = $1", [r.body.action_id])).rows[0];
+    expect(row).toEqual({ claim_basis: "estimated", minutes_confirmed: false });
+  });
+
+  it("reads by counterparty and pages with before; a member never reaches another's actions through either", async () => {
+    for (const n of [1, 2, 3]) await call("log_action", { verb: "book", summary: `table ${n}`, counterparty: "Bistro" }, ann);
+    const first = (await call("ledger", { entries: true, counterparty: "bistro", limit: 2 }, ann)).body;
+    expect([first.entries.map((x: any) => x.summary), typeof first.next_before]).toEqual([["table 3", "table 2"], "string"]);
+    const second = (await call("ledger", { entries: true, counterparty: "bistro", limit: 2, before: first.next_before }, ann)).body;
+    expect([second.entries.map((x: any) => x.summary), second.next_before]).toEqual([["table 1"], undefined]);
+    expect((await call("ledger", { counterparty: "bistro" }, ann)).body.actions).toBe(3);
+    expect((await call("ledger", { counterparty: "bistro" }, bob)).body.by_counterparty).toEqual([]);
+    expect((await call("ledger", { entries: true, before: first.next_before }, bob)).r.isError).toBe(true);
   });
 
   it("is off the public ingress", () => {

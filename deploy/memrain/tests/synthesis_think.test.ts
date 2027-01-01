@@ -341,7 +341,7 @@ describe("gaps render once on every surface", () => {
     expect(body).toContain("- missing revenue data");
   });
 
-  it("writes an auto-think draft with the Gaps section exactly once", async () => {
+  it("writes a saved question's answer with the Gaps section exactly once", async () => {
     const r = await autoThinkPhase(storage, {
       sonnetFn: fakeSonnet(gapsInProseResponse),
       pagesFn: fakePages(planPage),
@@ -349,8 +349,8 @@ describe("gaps render once on every surface", () => {
       questions: ["what changed"],
       cooldownHours: 0,
     });
-    expect(r.draftsWritten).toBe(1);
-    const page = await getPage(storage, "drafts/think/what-changed");
+    expect(r.answersWritten).toBe(1);
+    const page = await getPage(storage, "synthesis/what-changed");
     expect(page).not.toBeNull();
     expect(countGapsHeadings(page!.markdown_body)).toBe(1);
     expect(page!.markdown_body).toContain("- missing revenue data");
@@ -480,6 +480,19 @@ describe("runThink", () => {
     expect(r.budgetExhausted).toBe(true);
     expect(r.spentUsd).toBe(0);
     expect(r.synthesis).toBeNull();
+  });
+
+  it("asks nothing when MEMRAIN_THINK_BUDGET_USD is 0", async () => {
+    const was = process.env.MEMRAIN_THINK_BUDGET_USD;
+    process.env.MEMRAIN_THINK_BUDGET_USD = "0";
+    let calls = 0;
+    const spy: SonnetFn = async () => { calls += 1; return { text: okResponse, modelId: "eu.anthropic.claude-sonnet-4-6", usage: { inputTokens: 1, outputTokens: 1 } }; };
+    try {
+      expect(await runThink(storage, { fenceOwnerOnly: false, question: "what is the plan?", sonnetFn: spy, pagesFn: fakePages() })).toMatchObject({ budgetExhausted: true, spentUsd: 0 });
+      expect(calls).toBe(0);
+    } finally {
+      if (was === undefined) delete process.env.MEMRAIN_THINK_BUDGET_USD; else process.env.MEMRAIN_THINK_BUDGET_USD = was;
+    }
   });
 
   it("reports null synthesis on unparseable model output (a real spend is kept)", async () => {

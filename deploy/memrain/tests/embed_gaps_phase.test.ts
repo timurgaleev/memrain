@@ -217,8 +217,8 @@ describe("embed-gaps phase", () => {
   it("runs in the default cycle, outside quiet hours only", () => {
     expect(ALL_PHASES.indexOf("embed-gaps")).toBe(ALL_PHASES.indexOf("embed-stale") + 1);
     const none = new Set<string>();
-    expect(selectTickPhases({ inQuiet: false, synthEnabled: false, skipPhases: none })).toContain("embed-gaps");
-    expect(selectTickPhases({ inQuiet: true, synthEnabled: false, skipPhases: none })).not.toContain("embed-gaps");
+    expect(selectTickPhases({ inQuiet: false, synthPhases: [], skipPhases: none })).toContain("embed-gaps");
+    expect(selectTickPhases({ inQuiet: true, synthPhases: [], skipPhases: none })).not.toContain("embed-gaps");
   });
 
   it("runs its paid calls under the phase spend tag", async () => {

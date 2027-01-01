@@ -8,7 +8,7 @@ import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import { revertMigration, runMigrations } from "../src/core/migrate.ts";
 import { putPage } from "../src/core/pages.ts";
-import { migrationIdsFrom, revertLaterThan } from "./helpers/migrations.ts";
+import { addPageKinds, migrationIdsFrom, revertLaterThan } from "./helpers/migrations.ts";
 
 setDefaultTimeout(60_000);
 
@@ -16,7 +16,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
   it("adds empty marks to the versions there are, and goes back without touching them", async () => {
     const db = await open();
     const e = db.storage.engine();
-    const back = async () => { await revertLaterThan(e, 284); await revertMigration(e, 284); };
+    const back = async () => { await revertLaterThan(e, 284); await revertMigration(e, 284); await addPageKinds(e); };
     const versions = async () => (await e.query(`SELECT version_n, body_snapshot FROM page_versions ORDER BY version_n`)).rows;
     try {
       await back();

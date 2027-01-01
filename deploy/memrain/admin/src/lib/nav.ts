@@ -34,6 +34,7 @@ const EXPERTS = "For experts";
 export const NAV: readonly NavItem[] = [
   one(MINE, "overview", "Home", ["setup"]),
   one(MINE, "promises", "Promises"),
+  one(MINE, "predictions", "Predictions"),
   one(MINE, "ask", "Ask"),
   {
     group: MINE,
@@ -49,7 +50,7 @@ export const NAV: readonly NavItem[] = [
   one(MINE, "approvals", "To review", ["digest"]),
   one(MINE, "me", "My settings"),
   one(SERVER, "connections", "Connected accounts"),
-  one(SERVER, "agents", "Apps"),
+  { group: SERVER, label: "Apps", tabs: [{ name: "agents", label: "Apps" }, { name: "agent-rules", label: "What apps may do" }] },
   {
     group: SERVER,
     label: "Who can read what",
@@ -71,7 +72,6 @@ export const NAV: readonly NavItem[] = [
       { name: "settings", label: "All settings", group: SET_UP },
       { name: "security", label: "Security", group: SET_UP },
       { name: "log", label: "Calls by apps", group: EXPERTS },
-      { name: "calibration", label: "Calibration", group: EXPERTS },
       { name: "labelling", label: "Labelling", group: EXPERTS },
       { name: "office", label: "Office", group: EXPERTS },
     ],

@@ -3,20 +3,20 @@
 
 export type RouteName =
   | "login" | "overview" | "ask" | "office" | "search" | "pages" | "page" | "entity" | "graph"
-  | "meetings" | "timeline" | "spend" | "agents" | "log" | "jobs" | "calibration" | "glossary" | "setup"
+  | "meetings" | "timeline" | "spend" | "agents" | "log" | "jobs" | "predictions" | "glossary" | "setup"
   | "enroll" | "security" | "notifications" | "connections" | "autonomy" | "approvals" | "labelling"
   | "access" | "collections" | "features" | "settings" | "activity" | "digest" | "me"
-  | "services" | "promises";
+  | "services" | "promises" | "agent-rules";
 
 /** `quote` is a passage a page link asks the page view to highlight (`#page/<slug>?q=<quote>`). */
 export interface Route { name: RouteName; param: string | null; quote?: string }
 
 export const ROUTE_NAMES: ReadonlySet<RouteName> = new Set<RouteName>([
   "login", "overview", "ask", "office", "search", "pages", "page", "entity", "graph",
-  "meetings", "timeline", "spend", "agents", "log", "jobs", "calibration", "glossary", "setup",
+  "meetings", "timeline", "spend", "agents", "log", "jobs", "predictions", "glossary", "setup",
   "enroll", "security", "notifications", "connections", "autonomy", "approvals", "labelling",
   "access", "collections", "features", "settings", "activity", "digest", "me",
-  "services", "promises",
+  "services", "promises", "agent-rules",
 ]);
 
 const NAMES: ReadonlySet<string> = ROUTE_NAMES;
@@ -24,7 +24,7 @@ const NAMES: ReadonlySet<string> = ROUTE_NAMES;
 // The sidebar items' own names, now and before, each landing on the item's first tab (lib/nav.ts).
 const ALIASES: Readonly<Record<string, RouteName>> = {
   home: "overview", dashboard: "overview", library: "search", sources: "connections", accounts: "connections", apps: "agents",
-  people: "access", sharing: "access", problems: "notifications", tasks: "autonomy", system: "activity", status: "activity", help: "setup",
+  people: "access", sharing: "access", problems: "notifications", tasks: "autonomy", system: "activity", status: "activity", help: "setup", calibration: "predictions",
 };
 
 /** Whether `head`, the part of an address before the first "/", names a page of the panel, now or before. */

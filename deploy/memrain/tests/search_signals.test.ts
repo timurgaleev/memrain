@@ -95,6 +95,17 @@ describe("exclusions in hybrid search", () => {
     expect(out["missing_term_pages"]).toEqual({ quokkafax: 0 });
   });
 
+  // Value: protects=an agent is never told to buy a paid step to answer a "which of them" question;
+  // fails_when=the hint for a set-shaped question names query expansion.
+  it("a set-shaped question is pointed at more rows, never at a paid step", async () => {
+    const ask = async (args: Record<string, unknown>) => payload(await dispatchTool(fx.storage,
+      { name: "search", arguments: { q: "what are the different rollout plans on the calendar", ...args } }, { embedQuery: deterministicEmbedQuery }));
+    const hint = (await ask({}))["hint"] as { with?: Record<string, unknown>; why: string };
+    expect(hint.with).toEqual({ k: 50 });
+    expect(JSON.stringify(hint)).not.toMatch(/expan/i);
+    expect(((await ask({ k: 50 }))["hint"] as { with: unknown }).with).toEqual({ k: 50, offset: 50 });
+  });
+
   it("query refine counts its exclusions against the same limit", async () => {
     const refine = `calendar ${Array.from({ length: 17 }, (_, i) => `-w${i}a`).join(" ")}`;
     const r = await dispatchTool(fx.storage, { name: "query", arguments: { q: "rollout", refine } }, { embedQuery: deterministicEmbedQuery });

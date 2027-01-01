@@ -3,12 +3,17 @@
  * was made, so a stale opinion doesn't quietly keep its weight after the source
  * it rested on changed.
  *
- * Detection (deterministic, no LLM): a take is a drift candidate when its source
- * document has been re-ingested (documents.updated_at) AFTER the take was
- * generated. Only soft-band takes (weight 0.3..0.85) are considered — hard facts
- * (>0.85) don't drift and very-low hunches (<0.3) aren't actionable yet. Rejected
- * takes are skipped. Every candidate is tenant-scoped through the take's source
- * document's source_id.
+ * Detection (deterministic, no LLM): a take in use and without a result is a
+ * candidate when something new stands against it. For one drawn from a document
+ * that is the document re-ingested (documents.updated_at) AFTER the take was
+ * generated; for one written on a page, what the page's timeline says happened
+ * since. Only soft-band takes (weight 0.3..0.85) are considered — hard facts
+ * (>0.85) don't drift and very-low hunches (<0.3) aren't actionable yet. Every
+ * candidate is scoped to its owning source (takes-owner.ts).
+ *
+ * Each take is asked about once for the same claim, evidence and model: what the
+ * judge answered is remembered in synth_failures (phase `drift`), so the next
+ * run goes on with the takes behind it. One the answer left out waits its backoff.
  *
  * Judge (ONE Sonnet call — a single-LLM judge):
  * the current source text for each candidate is gathered and a single batched
@@ -37,10 +42,11 @@ import { BudgetTracker, BudgetExhausted } from "../budget.ts";
 import { slugInSource } from "./over-sources.ts";
 import { callWithTruncationRetry } from "../llm/truncation.ts";
 import { parseModelJson } from "../llm/json-output.ts";
-import { quarantineFilterFragment } from "../quarantine.ts";
-import { modelReadableDocSql } from "../model-read-opt-out.ts";
+import { takeSourceOptOutSql } from "../model-read-opt-out.ts";
 import { recordDerivationOrigins } from "../owner-only.ts";
 import { phaseFenceCheck } from "../cycle/phase-context.ts";
+import { recordSynthFailure, recordSynthSkip } from "./synth-failures.ts";
+import { countedTakeSql, takeOwnerFilterSql, takeUnansweredSql } from "./takes-owner.ts";
 
 export interface DriftPhaseResult {
   ran: boolean;
@@ -95,7 +101,12 @@ async function lastDriftReportAt(
   return Number.isFinite(t) ? t : null;
 }
 
-const SLUG_SEG = /^[a-z0-9][a-z0-9-]*$/;
+/** The newest timeline entries of a page that one check reads. */
+const PAGE_EVENTS = 12;
+/** How much of the evidence the judge is shown. A change further down is not seen, so it is not asked about either. */
+const EVIDENCE_CHARS = 1_200;
+/** More than enough pieces of a document for that much text. */
+const EVIDENCE_CHUNKS = 40;
 
 function driftEnabled(): boolean {
   const v = (process.env.MEMRAIN_DRIFT ?? "").trim().toLowerCase();
@@ -110,9 +121,10 @@ export function defaultBudget(): number {
 }
 
 function resolveIntConfig(v: number | undefined, envKey: string, def: number): number {
-  if (typeof v === "number" && v > 0) return Math.floor(v);
+  // An explicit 0 means none, not the default.
+  if (typeof v === "number" && v >= 0) return Math.floor(v);
   const n = Number.parseInt((process.env[envKey] ?? "").trim(), 10);
-  return Number.isFinite(n) && n > 0 ? n : def;
+  return Number.isFinite(n) && n >= 0 ? n : def;
 }
 
 function estimateUsage(chars: number, maxOutputTokens: number): SonnetUsage {
@@ -121,21 +133,26 @@ function estimateUsage(chars: number, maxOutputTokens: number): SonnetUsage {
 
 interface DriftCandidate {
   takeId: number;
+  /** The claim and the evidence this run read: the same pair is not asked about twice. */
+  signature: string;
   takeKey: string;
   claim: string;
   weight: number;
   sourceRef: string;
   sourcePath: string;
   evidence: string;
+  /** The timeline entries the evidence quotes, for a take on a page. */
+  eventIds: number[];
 }
 
 async function gatherCandidates(
   engine: Engine,
   sourceId: string,
+  model: string,
   limit: number,
 ): Promise<DriftCandidate[]> {
-  // Takes whose source document changed after the take was generated. The
-  // current source text is stitched from the document's chunks (bounded).
+  const params: unknown[] = [];
+  const owned = takeOwnerFilterSql("t", params, { sourceIds: [sourceId] });
   const { rows } = await engine.query<{
     take_id: number;
     take_key: string;
@@ -143,48 +160,67 @@ async function gatherCandidates(
     weight: number;
     source_ref: string;
     source_path: string;
-    evidence: string | null;
+    evidence: string;
+    event_ids: string[] | null;
+    signature: string;
   }>(
-    `SELECT t.id AS take_id, t.take_key, t.claim_text, t.weight,
-            t.source_ref, d.source_path,
-            (SELECT string_agg(c.content, E'\\n' ORDER BY c.chunk_index)
-               FROM chunks c
-              WHERE c.document_id = d.id) AS evidence
-       FROM synth_takes t
-       JOIN documents d ON d.id = t.source_ref
-      WHERE d.source_id = $1
-        -- A source the gate quarantined is not re-read into a drift check.
-        AND ${quarantineFilterFragment("d")}
-        AND ${modelReadableDocSql("d")}
-        AND t.status <> 'rejected'
-        AND t.weight >= 0.3 AND t.weight <= 0.85
-        AND d.updated_at > t.generated_at
-      ORDER BY t.weight DESC, t.id ASC
-      LIMIT $2`,
-    [sourceId, limit],
+    // scope: upstream takeOwnerFilterSql holds the take, and with it the document or page read here, to this source
+    `SELECT c.*
+       FROM (
+         SELECT t.id AS take_id, t.take_key, t.claim_text, t.weight, t.source_ref, e.source_path, e.evidence, e.event_ids,
+                left(encode(sha256(convert_to(t.claim_text || chr(10) || t.weight || chr(10) || e.evidence, 'UTF8')), 'hex'), 16) AS signature
+           FROM synth_takes t
+           CROSS JOIN LATERAL (
+             SELECT d.source_path, NULL::text[] AS event_ids,
+                    (SELECT left(string_agg(ch.content, chr(10) ORDER BY ch.chunk_index), ${EVIDENCE_CHARS})
+                       FROM (SELECT content, chunk_index FROM chunks WHERE document_id = d.id ORDER BY chunk_index LIMIT ${EVIDENCE_CHUNKS}) ch) AS evidence
+               FROM documents d
+              WHERE t.row_num IS NULL AND d.id = t.source_ref AND d.updated_at > t.generated_at
+             UNION ALL
+             SELECT t.source_ref, array_agg(ev.id::text),
+                    left(string_agg('- ' || ev.occurred_at::date || ' ' || ev.event, chr(10) ORDER BY ev.occurred_at DESC, ev.id DESC), ${EVIDENCE_CHARS})
+               FROM (SELECT te.id, te.occurred_at, te.event FROM timeline_events te
+                      WHERE t.row_num IS NOT NULL AND te.slug = t.source_ref AND te.source_id = $${params.push(sourceId)}
+                        AND te.occurred_at > t.generated_at AND te.occurred_at <= now()
+                      ORDER BY te.occurred_at DESC, te.id DESC LIMIT ${PAGE_EVENTS}) ev
+             HAVING count(*) > 0
+           ) e
+          WHERE ${countedTakeSql("t")} AND ${takeUnansweredSql("t")}
+            AND t.weight >= 0.3 AND t.weight <= 0.85
+            AND btrim(COALESCE(e.evidence, '')) <> ''
+            AND NOT ${takeSourceOptOutSql("t")}${owned}
+       ) c
+      WHERE NOT EXISTS (
+        SELECT 1 FROM synth_failures f
+         WHERE f.phase = 'drift' AND f.doc_id = 'take:' || c.take_id AND f.model = $${params.push(model)}
+           AND f.content_hash = c.signature AND f.next_eligible_at > now())
+      ORDER BY c.weight DESC, c.take_id ASC
+      LIMIT $${params.push(limit)}`,
+    params,
   );
-  return rows
-    .filter((r) => (r.evidence ?? "").trim().length > 0)
-    .map((r) => ({
-      takeId: Number(r.take_id),
-      takeKey: r.take_key,
-      claim: String(r.claim_text),
-      weight: Number(r.weight),
-      sourceRef: String(r.source_ref),
-      sourcePath: String(r.source_path),
-      evidence: String(r.evidence ?? ""),
-    }));
+  return rows.map((r) => ({
+    takeId: Number(r.take_id),
+    signature: r.signature,
+    takeKey: r.take_key,
+    claim: String(r.claim_text),
+    weight: Number(r.weight),
+    sourceRef: String(r.source_ref),
+    sourcePath: String(r.source_path),
+    evidence: r.evidence,
+    eventIds: (r.event_ids ?? []).map(Number),
+  }));
 }
 
 function buildPrompt(candidates: DriftCandidate[]): string {
   const blocks = candidates
     .map(
       (c) =>
-        `### take ${c.takeId} (weight ${c.weight})\nClaim: ${sanitizeForPrompt(c.claim, 400).text}\nCurrent source evidence:\n${sanitizeForPrompt(c.evidence, 1200).text}`,
+        `### take ${c.takeId} (weight ${c.weight})\nClaim: ${sanitizeForPrompt(c.claim, 400).text}\nCurrent source evidence:\n${sanitizeForPrompt(c.evidence, EVIDENCE_CHARS).text}`,
     )
     .join("\n\n---\n\n");
   return `You audit opinionated CLAIMS ("takes") against the CURRENT text of the
-source each was drawn from. The source has changed since the take was made — your
+source each was drawn from, or against what the timeline of its page says
+happened since. Something changed after the take was made — your
 job is to decide, per take, whether the claim STILL HOLDS given the current
 evidence, or whether the evidence has DRIFTED away from it.
 
@@ -210,24 +246,31 @@ interface Verdict {
 function parseVerdicts(text: string, validIds: Set<number>): Verdict[] {
   const arr = parseModelJson(text, "[");
   if (!Array.isArray(arr)) return [];
-  const out: Verdict[] = [];
+  const out = new Map<number, Verdict | null>();
   for (const it of arr) {
     if (typeof it !== "object" || it === null) continue;
     const o = it as Record<string, unknown>;
     const takeId = typeof o.take_id === "number" ? o.take_id : Number(o.take_id);
     if (!Number.isFinite(takeId) || !validIds.has(takeId)) continue;
-    const holds = o.holds === true || o.holds === "true";
+    const holds = o.holds === true || o.holds === "true" ? true : o.holds === false || o.holds === "false" ? false : null;
+    // No answer, or two that contradict each other, is none: it is asked again later, never reported.
+    const other = out.get(takeId);
+    if (holds === null || other === null || (other !== undefined && other.holds !== holds)) {
+      out.set(takeId, null);
+      continue;
+    }
     const reason = typeof o.reason === "string" ? o.reason.trim() : "";
-    out.push({ takeId, holds, reason });
+    out.set(takeId, { takeId, holds, reason });
   }
-  return out;
+  return [...out.values()].filter((v) => v !== null);
 }
 
-function reportSlugFor(): string {
-  const date = new Date().toISOString().slice(0, 10);
-  const seg = date.replace(/[^a-z0-9]+/gi, "-").toLowerCase();
-  const safe = SLUG_SEG.test(seg) ? seg : "report";
-  return `drift-reports/${safe}`;
+/** One report a run: a second one on the same day carries its time after the date. */
+async function reportSlugFor(engine: Engine, sourceId: string): Promise<string> {
+  const now = new Date().toISOString();
+  const slug = slugInSource(`drift-reports/${now.slice(0, 10)}`, sourceId);
+  const taken = await engine.query("SELECT 1 FROM pages WHERE slug = $1 AND source_id = $2", [slug, sourceId]);
+  return taken.rows.length === 0 ? slug : `${slug}-${now.slice(11, 23).replace(/\D/g, "")}`;
 }
 
 function renderReport(
@@ -236,14 +279,14 @@ function renderReport(
   const rows = drifted
     .map(
       ({ candidate, reason }) =>
-        `### take ${candidate.takeId} — \`${candidate.sourcePath}\` (weight ${candidate.weight})\n${candidate.claim.replace(/\r\n?/g, "\n").split("\n").map(line => `> ${line}`).join("\n")}\n\n${reason || "Evidence no longer supports this claim."}`,
+        `### \`${candidate.sourcePath}\` (${Math.round(candidate.weight * 100)}% sure)\n${candidate.claim.replace(/\r\n?/g, "\n").split("\n").map(line => `> ${line}`).join("\n")}\n\n${reason || "What is written now no longer supports this."}`,
     )
     .join("\n\n");
-  return `> Drift report — generated by the maintenance cycle. These takes rest on
-> a source that changed after the take was made, and the current evidence no
-> longer supports the claim. Review and re-weight or resolve them.
+  return `> Memrain compared these opinions and predictions with what was written since,
+> and they may no longer hold. Nothing was changed. Correct them on their page,
+> or say on the Predictions page how they turned out.
 
-## Drifted takes (${drifted.length})
+## May no longer hold (${drifted.length})
 ${rows}
 `;
 }
@@ -272,6 +315,7 @@ export async function driftPhase(
   const engine = storage.engine();
   const sourceId = opts.sourceId ?? "default";
   const maxCandidates = resolveIntConfig(opts.maxCandidates, "MEMRAIN_DRIFT_MAX_CANDIDATES", 12);
+  if (maxCandidates === 0) return { ...base, reason: "the most opinions a run may check is set to 0" };
 
   // Cooldown gate: don't re-judge (and re-pay for) the same shifted takes every
   // tick. Bypassed when a sonnetFn is injected (hermetic tests).
@@ -283,9 +327,10 @@ export async function driftPhase(
     }
   }
 
+  const model = resolveModel("reasoning", opts.modelId, "drift");
   let candidates: DriftCandidate[];
   try {
-    candidates = await gatherCandidates(engine, sourceId, maxCandidates);
+    candidates = await gatherCandidates(engine, sourceId, model, maxCandidates);
   } catch (e) {
     return { ...base, reason: "gather failed", errors: [String(e instanceof Error ? e.message : e)] };
   }
@@ -296,7 +341,6 @@ export async function driftPhase(
   }
 
   const budget = opts.budget ?? new BudgetTracker(defaultBudget(), "drift");
-  const model = resolveModel("reasoning", opts.modelId, "drift");
   const sonnetFn = resolveSonnetFn(opts.sonnetFn, { modelId: model });
   const maxTokens = 1200;
 
@@ -306,6 +350,7 @@ export async function driftPhase(
     return { ...base, reason: "budget exhausted before judging", budgetExhausted: true };
   }
 
+  const asked = (c: DriftCandidate) => ({ docId: `take:${c.takeId}`, phase: "drift" as const, contentHash: c.signature, model });
   let verdicts: Verdict[];
   try {
     const call = await budget.track(hold, () => callWithTruncationRetry(
@@ -331,41 +376,54 @@ export async function driftPhase(
     verdicts = parseVerdicts(resp.text, new Set(candidates.map((c) => c.takeId)));
   } catch (e) {
     budget.release(hold);
+    if (!(e instanceof BudgetExhausted)) {
+      for (const c of candidates) await recordSynthFailure(engine, { ...asked(c), kind: "llm_error" });
+    }
     return { ...base, ran: true, spentUsd: budget.totalSpent(), errors: [String(e instanceof Error ? e.message : e)] };
   }
 
   const byId = new Map(candidates.map((c) => [c.takeId, c]));
+  const answers = new Map(verdicts.map((v) => [v.takeId, v]));
   const drifted = verdicts
     .filter((v) => !v.holds)
     .map((v) => ({ candidate: byId.get(v.takeId)!, reason: v.reason }))
     .filter((d) => d.candidate !== undefined);
   base.driftedFlagged = drifted.length;
-
-  if (drifted.length === 0) {
-    return { ...base, ran: true };
+  // What holds is remembered before the report, so that a stop while it is written does not pay for it again.
+  for (const c of candidates) {
+    const answer = answers.get(c.takeId);
+    if (answer === undefined) await recordSynthFailure(engine, { ...asked(c), kind: "unparseable" });
+    else if (answer.holds) await recordSynthSkip(engine, asked(c));
   }
 
-  await phaseFenceCheck();
-  const slug = slugInSource(reportSlugFor(), sourceId);
-  try {
-    const pageWrite = await putPage(storage, {
-      slug,
-      type: "drift-report",
-      title: `Drift report ${new Date().toISOString().slice(0, 10)}`,
-      markdown_body: renderReport(drifted),
-      source_id: sourceId,
-      written_by: "drift",
-      onlyOverwriteWriter: "drift",
-      allowAdHocType: true,
-      withinWrite: async (tx, written) => {
-        if (written.held) return;
-        await recordDerivationOrigins(tx, "page", slug, sourceId, { pages: candidates.map((c) => c.sourceRef), takes: candidates.map((c) => c.takeKey), facts: [], events: [] });
-      },
-    });
-    if (pageWrite.held) base.pagesHeld += 1;
-    else base.reportSlug = slug;
-  } catch (e) {
-    base.errors.push(`${slug}: ${String(e instanceof Error ? e.message : e)}`);
+  if (drifted.length > 0) {
+    await phaseFenceCheck();
+    const slug = await reportSlugFor(engine, sourceId);
+    try {
+      const pageWrite = await putPage(storage, {
+        slug,
+        type: "drift-report",
+        title: `Opinions that may no longer hold, ${new Date().toISOString().slice(0, 10)}`,
+        markdown_body: renderReport(drifted),
+        source_id: sourceId,
+        written_by: "drift",
+        onlyOverwriteWriter: "drift",
+        allowAdHocType: true,
+        withinWrite: async (tx, written) => {
+          // With the page or not at all.
+          for (const d of drifted) await recordSynthSkip(tx, asked(d.candidate));
+          if (written.held) return;
+          await recordDerivationOrigins(tx, "page", slug, sourceId, {
+            pages: candidates.map((c) => c.sourceRef), takes: candidates.map((c) => c.takeKey), facts: [], events: candidates.flatMap((c) => c.eventIds),
+          });
+        },
+      });
+      if (pageWrite.held) base.pagesHeld += 1;
+      else base.reportSlug = slug;
+    } catch (e) {
+      base.errors.push(`${slug}: ${String(e instanceof Error ? e.message : e)}`);
+      for (const d of drifted) await recordSynthFailure(engine, { ...asked(d.candidate), kind: "llm_error" });
+    }
   }
 
   return { ...base, ran: true };

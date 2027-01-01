@@ -108,6 +108,9 @@ async function seedExtras(): Promise<void> {
     await call("log_ingest", { source_type: "matrix", source_ref: "ingest-ref", summary: "ingest summary", pages_updated: [slug] }, writer);
     await call("ontology_propose", { entity: ENTITY_SLUG, dimension: "role", value: `${tag}_ONTO_first`, visibility: "world" }, writer);
     await call("ontology_propose", { entity: ENTITY_SLUG, dimension: "role", value: `${tag}_ONTO_second`, visibility: "world" }, writer);
+    // Two notes disagree about one trait.
+    await call("ontology_propose", { entity: ENTITY_SLUG, dimension: "employer", value: `${tag}_ONTO_now`, source: slug, visibility: "world" }, writer);
+    await call("ontology_propose", { entity: ENTITY_SLUG, dimension: "employer", value: `${tag}_ONTO_before`, source: who === A ? "hub-a" : "hub-b", valid_from: "2020-01-01", visibility: "world" }, writer);
     await call("add_tag", { slug, tag: `${tag}_TAG_label` }, writer);
     await call("add_timeline_event", { slug, occurred_at: `${recentDate}T12:00:00Z`, event: `${tag}_EVENT_recent` }, writer);
     const kept = await call("add_fact", { entity_slug: slug, fact: `${tag}_FACT_current`, visibility: "world" }, writer);
@@ -193,6 +196,25 @@ describe("folder-denied callers read nothing under source B's rules", () => {
       // The internal /mcp ingress reads as the owner, not as the CLI on the brain host.
       const internal = leaked(await dispatchTool(storage, { name: row.name, arguments: args }, { embedQuery, mcpIngress: true }), args, RESTRICTED);
       expect({ caller: "internal /mcp ingress", leaked: internal }).toEqual({ caller: "internal /mcp ingress", leaked: undefined });
+    });
+  }
+});
+
+// One row per tool is the matrix's rule; a tool that reads in a second way is checked here.
+describe("the second form of a read", () => {
+  const forms: Array<[string, Record<string, unknown>, Record<string, unknown> | null]> = [
+    ["page_get", { slugs: ["team-b/alice", "team-a/alice"] }, { slugs: ["team-a/alice"] }],
+    ["page_list", { name: "alice", limit: 50 }, { name: "alice", limit: 50 }],
+    ["find_contradictions", { entity_slug: ENTITY_SLUG }, null],
+  ];
+  for (const [tool, args, ownArgs] of forms) {
+    it(`${tool} ${JSON.stringify(args)}`, async () => {
+      if (leaked(await call(tool, args), args, RESTRICTED) === undefined) throw new Error("VACUOUS: the operator sees no restricted data");
+      if (leaked(await call(tool, args, memberB), args, RESTRICTED) === undefined) throw new Error("OVER-FILTERED: member B sees none of it");
+      if (ownArgs && leaked(await call(tool, ownArgs, memberA), ownArgs, OWN) === undefined) throw new Error("OVER-FILTERED: member A sees none of its own");
+      for (const authInfo of [memberA, grouped, unbound, owner]) {
+        expect(leaked(await call(tool, args, authInfo), args, RESTRICTED)).toBeUndefined();
+      }
     });
   }
 });

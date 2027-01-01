@@ -35,7 +35,7 @@ const writeAuth: AuthInfo = {
 function post(headers: Record<string, string>, body = "# note"): Promise<Response> {
   return handleIngestRoute(
     new Request("http://test/ingest", { method: "POST", headers, body }),
-    { storage, authInfo: writeAuth, allowRequest: () => true, clientIp: "1.2.3.4" },
+    { storage, authInfo: writeAuth, allowRequest: () => true },
   );
 }
 

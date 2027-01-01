@@ -7,6 +7,7 @@
  * (per MCP spec) instead of a JSON-RPC error envelope. JSON-RPC errors
  * are reserved for protocol-level failures (malformed request etc.).
  */
+import { noteAt } from "../core/own-text.ts";
 import { andSourceScope, isNoGrant } from "../core/source-scope.ts";
 import { gatherDiagnostics } from "../core/gather-degraded.ts";
 import { findSections, headingList, PAGE_BODY_MAX_BYTES, pageBodyWindow } from "../core/page-window.ts";
@@ -16,7 +17,7 @@ import { NO_LINK } from "../core/connectors/model.ts";
 import { linkReaderOf, sourceLinks } from "../core/connectors/source-link.ts";
 import { randomUUID } from "node:crypto";
 import { posix } from "node:path";
-import type { Storage } from "../core/storage.ts";
+import { Storage } from "../core/storage.ts";
 import {
   type AuthInfo,
   effectiveReadSourceIdsForIngress,
@@ -38,6 +39,7 @@ import { factTypesEnabled, readSlotHistory, type SlotHistory, type SlotReadScope
 import { frameExternal, frameMarkedContent, markChunkTrust, markExternalChunks, readExternalTrust, readTrustTiers } from "../core/trust-frame.ts";
 import { meetsMinTrust, parseMinTrust, principalTier, type TrustTier } from "../core/trust-tier.ts";
 import { runTakeMutation } from "../core/synthesis/takes-write-page.ts";
+import { TAKE_STATES, type TakeState } from "../core/synthesis/take-horizon.ts";
 import type { TakeFenceMutation } from "../core/synthesis/takes-write.ts";
 import { publicSearchMeta, spendNotice, type SearchMeta } from "../core/search/search-meta.ts";
 import { gradeConfidence } from "../core/search/confidence-grade.ts";
@@ -52,6 +54,7 @@ import {
   sharedBrainHealth,
 } from "../core/source-health.ts";
 import { isStatementTimeoutError } from "../core/retry.ts";
+import { refuseIfPinned, StandingAnswerPinned } from "../core/synthesis/standing-questions.ts";
 import {
   isWithinAllowedRoot,
   loadAllowedRootSpellings,
@@ -67,6 +70,7 @@ import { makeCaptureCallback } from "../core/eval-capture.ts";
 import {
   putPage,
   listPagesPage,
+  pageFieldFilter,
   appendPage,
   deletePage,
   renamePage,
@@ -77,7 +81,7 @@ import {
   getPageExact,
   listPages,
   pageVersions,
-  KNOWN_PAGE_TYPES,
+  lockPageSlugs,
   isDiarySourcePath,
   type PageInput,
   type PutResult,
@@ -116,6 +120,7 @@ import { prunedVersionWithin } from "../core/page-version-prune.ts";
 import { isCalendarDate } from "../core/effective-date.ts";
 import { outputRedactionEnabled, redactToolResult } from "../core/output-redaction.ts";
 import { capHitSnippets, pageSlugForHit, searchSnippetChars } from "../core/search/snippet-cap.ts";
+import { withMatchingPassages } from "../core/search/page-passages.ts";
 import { withChunkWindows } from "../core/search/chunk-windows.ts";
 import { allowedFingerprints } from "../core/secret-scan.ts";
 import { getChunksForPage, getChunksForSource } from "../core/chunks-read.ts";
@@ -141,11 +146,12 @@ import { getRecentSalience, findAnomalies } from "../core/usage-insights.ts";
 import { recallFact, forgetFact } from "../core/facts-recall.ts";
 import { brainIdentity } from "../core/identity.ts";
 import { purgeDeletedPages } from "../core/pages-purge.ts";
-import { daemonsStatus } from "../core/daemons/status.ts";
+import { daemonsForApp, daemonsStatus } from "../core/daemons/status.ts";
 import { digestTimeZone } from "../core/digest/daemon.ts";
 import { addDays, localDateTime, localDayStart } from "../core/daemons/cron.ts";
 import { isDay } from "../core/telegram/intent.ts";
-import { closeLoop, isLoopType, reopenJudgedLoop, type OpenLoopRow, listLoops, SNOOZE_MAX_DAYS, snoozeLoop, LOOPS_MAX_SYNC_AGE_HOURS as WAITING_MAX_SYNC_AGE_HOURS, muteLoop, syncFreshness, type LoopStatus } from "../core/loops/store.ts";
+import { counterpartyKey } from "../core/loops/signals.ts";
+import { closeLoop, isLoopType, reopenJudgedLoop, type LoopPerson, type OpenLoopRow, listLoops, SNOOZE_MAX_DAYS, snoozeLoop, LOOPS_MAX_SYNC_AGE_HOURS as WAITING_MAX_SYNC_AGE_HOURS, muteLoop, syncFreshness, type LoopStatus } from "../core/loops/store.ts";
 import { queryRefine } from "../core/search/query-refine.ts";
 import { countOutcome } from "../core/search/telemetry.ts";
 import type { SupersededPass } from "../core/search/superseded.ts";
@@ -162,12 +168,14 @@ import { getSkillDetail, listSkillCatalog } from "../core/skillpack/brain-reside
 import { pageEditResponse, parsePageEdits } from "../core/page-edit.ts";
 import { isPublicMcpToolForbidden } from "../http/public_guard.ts";
 import { describeCaller, explainTools } from "./caller-capabilities.ts";
-import { packsNeeded, requestTools, toolPacksReport, type RequestToolsContext } from "./request-tools.ts";
+import { packsNeeded, requestTools, listedTools, toolPacksReport, unknownToolHint, type RequestToolsContext } from "./request-tools.ts";
 import {
   listConcepts,
   listTakes,
   searchTakes,
+  FEW_RESULTS,
   getCalibrationProfile,
+  getTakesRecord,
   getTakesScorecard,
   getTakesCalibration,
 } from "../core/synthesis/reads.ts";
@@ -193,10 +201,15 @@ import {
 } from "../core/chronicle.ts";
 import {
   mergeOntologyFact,
+  getLearnedTraits,
   getOntology,
   discoverOntologyDimensions,
   findOntologyConflicts,
 } from "../core/ontology-facts.ts";
+import { makeSlugResolver } from "../core/slug-canonicalize.ts";
+import { pageKinds, typesOfNature, withAllWords } from "../core/kinds.ts";
+import { applyKindChanges, planKindChanges, suggestKinds, type KindActor, type KindChange } from "../core/kinds-change.ts";
+import { explainKind, kindsReport, type KindReader } from "../core/kinds-report.ts";
 import { loadChronicleContext } from "../core/context/chronicle-context.ts";
 import { renderTimelineNarrative } from "../core/chronicle/narrative.ts";
 import { chronicleEnabled } from "../core/chronicle/config.ts";
@@ -267,8 +280,11 @@ import {
   currentSpendContext,
   runWithSpendClient,
 } from "../core/budget.ts";
-import { MODE_BUNDLES, isSearchMode, expansionActive } from "../core/search/mode.ts";
+import { MODE_BUNDLES, isSearchMode } from "../core/search/mode.ts";
 import { classifyIntentZeroLlm } from "../core/search/intent.ts";
+import { fitAnswer, takeRowsCursor } from "./answer-fit.ts";
+import { putPages } from "./page-batch.ts";
+import { fetchPage, readPages } from "./page-reads.ts";
 import { looksConceptShaped } from "../core/search/query-intent.ts";
 import {
   cancelJob,
@@ -317,20 +333,23 @@ import { withRequestCost } from "../core/request-cost.ts";
 import { readContextDelta } from "../core/context-delta.ts";
 import { listQuarantined } from "../core/quarantine-list.ts";
 import { extractionReview } from "../core/extraction-review.ts";
-import { findTypedConflicts } from "../core/typed-conflicts.ts";
+import { findTraitConflicts, findTypedConflicts } from "../core/typed-conflicts.ts";
 import { markGeneratedChunks } from "../core/search/generated-provenance.ts";
 import { OPERATOR_ACCESS, ownerOnlyWriteClosed, readBrainAccess, readServesPolicy, resolveCallerAccess, type CallerAccess } from "../core/caller-access.ts";
 import { decideRule, parseCorrectInput, rulesSectionFor, runCorrect, type CorrectCaller, type FactSteps } from "../core/rules/standing-rules.ts";
 import { recordReceipt, slugsInResult } from "../core/worker-receipts.ts";
 import { LOOKUP_TOOLS } from "./surface.ts";
+import { startTools } from "./packs.ts";
 import { manageSkill, servedBrainSkills, SKILL_ACTIONS, type SkillAction, type SkillCaller } from "../core/skills-store/store.ts";
 import { parseSkillFrontmatter } from "../core/skillpack/frontmatter.ts";
-import { AGENT_VERBS, checkPolicy, isAgentVerb, isRecipientClass, parseAmount, readRules, type AgentVerb } from "../core/actions/policy.ts";
-import { ledgerEntries, ledgerTotals, logAction, parseSinceDays as parseLedgerSince, policyReserve, type LedgerCaller } from "../core/actions/ledger.ts";
+import { AGENT_VERBS, isAgentVerb, isRecipientClass, parseAmount, policyNotice, readRules, type AgentVerb } from "../core/actions/policy.ts";
+import { ACTION_STATUSES, checkPolicy, ledgerEntries, ledgerTotals, logAction, parseSinceDays as parseLedgerSince, policyReserve, type LedgerCaller } from "../core/actions/ledger.ts";
 import { decideProposal, isProposeSignal, parseDays as parseProposeDays, proposeJobs } from "../core/onboard/propose.ts";
 import { firstSessionSection, firstSessionStatus, reserveFirstSession, stopFirstSession } from "../core/onboard/first-session.ts";
 import { renderSessionText } from "../core/onboard/session-start.ts";
-import { decideLearned, deriveLearned, LEARNED_DEFAULT_LIMIT, LEARNED_KINDS, parseSince, readLearned, type LearnedKind, type LearnedSteps } from "../core/learning/learned.ts";
+import { type AfterDecision, decideLearned, deriveLearned, LEARNED_DEFAULT_LIMIT, LEARNED_KINDS, LEARNED_MAX_LIMIT, learnedDays, learnedLine, parseSince, readLearned, shownChanges, type LearnedKind, type LearnedSteps } from "../core/learning/learned.ts";
+import { learnedNoteSources } from "../core/cycle/learned-note.ts";
+import { nightWindow } from "../core/jobs/quiet-hours.ts";
 import { entityPageOf, recordRejection, scanEntityPages } from "../core/entity-duplicates.ts";
 import { applyProfileFacet, readProfile } from "../core/profile/profile.ts";
 import { checkClaims } from "../core/claims/allowed.ts";
@@ -500,10 +519,12 @@ export interface DispatchOptions {
    * into a prompt.
    */
   sourceLinks?: boolean;
+  /** Set by the /mcp transport only: an agent's client reads the answer, so a long one comes in parts (mcp/answer-fit.ts). */
+  fitAnswer?: boolean;
   /** Set by the /mcp transport only: the operator's MEMRAIN_MCP_FORCE_SURFACE applies to this call. */
   mcpIngress?: boolean;
   /** Set by the /mcp transport only: this request's full `tools/call` predicate (ingress walls included). */
-  toolCallable?: (name: string) => boolean;
+  toolCallable?: (name: string, ownerGate?: OwnerGate) => boolean;
   /** Set by dispatch itself once it has read the caller's access: what the owner-only tools ask. */
   ownerGate?: OwnerGate;
   /** Set by the /mcp transport only: the caller's tool-pack key (mcp/pack-state.ts), null when it keeps no packs. */
@@ -521,6 +542,8 @@ export interface DispatchOptions {
    * draft. Transports never set it.
    */
   wholeText?: boolean;
+  /** Set by the capture job for a file: what somebody wrote on its page stays (PutPageInput.keepOwnText). Transports never set it. */
+  keepOwnText?: true;
   /** Set by the capture job: runs in a page_put's transaction before the write (PutPageInput.beforeWrite). Transports never set it. */
   beforeWrite?: (tx: Engine) => Promise<void>;
   /** Set by the capture job: runs in the same transaction after the write (PutPageInput.withinWrite). Transports never set it. */
@@ -557,6 +580,25 @@ function withClosedOrigins(isolation: MemberIsolation | null, closed: readonly s
 }
 
 export async function dispatchTool(
+  storage: Storage,
+  req: ToolCallRequest,
+  opts: DispatchOptions = {},
+): Promise<ToolCallResult> {
+  let part: ReturnType<typeof takeRowsCursor>;
+  try {
+    part = takeRowsCursor(req.name, req.arguments ?? {});
+  } catch (e) {
+    if (isOperationError(e)) return errResult(JSON.stringify(e.toEnvelope(opts.isPublic ?? false)));
+    throw e;
+  }
+  const result = await dispatchWholeTool(storage, part.skip > 0 ? { ...req, arguments: part.args } : req, opts);
+  const first = result.content[0];
+  if (result.isError || first?.type !== "text") return result;
+  const text = fitAnswer(req.name, part.args, first.text, part.skip, opts.fitAnswer !== true);
+  return text === first.text ? result : { ...result, content: [{ ...first, text }, ...result.content.slice(1)] };
+}
+
+async function dispatchWholeTool(
   storage: Storage,
   req: ToolCallRequest,
   opts: DispatchOptions = {},
@@ -644,7 +686,7 @@ export async function dispatchTool(
   return boundedResult(req.name, result, opts.isPublic ?? false);
 }
 
-const LINKED_TOOLS: ReadonlySet<string> = new Set(["page_get", "search", "query"]);
+const LINKED_TOOLS: ReadonlySet<string> = new Set(["page_get", "fetch", "search", "query"]);
 
 /**
  * `source_url` on the page or the hits: the link to the original, where the
@@ -658,7 +700,8 @@ async function withSourceUrls(storage: Storage, req: ToolCallRequest, result: To
   try {
     const payload = JSON.parse(result.content[0]!.text) as Record<string, any>;
     const rows: Array<{ row: Record<string, unknown>; slug: string | null }> = req.name === "page_get"
-      ? payload.page ? [{ row: payload.page, slug: payload.page.slug }] : []
+      ? [payload, ...(payload.pages ?? [])].flatMap((p: any) => p.page ? [{ row: p.page, slug: p.page.slug }] : [])
+      : req.name === "fetch" ? [{ row: payload, slug: payload.metadata.slug }]
       : (payload.hits ?? []).map((h: any) => ({ row: h, slug: pageSlugForHit(String(h.sourcePath ?? ""), undefined, h.source_id ?? null) }));
     if (rows.length === 0) return result;
     const engine = storage.engine();
@@ -680,7 +723,9 @@ async function withSourceUrls(storage: Storage, req: ToolCallRequest, result: To
     for (const { row, slug } of rows) {
       const link = links.get(slug ?? "");
       // Anybody may give a document of their own a page's name: a hit gets the link only of a page in the source it was read from.
-      if (link !== undefined && (req.name === "page_get" || link.sourceId === (row.source_id ?? "default"))) row.source_url = link.url;
+      if (link === undefined) continue;
+      if (req.name === "fetch") row.url = link.url;
+      else if (req.name === "page_get" || link.sourceId === (row.source_id ?? "default")) row.source_url = link.url;
     }
     const connector = opts.adminPanel ? payload.page?.compiled_truth?.connector : undefined;
     if (typeof connector === "string" && Object.hasOwn(NO_LINK, connector)) payload.page.source_note = NO_LINK[connector as keyof typeof NO_LINK];
@@ -751,6 +796,16 @@ export function coerceFactIdArg(
   return out;
 }
 
+/** The array of entity names an agent may also send as one comma-separated text. */
+const NAME_LIST_PARAM: Readonly<Record<string, string>> = { context_pack: "slugs", volunteer_chronicle: "entities" };
+
+function coerceNameList(name: string, args: Record<string, unknown>): Record<string, unknown> {
+  const key = Object.hasOwn(NAME_LIST_PARAM, name) ? NAME_LIST_PARAM[name]! : undefined;
+  const value = key !== undefined ? args[key] : undefined;
+  if (typeof value !== "string") return args;
+  return { ...args, [key!]: value.split(",").map((s) => s.trim()).filter(Boolean) };
+}
+
 /** Operator tools that report whole-brain counts, which folder rules cannot narrow. */
 const WHOLE_BRAIN_COUNT_TOOLS: ReadonlySet<string> = new Set(["stats", "get_status_snapshot", "run_doctor"]);
 
@@ -759,7 +814,7 @@ async function dispatchToolInner(
   req: ToolCallRequest,
   opts: DispatchOptions = {},
 ): Promise<ToolCallResult> {
-  const originalArgs = coerceFactIdArg(req.name, req.arguments ?? {});
+  const originalArgs = coerceNameList(req.name, coerceFactIdArg(req.name, req.arguments ?? {}));
   const operation = OP_BY_NAME.get(req.name);
   const args = operation ? normalizeOptionalArgs(operation, originalArgs) : originalArgs;
   // Mirror the REST layer's public-read policy exactly: redact bodies on
@@ -877,7 +932,8 @@ async function dispatchToolInner(
     // and trusted-local path (`authInfo === undefined`) are the operator and
     // pass all of them. tools/list asks the same predicate (mcp/visibility.ts),
     // so a listed tool is never refused here.
-    const refusal = (opts.mcpIngress === true ? forcedSurfaceRefusal(req.name) ?? packsOffRefusal(req.name) : null) ?? dispatchRefusal(req.name, opts.authInfo);
+    opts = { ...opts, ownerGate: { owner: isOperator || access.owner, folderRules: folderRestricted() } };
+    const refusal = (opts.mcpIngress === true ? forcedSurfaceRefusal(req.name) ?? packsOffRefusal(req.name) : null) ?? dispatchRefusal(req.name, opts.authInfo, opts.mcpIngress === true ? opts.ownerGate : undefined);
     if (refusal?.kind === "no_write_source") {
       throw new OperationError(
         "permission_denied",
@@ -914,6 +970,13 @@ async function dispatchToolInner(
         ...errResult(JSON.stringify(scopeRefusal.toEnvelope(opts.isPublic ?? false))),
         _meta: { "mcp/www_authenticate": insufficientScopeChallenge(stepUp, opts.issuer) },
       };
+    }
+    if (refusal?.kind === "folder_rules") {
+      throw new OperationError(
+        "permission_denied",
+        `${req.name}: folder rules are on, so whole-brain health is read from the brain host only`,
+        "On the brain host: memrain doctor, memrain daemons status, memrain call advisor",
+      );
     }
     if (refusal?.kind === "trust_floor") {
       throw new OperationError(
@@ -959,7 +1022,6 @@ async function dispatchToolInner(
     // to the switch default. Throws OperationError('invalid_params'), rendered
     // by the catch below.
     const op = OP_BY_NAME.get(req.name);
-    opts = { ...opts, ownerGate: { owner: isOperator || access.owner, folderRules: folderRestricted() } };
     // Whoever an owner-only tool refuses is told that, not what was wrong with the arguments.
     if (op && ownerRefusal(req.name, opts.ownerGate) === null) validateParams(op, args);
     // A credential's read floor holds whatever the call asks for: the tools
@@ -974,6 +1036,8 @@ async function dispatchToolInner(
       const shut = new Set(isolation.closed);
       readSources = readSources.filter((s) => !shut.has(s));
     }
+    // The health tools count the whole brain. An app is told in words only about the sources it reads; undefined is the operator.
+    const healthReads = isOperator ? undefined : new Set(readSources ?? access.brain?.allSources ?? []);
     // Per-client slug-prefix write fence (oauth_clients.bound_slug_prefixes):
     // a bound principal may mutate only slugs under its prefixes. Deny-by-
     // default — a write/admin op that names no slug (index, extract_facts,
@@ -1055,7 +1119,7 @@ async function dispatchToolInner(
       case "backlinks":
         return await callBacklinks(storage, args, redact, readSources, remote);
       case "stats":
-        return await callStats(storage);
+        return await callStats(storage, healthReads);
       case "source_health":
         return await callSourceHealth(storage, readSources, isOperator, remote);
       case "log_friction":
@@ -1077,8 +1141,14 @@ async function dispatchToolInner(
             opts.wholeText,
             opts.beforeWrite,
             opts.withinWrite,
+            opts.keepOwnText,
           ),
         );
+      case "page_put_many": {
+        // Each page is a page_put call of its own, through every gate above.
+        const { isError, body } = await putPages((page) => dispatchToolInner(storage, { name: "page_put", arguments: page }, opts), args);
+        return { ...jsonResult(body), ...(isError ? { isError } : {}) };
+      }
       case "page_append":
         return await withWriteRequest(storage, req.name, args, writeRequestPrincipal(opts, writeSource), (receipt) =>
           callPageAppend(
@@ -1127,8 +1197,25 @@ async function dispatchToolInner(
       case "page_revert":
         return await callPageRevert(storage, args, writeSource, opts.isPublic ?? false, writerPrincipal(opts));
       case "page_get":
-        return await callPageGet(storage, args, historyOpen, redact, readSources, remote, seesPrincipal(opts), opts.adminPanel !== true,
+      case "fetch": {
+        const byApp = opts.adminPanel !== true;
+        const readPage = (one: Record<string, unknown>, opening = byApp) => callPageGet(storage, one, historyOpen, redact, readSources, remote, seesPrincipal(opts), opening,
           !(opts.adminPanel === true && isOperator), untrusted);
+        if (req.name === "page_get" && args["slugs"] === undefined) {
+          if (args["slug"] === undefined) throw new OperationError("invalid_params", "page_get: `slug` is required", "Pass slug for one page, or slugs for several.");
+          return await readPage(args);
+        }
+        // A set reads a page it may not have room for, and the first one twice: what came back is counted below.
+        const read = async (one: Record<string, unknown>) => JSON.parse((await readPage(one, byApp && req.name === "fetch")).content[0]!.text) as Record<string, unknown>;
+        if (req.name === "fetch") return jsonResult(await fetchPage(read, args));
+        const set = await readPages(read, async (slugPrefix, limit) => (await listPagesPage(storage, {
+          slugPrefix, limit, sort: "slug", includeBody: false, excludeDiary: remote,
+          includeDeleted: args["include_deleted"] === true && !redact,
+          ...(readSources !== undefined ? { sourceIds: readSources } : {}),
+        })).pages.map((p) => p.slug), args);
+        if (byApp) await bumpLastRetrievedAt(storage.engine(), (set["pages"] as Array<{ page?: { slug: string } }>).flatMap((p) => p.page?.slug ?? []));
+        return jsonResult(set);
+      }
       case "page_list":
         return await callPageList(storage, args, redact, readSources, remote, untrusted);
       case "page_versions":
@@ -1202,8 +1289,10 @@ async function dispatchToolInner(
         return await callJobsCancel(storage, args);
       case "jobs_logs":
         return await callJobsLogs(storage, args, redact);
-      case "daemons_status":
-        return jsonResult(await daemonsStatus(storage.engine()));
+      case "daemons_status": {
+        const report = await daemonsStatus(storage.engine());
+        return jsonResult(healthReads === undefined ? report : daemonsForApp(report, healthReads));
+      }
       case "loops_list":
         return await callLoopsList(storage, args, readSources, remote);
       case "loops_update":
@@ -1287,7 +1376,7 @@ async function dispatchToolInner(
       case "get_brain_identity":
         return await callGetBrainIdentity(storage, readSources);
       case "whoami":
-        return await callWhoami(storage, opts.authInfo, readSources, opts.isPublic ?? false, access, memberSources, toolPacksReport(packContext(opts)), args["explain"], opts.ownerGate);
+        return await callWhoami(storage, opts.authInfo, readSources, opts.isPublic ?? false, access, memberSources, packContext(opts), args["explain"], opts.ownerGate);
       case "purge_deleted_pages":
         requireOwnWriteSource(req.name, opts.authInfo, writeSource);
         return await callPurgeDeletedPages(storage, args, writeSource);
@@ -1310,7 +1399,7 @@ async function dispatchToolInner(
       case "context_pack":
         return await callContextPack(storage, args, redact, readSources, remote, (opts.isPublic ?? false) ? null : { owner: isOperator || access.owner, principal: writerPrincipal(opts), member: opts.authInfo?.memberId ?? null });
       case "advisor":
-        return await callAdvisor(storage, readSources);
+        return await callAdvisor(storage, healthReads === undefined ? readSources : [...healthReads]);
       case "list_brain_skillpack":
         return await callListBrainSkillpack(callerCanCall(opts));
       case "list_concepts":
@@ -1321,6 +1410,7 @@ async function dispatchToolInner(
         return await callSetTakeStatus(storage, args, writeSource, takesHolders, remote);
       case "takes_add":
       case "takes_update":
+      case "takes_supersede":
       case "takes_resolve":
         return await callTakeMutation(storage, req.name, args, opts, readSources, writeSource, takesHolders, remote);
       case "takes_search":
@@ -1375,9 +1465,9 @@ async function dispatchToolInner(
       case "sources_status":
         return await callSourcesStatus(storage, args, readSources, remote);
       case "get_status_snapshot":
-        return await callStatusSnapshot(storage);
+        return await callStatusSnapshot(storage, healthReads);
       case "run_doctor":
-        return await callRunDoctor(storage);
+        return await callRunDoctor(storage, healthReads);
       case "list_skills":
         return await callListSkills(storage, args, callerCanCall(opts), brainSkillReader(opts, isOperator || access.owner));
       case "get_skill":
@@ -1404,11 +1494,21 @@ async function dispatchToolInner(
       case "ontology_get":
         return await callOntologyGet(storage, args, readSources, remote);
       case "ontology_propose":
-        return await callOntologyPropose(storage, args, writeSource, writerPrincipal(opts));
+        return await callOntologyPropose(storage, args, readSources, remote, opts.authInfo?.boundSlugPrefixes !== undefined, isOperator || access.owner, writeSource, writerPrincipal(opts));
       case "ontology_dimensions":
         return await callOntologyDimensions(storage, readSources, remote);
       case "ontology_conflicts":
         return await callOntologyConflicts(storage, args, readSources, remote);
+      case "page_kinds":
+      case "page_kind_explain":
+      case "page_kinds_change": {
+        const owner = isOperator || access.owner;
+        if (req.name === "page_kinds_change") {
+          if (!owner) throw new OperationError("permission_denied", "page_kinds_change: only the brain owner changes the kinds of pages", "Ask the brain owner; their own agent or the admin panel does it.");
+          requireOwnWriteSource(req.name, opts.authInfo, writeSource);
+        }
+        return await callPageKinds(storage, req.name, args, { sourceIds: readSources, remote, owner }, writeSource, writerPrincipal(opts));
+      }
       case "volunteer_chronicle":
         return await callVolunteerChronicle(storage, args, readSources, remote);
       case "chronicle_backfill":
@@ -1417,7 +1517,7 @@ async function dispatchToolInner(
         throw new OperationError(
           "not_found",
           `unknown tool: ${req.name}`,
-          "Call tools/list for the available tools.",
+          unknownToolHint(req.name, packContext(opts)),
         );
     }
   } catch (e) {
@@ -1621,25 +1721,26 @@ function jsonResult(payload: unknown): ToolCallResult {
   };
 }
 
-function searchPageFilters(args: Record<string, unknown>): PageFilters {
+async function searchPageFilters(storage: Storage, args: Record<string, unknown>): Promise<PageFilters> {
   const filters: PageFilters = {
     ...(args["types"] !== undefined ? { types: args["types"] as string[] } : {}),
     ...(typeof args["slug_prefix"] === "string" ? { slugPrefix: args["slug_prefix"] } : {}),
     ...(isPageKind(args["kind"]) ? { kind: args["kind"] } : {}),
   };
-  validatePageFilters(filters);
-  return filters;
+  validatePageFilters(filters, 20);
+  return filters.types ? { ...filters, types: withAllWords(await pageKinds(storage.engine()), filters.types) } : filters;
 }
 
-async function pageTypeNotice(storage: Storage, filters: PageFilters, sources: string[] | undefined, remote: boolean): Promise<Record<string, unknown>> {
-  if (!filters.types?.length) return {};
+async function pageTypeNotice(storage: Storage, asked: unknown, sources: string[] | undefined, remote: boolean): Promise<Record<string, unknown>> {
+  if (!Array.isArray(asked) || asked.length === 0) return {};
   const params: unknown[] = [];
   const scope = andSourceScope("source_id", sources, params);
   const rows = await storage.engine().query<{ type: string }>(
-    `SELECT DISTINCT type FROM pages WHERE deleted_at IS NULL${scope}${remote ? " AND slug NOT LIKE 'life/diary/%'" : ""} ORDER BY type`, params,
+    `SELECT DISTINCT type FROM pages WHERE deleted_at IS NULL${scope}${remote ? " AND slug NOT LIKE 'life/diary/%'" : ""}${andFolderSlug("source_id", "slug")}${andMemberLineage("page", "slug")} ORDER BY type`, params,
   );
   const available = rows.rows.map(r => r.type).filter(t => !remote || !isDiaryPage(t, ""));
-  const unknown = filters.types.filter(t => !available.includes(t));
+  const kinds = await pageKinds(storage.engine());
+  const unknown = asked.filter(t => !kinds.byWord.has(t) && !available.includes(t));
   return unknown.length ? { notice: "unknown_page_types", unknown_types: unknown, available_types: available } : {};
 }
 
@@ -1737,11 +1838,11 @@ async function callSearch(
     // inside the resolver instead of silently dropping the bound.
     return resolveDateBoundary(v, name);
   };
-  const pageFilters = searchPageFilters(args);
+  const pageFilters = await searchPageFilters(storage, args);
   Object.assign(searchOpts, pageFilters);
   const minTrust = parseMinTrust(args["min_trust"], "search");
   if (minTrust) searchOpts.minTrust = minTrust;
-  const typeNotice = await pageTypeNotice(storage, pageFilters, readSources, !isOperator);
+  const typeNotice = await pageTypeNotice(storage, args["types"], readSources, !isOperator);
   const since = dateBound("since");
   const until = dateBound("until");
   if (since) searchOpts.since = since;
@@ -1760,6 +1861,9 @@ async function callSearch(
   if (embedQuery) searchOpts.embedQuery = embedQuery;
   const budget = resolveSearchKnobs(searchOpts).tokenBudget;
   if (exclusions.hasExclusions) widenForExclusions(searchOpts);
+  // The public path hides page text, and an exclusion was judged on the ranked chunk: both keep it.
+  const passages = !redact && !exclusions.hasExclusions && tokenBudget === undefined;
+  if (passages) searchOpts.tokenBudget = Number.MAX_SAFE_INTEGER;
   let meta: SearchMeta | undefined;
   searchOpts.onMeta = (m) => {
     meta = m;
@@ -1796,7 +1900,8 @@ async function callSearch(
   // Exclusions judge only rows the caller may see, in the text it sees, so a
   // fenced or redacted row can never change what comes back.
   const kept = exclusions.hasExclusions ? dropExcludedRows(bodies, exclusions).slice(offset, offset + k) : bodies;
-  const snippets = capHitSnippets(kept, searchSnippetChars(), readSources);
+  const shown = passages ? await matchingPassages(storage, kept, searchQ, readSources, budget, isOperator) : kept;
+  const snippets = capHitSnippets(shown, searchSnippetChars(), readSources);
   // The public path never frames, so an excluding search applies the budget here.
   const out = await superseded(!redact ? await frameSearchHits(storage, snippets, readSources, budget)
     : exclusions.hasExclusions && budget !== undefined ? applyTokenBudget(snippets, budget) : snippets);
@@ -1806,55 +1911,59 @@ async function callSearch(
   // bodies are opted in.
   const metaOut = responseSearchMeta(meta, out as ReadonlyArray<{ evidence?: Evidence }>, isOperator);
   const metaField = { ...spendNoticeField(metaOut?.degraded), ...(metaOut ? { meta: metaOut } : {}), ...typeNotice,
-    ...await termSignals(storage, searchQ, withShownText(out, kept), readSources, isOperator, searchOpts, out) };
+    ...await termSignals(storage, searchQ, withShownText(out, kept, shown), readSources, isOperator, searchOpts, out) };
   if (out.length === 0) {
     return jsonResult({ ok: true, hits: out, ...emptyRetrievalHint(readSources, metaOut), ...metaField });
   }
   // A set-shaped question ("all the companies that…", "what are the different
-  // approaches to…") is exactly the shape `search` answers badly when query
-  // expansion is off: it returns a plausible non-empty list the caller has no
-  // way to tell is partial. Say so, rather than letting the count imply
-  // completeness. Advisory only — the hits are unchanged.
-  //
-  // Read expansion off the RESOLVED options, not the process default: a
-  // per-call `mode` (operator-only) sets searchOpts.expansion, so checking the
-  // ambient config alone would fire on a caller who already asked for
-  // expansion and stay silent for one who turned it off.
-  const expansionOn = searchOpts.expansion ?? expansionActive();
-  if (looksConceptShaped(q) && !expansionOn) {
-    // `query` is internal-only (public_guard forbids it), and even where it is
-    // reachable it follows the same expansion chain — so the remedy has to name
-    // the parameter, not just the tool. On the public path there is no second
-    // tool to point at; the warning still stands on its own.
-    const hint = redact
-      ? {
-          why:
-            "This reads as a set-shaped question and query expansion is off — " +
-            "these hits may be a partial view rather than the whole set.",
-        }
-      : {
-          use: "query",
-          with: { expand: true },
-          why:
-            "This reads as a set-shaped question and query expansion is off — " +
-            "these hits may be a partial view. `query` with `expand: true` " +
-            "expands the question first; `query` alone inherits the same " +
-            "expansion setting and would not change the outcome.",
-        };
+  // approaches to…") gets a plausible non-empty list the caller has no way to
+  // tell is partial. Say so, and name the free way to more rows, rather than
+  // letting the count imply completeness. Advisory only: the hits are unchanged.
+  if (looksConceptShaped(q)) {
+    const hint = {
+      use: "search",
+      with: k < 50 ? { k: 50 } : { k, offset: offset + k },
+      why:
+        "This reads as a question about a whole set, and these hits may be a part of it. " +
+        "Ask for more rows, or ask again in the words the notes would use.",
+    };
     return jsonResult({ ok: true, hits: out, hint, ...metaField });
   }
   return jsonResult({ ok: true, hits: out, ...metaField });
 }
 
 /**
- * The returned rows with the text they were cut from (before the snippet cap and
- * the trust frame), so a word past the cut is not reported as missing and a
- * frame label is not counted as found.
+ * The rows with the passages of their pages that match the question
+ * (page-passages.ts). A page that holds a credential keeps its ranked chunk for
+ * a caller whose answer is scanned: a cut can hide from the scan what the whole
+ * text shows it.
+ */
+async function matchingPassages<T extends { chunkId: string; documentId: string; content: string; sourcePath: string; source_id?: string | null }>(
+  storage: Storage, hits: readonly T[], q: string, readSources: string[] | undefined, budget: number | undefined, isOperator: boolean,
+): Promise<T[]> {
+  const allowed = !isOperator && outputRedactionEnabled() ? allowedFingerprints() : null;
+  return withMatchingPassages(storage.engine(), hits, q, {
+    ...(readSources !== undefined ? { sourceIds: readSources } : {}), maxChars: searchSnippetChars(), ...(budget !== undefined ? { budget } : {}),
+    ...(allowed ? { mayCut: (text: string) => {
+      const whole = { content: [{ type: "text" as const, text: JSON.stringify({ text }) }] };
+      return redactToolResult(whole, allowed) === whole;
+    } } : {}),
+  });
+}
+
+/**
+ * The returned rows with the text they were cut from (the ranked chunk and the
+ * passages, before the snippet cap and the trust frame), so a word past the cut
+ * is not reported as missing and a frame label is not counted as found.
  */
 function withShownText<R extends { chunkId: string; title?: string | null }>(
-  returned: readonly R[], uncut: ReadonlyArray<{ chunkId: string; content: string; title?: string | null }>,
+  returned: readonly R[], ...uncut: ReadonlyArray<ReadonlyArray<{ chunkId: string; content: string; title?: string | null }>>
 ): Array<{ content: string; title?: string | null }> {
-  const full = new Map(uncut.map(r => [r.chunkId, r] as const));
+  const full = new Map<string, { content: string; title?: string | null }>();
+  for (const r of uncut.flat()) {
+    const seen = full.get(r.chunkId);
+    full.set(r.chunkId, seen === undefined || seen.content === r.content ? r : { ...r, content: `${seen.content}\n${r.content}` });
+  }
   return returned.flatMap(r => {
     const u = full.get(r.chunkId);
     return u ? [{ content: u.content, title: u.title ?? r.title ?? null }] : [];
@@ -2140,9 +2249,9 @@ async function callBacklinks(
   return jsonResult({ ok: true, name, hits: out, truncated });
 }
 
-async function callStats(storage: Storage): Promise<ToolCallResult> {
+async function callStats(storage: Storage, reads?: ReadonlySet<string>): Promise<ToolCallResult> {
   const stats = await storage.stats();
-  const pageTypes = await pageTypeDistribution(storage.engine());
+  const pageTypes = await pageTypeDistribution(storage.engine(), reads);
   return jsonResult({ ok: true, ...stats, page_types: pageTypes });
 }
 
@@ -2150,25 +2259,28 @@ async function callStats(storage: Storage): Promise<ToolCallResult> {
  * How the corpus is typed, and which types nobody declared.
  *
  * `page_put` permits an ad-hoc type, and the brain's own writers use four that
- * are not in KNOWN_PAGE_TYPES. Nothing counted the result, so a typo (`peson`,
+ * are no kind of page (core/kinds.ts). Nothing counted the result, so a typo (`peson`,
  * `Person`) or a writer quietly drifting to a new label stayed invisible until
  * somebody noticed a page missing from a type-filtered read. Counting is the
- * whole fix — this reports, it never rejects.
+ * whole fix — this reports, it never rejects. An app is told the words of the
+ * sources in `reads` and how many pages the others hold.
  */
-async function pageTypeDistribution(engine: Engine): Promise<{
+async function pageTypeDistribution(engine: Engine, reads?: ReadonlySet<string>): Promise<{
   by_type: { type: string; count: number }[];
   unknown_types: string[];
   unknown_pages: number;
+  pages_elsewhere?: number;
 }> {
-  const r = await engine.query<{ type: string | null; n: string }>(
-    `SELECT type, count(*)::text AS n
+  const r = await engine.query<{ type: string | null; n: string; mine: boolean }>(
+    `SELECT type, count(*)::text AS n, ($1::text[] IS NULL OR COALESCE(source_id = ANY($1), false)) AS mine
        FROM pages
       WHERE deleted_at IS NULL
-      GROUP BY type
+      GROUP BY type, mine
       ORDER BY count(*) DESC, type ASC`,
+    [reads === undefined ? null : [...reads]],
   );
-  const known = new Set<string>(KNOWN_PAGE_TYPES);
-  const byType = r.rows.map((row) => ({
+  const known = (await pageKinds(engine)).byWord;
+  const byType = r.rows.filter((row) => row.mine).map((row) => ({
     type: row.type ?? "(untyped)",
     count: Number(row.n),
   }));
@@ -2177,6 +2289,7 @@ async function pageTypeDistribution(engine: Engine): Promise<{
     by_type: byType,
     unknown_types: unknown.map((t) => t.type),
     unknown_pages: unknown.reduce((sum, t) => sum + t.count, 0),
+    ...(reads === undefined ? {} : { pages_elsewhere: r.rows.reduce((sum, row) => row.mine ? sum : sum + Number(row.n), 0) }),
   };
 }
 
@@ -2345,6 +2458,7 @@ async function callPagePut(
   wholeText?: boolean,
   beforeWrite?: (tx: Engine) => Promise<void>,
   withinWrite?: (tx: Engine, written: PutResult) => Promise<void>,
+  keepOwnText?: true,
 ): Promise<ToolCallResult> {
   const input = asPageInput(args, remoteIdentity);
   if (typeof input === "string") return errResult(input);
@@ -2366,12 +2480,28 @@ async function callPagePut(
   if (policy !== undefined && args["force"] !== true) input.preconditionPolicy = policy;
   if (args["allow_shrink"] === true || wholeText === true) input.allowShrink = true;
   if (beforeWrite !== undefined) input.beforeWrite = beforeWrite;
+  if (keepOwnText === true) input.keepOwnText = true;
   input.refusePart = true;
   if (args["refuse_lowering"] === true) input.refuseLowering = true;
   input.requireCleanNewSlug = true;
   const r = await putPage(storage, input);
-  const derived = await afterPageWrite(storage, r, writeSource, isPublic, remote, "page_put", args["wait_for_index"] === true, false, chronicleTrusted);
+  const derived = await finishWrite(r.slug, () => afterPageWrite(storage, r, writeSource, isPublic, remote, "page_put", args["wait_for_index"] === true, false, chronicleTrusted));
   return jsonResult({ ok: true, ...r, ...derived });
+}
+
+const UNFINISHED = "The page is saved, so do not send this change again. A step after saving failed: the nightly run finishes its links and its search entry; dates, facts and takes written in the page follow with its next change.";
+
+/**
+ * Runs the work that follows a committed page write. Its failure is not the
+ * write's: told as an error, the caller would send the same text again.
+ */
+async function finishWrite(slug: string, work: () => Promise<Record<string, unknown>>): Promise<Record<string, unknown>> {
+  try {
+    return await work();
+  } catch (e) {
+    console.error(`[mcp] ${slug} is saved, but the work after it failed:`, e instanceof Error ? e.message : e);
+    return { unfinished: UNFINISHED };
+  }
 }
 
 /**
@@ -2387,7 +2517,7 @@ async function afterPageWrite(
   isPublic: boolean,
   /** Not the operator or the brain owner: gets no broken-link advisory. */
   remote: boolean,
-  op: "page_put" | "page_edit" | "takes_add" | "takes_update" | "takes_resolve",
+  op: "page_put" | "page_edit" | "takes_add" | "takes_update" | "takes_supersede" | "takes_resolve",
   waitForIndex: boolean,
   skipTakesSync = false,
   chronicleTrusted = !isPublic && writeSource === undefined,
@@ -2547,7 +2677,7 @@ async function callPageEdit(
     ...(ctx.receipt !== undefined ? { receipt: ctx.receipt } : {}),
     ...(args["refuse_lowering"] === true ? { refuseLowering: true } : {}),
   });
-  const derived = await afterPageWrite(storage, r, ctx.writeSource, ctx.isPublic, ctx.remote, "page_edit", args["wait_for_index"] === true, false, ctx.chronicleTrusted);
+  const derived = await finishWrite(r.slug, () => afterPageWrite(storage, r, ctx.writeSource, ctx.isPublic, ctx.remote, "page_edit", args["wait_for_index"] === true, false, ctx.chronicleTrusted));
   return jsonResult({
     ...pageEditResponse(r, edits.length, r.edited, r.secrets_found),
     ...derived,
@@ -2741,7 +2871,7 @@ async function mirrorOrQueue(
   storage: Storage,
   page: { slug: string; title: string | null; markdown_body: string; content_hash?: string; source_id?: string | null },
   remote: boolean,
-  op: "page_put" | "page_append" | "page_edit" | "takes_add" | "takes_update" | "takes_resolve",
+  op: "page_put" | "page_append" | "page_edit" | "takes_add" | "takes_update" | "takes_supersede" | "takes_resolve",
   waitForIndex: boolean,
 ): Promise<{
   search_indexed?: boolean;
@@ -2813,49 +2943,50 @@ async function callPageAppend(
     ...(principal !== undefined ? { written_by_principal: principal } : {}),
     ...(args["refuse_lowering"] === true ? { refuseLowering: true } : {}),
   });
-  let mirror: Awaited<ReturnType<typeof mirrorOrQueue>> = {};
-  let chronicleBackstop = false;
-  let brokenLinks: BrokenLinkAdvisory | null = null;
-  if (r.changed) {
-    const fresh = await getPage(storage, r.slug);
-    const body = fresh?.markdown_body ?? "";
-    // Derived rows belong to the page's owner, not to an unscoped caller's
-    // `default`. A scoped caller can only append to a page it owns, so its own
-    // source is the owner and wins over a re-read that could race a rename.
-    const derivedSource = writeSource ?? fresh?.source_id;
-    brokenLinks = brokenLinkAdvisory(await syncWikilinksForPage(storage, r.slug, body, derivedSource), remote);
-    await syncMentionsForPage(storage, r.slug, body, derivedSource);
-    if (typedLinksEnabled() && fresh) {
-      await syncTypedLinksForPage(storage, r.slug, fresh.type, fresh.compiled_truth, derivedSource);
-    }
-    if (linkVerbInferEnabled() && fresh) {
-      await syncVerbLinksForPage(storage, r.slug, fresh.type, body, derivedSource);
-    }
-    if (fresh) {
-      await syncAttendanceForPage(storage.engine(), { slug: r.slug, type: fresh.type, body, compiledTruth: fresh.compiled_truth, sourceId: derivedSource ?? fresh.source_id, contentHash: fresh.content_hash });
-    }
-    await syncBodyTimelineForPage(storage, r.slug);
-    await stampLinksExtracted(storage.engine(), r.slug, derivedSource); // watermark (mig 051)
-    if (fresh) {
-      mirror = await mirrorOrQueue(storage, fresh, isPublic || writeSource !== undefined, "page_append", args["wait_for_index"] === true);
-      if (fresh.content_hash === r.content_hash && r.append_start !== undefined) {
-        maybeEnqueueFactExtraction(storage, fresh, writeSource, fresh.markdown_body.slice(Math.max(0, r.append_start - 500)));
+  const derived = await finishWrite(r.slug, async () => {
+    let mirror: Awaited<ReturnType<typeof mirrorOrQueue>> = {};
+    let chronicleBackstop = false;
+    let brokenLinks: BrokenLinkAdvisory | null = null;
+    if (r.changed) {
+      const fresh = await getPage(storage, r.slug);
+      const body = fresh?.markdown_body ?? "";
+      // Derived rows belong to the page's owner, not to an unscoped caller's
+      // `default`. A scoped caller can only append to a page it owns, so its own
+      // source is the owner and wins over a re-read that could race a rename.
+      const derivedSource = writeSource ?? fresh?.source_id;
+      brokenLinks = brokenLinkAdvisory(await syncWikilinksForPage(storage, r.slug, body, derivedSource), remote);
+      await syncMentionsForPage(storage, r.slug, body, derivedSource);
+      if (typedLinksEnabled() && fresh) {
+        await syncTypedLinksForPage(storage, r.slug, fresh.type, fresh.compiled_truth, derivedSource);
       }
-      chronicleBackstop = await maybeEnqueueChronicleExtract(storage, fresh, chronicleTrusted);
+      if (linkVerbInferEnabled() && fresh) {
+        await syncVerbLinksForPage(storage, r.slug, fresh.type, body, derivedSource);
+      }
+      if (fresh) {
+        await syncAttendanceForPage(storage.engine(), { slug: r.slug, type: fresh.type, body, compiledTruth: fresh.compiled_truth, sourceId: derivedSource ?? fresh.source_id, contentHash: fresh.content_hash });
+      }
+      await syncBodyTimelineForPage(storage, r.slug);
+      await stampLinksExtracted(storage.engine(), r.slug, derivedSource); // watermark (mig 051)
+      if (fresh) {
+        mirror = await mirrorOrQueue(storage, fresh, isPublic || writeSource !== undefined, "page_append", args["wait_for_index"] === true);
+        if (fresh.content_hash === r.content_hash && r.append_start !== undefined) {
+          maybeEnqueueFactExtraction(storage, fresh, writeSource, noteAt(fresh.markdown_body, r.append_start) ?? fresh.markdown_body.slice(Math.max(0, r.append_start - 500)));
+        }
+        chronicleBackstop = await maybeEnqueueChronicleExtract(storage, fresh, chronicleTrusted);
+      }
     }
-  }
-  const factsSource = writeSource ?? (await getPage(storage, r.slug))?.source_id;
-  const facts = await reconcileFactsForPage(storage, r.slug, r.content_hash, factsSource);
-  await syncTakesForPage(storage, r.slug);
-  const { append_start: _appendStart, ...response } = r;
-  return jsonResult({
-    ok: true,
-    ...response,
-    ...mirror,
-    ...(brokenLinks ? { broken_links: brokenLinks } : {}),
-    ...(facts.superseded_rows?.length ? { superseded_rows: facts.superseded_rows } : {}),
-    ...(chronicleBackstop ? { chronicle_backstop: true } : {}),
+    const factsSource = writeSource ?? (await getPage(storage, r.slug))?.source_id;
+    const facts = await reconcileFactsForPage(storage, r.slug, r.content_hash, factsSource);
+    await syncTakesForPage(storage, r.slug);
+    return {
+      ...mirror,
+      ...(brokenLinks ? { broken_links: brokenLinks } : {}),
+      ...(facts.superseded_rows?.length ? { superseded_rows: facts.superseded_rows } : {}),
+      ...(chronicleBackstop ? { chronicle_backstop: true } : {}),
+    };
   });
+  const { append_start: _appendStart, ...response } = r;
+  return jsonResult({ ok: true, ...response, ...derived });
 }
 
 async function callPageDelete(
@@ -2902,8 +3033,8 @@ async function callPageRestore(
   const writtenBy =
     typeof args["written_by"] === "string" ? args["written_by"] : undefined;
   const r = await restorePage(storage, args["slug"], writtenBy, writeSource, principal !== undefined ? { writtenByPrincipal: principal } : {});
-  let supersededRows: number[] = [];
-  if (r.restored) {
+  const derived = !r.restored ? {} : await finishWrite(r.slug, async () => {
+    let supersededRows: number[] = [];
     // Re-derive ONLY what delete tore down: the search mirror (dropped on
     // delete). restorePage brought the facts back; the reconcile fills in what
     // a page deleted by an older release lost. Links/mentions/typed-links are NOT
@@ -2915,8 +3046,38 @@ async function callPageRestore(
       supersededRows = facts.superseded_rows ?? [];
       await mirrorPage(storage, page, { remote: isPublic || writeSource !== undefined, timingLabel: "page_restore" });
     }
-  }
-  return jsonResult({ ok: true, ...r, ...(supersededRows.length ? { superseded_rows: supersededRows } : {}) });
+    return supersededRows.length ? { superseded_rows: supersededRows } : {};
+  });
+  return jsonResult({ ok: true, ...r, ...derived });
+}
+
+/** What a page_revert does once the page is saved. */
+function afterPageRevert(storage: Storage, slug: string, remote: boolean): Promise<Record<string, unknown>> {
+  return finishWrite(slug, async () => {
+    let supersededRows: number[] = [];
+    // The body changed — refresh links, mentions, facts, and the search mirror,
+    // exactly as a normal page_put would.
+    const page = await getPage(storage, slug);
+    if (page) {
+      const derivedSource = page.source_id;
+      await syncWikilinksForPage(storage, slug, page.markdown_body, derivedSource);
+      await syncMentionsForPage(storage, slug, page.markdown_body, derivedSource);
+      if (typedLinksEnabled()) {
+        await syncTypedLinksForPage(storage, slug, page.type, page.compiled_truth, derivedSource);
+      }
+      if (linkVerbInferEnabled()) {
+        await syncVerbLinksForPage(storage, slug, page.type, page.markdown_body, derivedSource);
+      }
+      await syncAttendanceForPage(storage.engine(), { slug, type: page.type, body: page.markdown_body, compiledTruth: page.compiled_truth, sourceId: page.source_id, contentHash: page.content_hash });
+      await syncBodyTimelineForPage(storage, slug);
+      await stampLinksExtracted(storage.engine(), slug, derivedSource); // watermark (mig 051)
+      const facts = await reconcileFactsForPage(storage, slug, page.content_hash, derivedSource);
+      supersededRows = facts.superseded_rows ?? [];
+      await syncTakesForPage(storage, slug);
+      await mirrorPage(storage, page, { remote, timingLabel: "page_revert" });
+    }
+    return supersededRows.length ? { superseded_rows: supersededRows } : {};
+  });
 }
 
 async function callPageRevert(
@@ -2940,31 +3101,8 @@ async function callPageRevert(
     ...writePrecondition("page_revert", args),
     ...(principal !== undefined ? { writtenByPrincipal: principal } : {}),
   });
-  let supersededRows: number[] = [];
-  if (r.reverted) {
-    // The body changed — refresh links, mentions, facts, and the search mirror,
-    // exactly as a normal page_put would.
-    const page = await getPage(storage, r.slug);
-    if (page) {
-      const derivedSource = page.source_id;
-      await syncWikilinksForPage(storage, r.slug, page.markdown_body, derivedSource);
-      await syncMentionsForPage(storage, r.slug, page.markdown_body, derivedSource);
-      if (typedLinksEnabled()) {
-        await syncTypedLinksForPage(storage, r.slug, page.type, page.compiled_truth, derivedSource);
-      }
-      if (linkVerbInferEnabled()) {
-        await syncVerbLinksForPage(storage, r.slug, page.type, page.markdown_body, derivedSource);
-      }
-      await syncAttendanceForPage(storage.engine(), { slug: r.slug, type: page.type, body: page.markdown_body, compiledTruth: page.compiled_truth, sourceId: page.source_id, contentHash: page.content_hash });
-      await syncBodyTimelineForPage(storage, r.slug);
-      await stampLinksExtracted(storage.engine(), r.slug, derivedSource); // watermark (mig 051)
-      const facts = await reconcileFactsForPage(storage, r.slug, page.content_hash, derivedSource);
-      supersededRows = facts.superseded_rows ?? [];
-      await syncTakesForPage(storage, r.slug);
-      await mirrorPage(storage, page, { remote: isPublic || writeSource !== undefined, timingLabel: "page_revert" });
-    }
-  }
-  return jsonResult({ ok: true, ...r, ...(supersededRows.length ? { superseded_rows: supersededRows } : {}) });
+  const derived = !r.reverted ? {} : await afterPageRevert(storage, r.slug, isPublic || writeSource !== undefined);
+  return jsonResult({ ok: true, ...r, ...derived });
 }
 
 function oldBodyRefused(what: string, suggestion: string): OperationError {
@@ -3081,7 +3219,8 @@ async function callPageGet(
   // + best-effort; awaited because memrain is single-holder (no fire-and-forget
   // drain needed). page_get is the unambiguous page-surface op; search hits are
   // chunk/document-level and don't carry a page slug, so they don't feed it.
-  if (touchRetrieval) await bumpLastRetrievedAt(storage.engine(), [page.slug], page.source_id);
+  // The next part of a long page (`offset`) is the same opening.
+  if (touchRetrieval && !(Number(args["offset"]) > 0)) await bumpLastRetrievedAt(storage.engine(), [page.slug], page.source_id);
   const { version, ...row } = page;
   // A page the content-sanity gate hid from search keeps it hidden here too:
   // a non-operator gets the page without its body unless an admin asks for it.
@@ -3191,11 +3330,19 @@ async function callPageList(
   if (readSources !== undefined) opts.sourceIds = readSources;
   opts.includeBody = args["include_body"] !== false;
   if (typeof args["slug_prefix"] === "string") opts.slugPrefix = args["slug_prefix"];
+  if (typeof args["name"] === "string" && args["name"].trim() !== "") opts.name = args["name"].trim();
+  if (args["where"] !== undefined) {
+    // A filter on a field answers what the field holds: no one who is not shown the fields may ask.
+    if (redact) throw new OperationError("permission_denied", "page_list: `where` needs a key of this memory", "List the pages without where.");
+    opts.where = pageFieldFilter(args["where"]);
+  }
   const { pages, next_cursor, complete } = await listPagesPage(storage, {
     ...opts, excludeDiary: remote,
     ...(typeof args["cursor"] === "string" ? { cursor: args["cursor"] } : {}),
   });
-  const visible = await applyQuarantineVisibility(storage.engine(), pages, untrusted);
+  const shown = await applyQuarantineVisibility(storage.engine(), pages, untrusted);
+  // The fields of a quarantined page are withheld, so it is not found by them either.
+  const visible = opts.where ? shown.filter((p) => p["notice"] !== "page_quarantined") : shown;
   const out = redact ? visible.map(redactQuarantinePage) : visible;
   return jsonResult({ ok: true, pages: out, next_cursor, complete });
 }
@@ -3468,7 +3615,7 @@ async function callResolveSlugs(
   }
   const exact = args["exact"] === true;
   const limit = typeof args["limit"] === "number" ? args["limit"] : 5;
-  const opts: Parameters<typeof resolveSlugs>[2] = { exact, excludeDiary: remote, matchEmail: !redact,
+  const opts: Parameters<typeof resolveSlugs>[2] = { exact, excludeDiary: remote, matchContact: !redact,
     limit: exact ? Math.max(2, limit) : limit,
   };
   if (readSources !== undefined) opts.sourceIds = readSources;
@@ -3635,11 +3782,13 @@ function seesPrincipal(opts: DispatchOptions): boolean {
 /** What request_tools, whoami and get_skill need to know about this caller's tool packs. */
 function packContext(opts: DispatchOptions): RequestToolsContext {
   const callable = opts.toolCallable ?? callerCanCall(opts);
+  // Only /mcp has a tools/list to narrow; the CLI and in-process callers keep no packs.
+  const key = opts.mcpIngress === true ? opts.toolPackKey ?? null : null;
   return {
     // The transport's predicate does not read the owner; dispatch has.
-    callable: (tool) => callable(tool) && ownerRefusal(tool, opts.ownerGate) === null,
-    // Only /mcp has a tools/list to narrow; the CLI and in-process callers keep no packs.
-    key: opts.mcpIngress === true ? opts.toolPackKey ?? null : null,
+    callable: (tool) => callable(tool, opts.ownerGate) && ownerRefusal(tool, opts.ownerGate) === null,
+    key,
+    start: startTools(opts.authInfo?.toolList, key !== null && callable("request_tools")),
     ...(opts.notifyToolListChanged !== undefined ? { notify: opts.notifyToolListChanged } : {}),
   };
 }
@@ -4319,6 +4468,29 @@ async function callFindExperts(
   return jsonResult({ ok: true, experts });
 }
 
+/** Everything kept about one entity that disagrees: its traits, its numbers, and the pages marked as contradicting its page. */
+async function entityContradictions(storage: Storage, entitySlug: string, readSources: string[] | undefined, remote: boolean): Promise<ToolCallResult> {
+  const engine = storage.engine();
+  const scope = { ...(readSources !== undefined ? { sourceIds: readSources } : {}), remote };
+  const [traits, typed, edges] = await Promise.all([
+    findTraitConflicts(engine, entitySlug, scope),
+    findTypedConflicts(engine, { ...scope, entitySlug }),
+    findContradictions(storage, { ...scope, slug: entitySlug, limit: 200 }),
+  ]);
+  const ids = [...typed.groups.flatMap((g) => g.claims.map((c) => c.id)), ...traits.flatMap((t) => t.values.flatMap((v) => v.facts.map((f) => String(f.id))))];
+  const { facts: external } = await readExternalTrust(engine, { facts: ids }, readSources);
+  const framed = <T extends { id: string | number; fact: string }>(f: T) => (external.has(Number(f.id)) ? { ...f, fact: frameExternal(f.fact), trust: "external" } : f);
+  return jsonResult({
+    ok: true, entity_slug: entitySlug,
+    traits: traits.map((t) => ({ ...t, values: t.values.map((v) => ({
+      ...v, ...(v.facts.every((f) => external.has(f.id)) ? { value: frameExternal(v.value), trust: "external" } : {}), facts: v.facts.map(framed),
+    })) })),
+    typed: typed.groups.map((g) => ({ ...g, claims: g.claims.map(framed) })),
+    contradictions: edges.filter((c) => (c.source_slug === entitySlug || c.target_slug === entitySlug) && !(remote && isDiaryLink(c))),
+    ...(typed.truncated ? { truncated: true } : {}),
+  });
+}
+
 async function callFindContradictions(
   storage: Storage,
   args: Record<string, unknown>,
@@ -4338,7 +4510,12 @@ async function callFindContradictions(
       claims: group.claims.map(claim => trust.facts.has(Number(claim.id)) ? { ...claim, fact: frameExternal(claim.fact), trust: "external" } : claim),
     })), truncated: result.truncated });
   }
-  if (args.entity_slug !== undefined) throw new OperationError("invalid_params", "entity_slug requires typed mode");
+  if (typeof args.entity_slug === "string") {
+    if (args.slug !== undefined || args.severity !== undefined) {
+      throw new OperationError("invalid_params", "find_contradictions: entity_slug goes without slug and severity", "Pass entity_slug alone for one entity.");
+    }
+    return await entityContradictions(storage, args.entity_slug, readSources, remote);
+  }
   const opts: FindContradictionsOptions = { remote };
   if (typeof args["slug"] === "string") opts.slug = args["slug"];
   if (typeof args["limit"] === "number") opts.limit = args["limit"];
@@ -4598,6 +4775,11 @@ async function callAgentActions(storage: Storage, tool: string, args: Record<str
     if (!isAgentVerb(v)) throw new OperationError("invalid_params", `${tool}: \`verb\` must be one of ${AGENT_VERBS.join(", ")}`, "Pass the outside action you mean.");
     return v;
   };
+  const requestId = (): string | undefined => {
+    const rid = str("request_id");
+    if (rid !== undefined && (rid.length < 8 || rid.length > 100)) throw new OperationError("invalid_params", `${tool}: \`request_id\` must be 8 to 100 characters`, "Pass a UUID.");
+    return rid;
+  };
   const to = args["to"];
   if (to !== undefined && !isRecipientClass(to)) throw new OperationError("invalid_params", `${tool}: \`to\` takes self, household, known or new`, "Pass one of them, or omit it.");
   if ((tool === "policy_reserve" || tool === "log_action") && caller.writeSource === "") {
@@ -4611,24 +4793,23 @@ async function callAgentActions(storage: Storage, tool: string, args: Record<str
   }
   if (tool === "policy_reserve") {
     const verb = verbOf(true)!;
+    const rid = requestId();
     const amount = parseAmount(tool, args["amount"], args["currency"]);
     if (!amount) throw new OperationError("invalid_params", "policy_reserve: `amount` and `currency` are required", "Pass e.g. amount 40, currency USD.");
     const summary = str("summary");
     if (!summary) throw new OperationError("invalid_params", "policy_reserve: `summary` is required", "Say what you are about to do, at most 200 characters.");
-    const rid = str("request_id");
-    return jsonResult({ ok: true, ...await policyReserve(engine, caller, { verb, amount, summary: summary.slice(0, 200), ...(str("merchant") ? { merchant: str("merchant")!.slice(0, 200) } : {}), ...(to ? { to } : {}), ...(str("harness") ? { harness: str("harness")!.slice(0, 100) } : {}), ...(rid ? { request_id: rid.slice(0, 100) } : {}) }) });
+    return jsonResult({ ok: true, ...await policyReserve(engine, caller, { verb, amount, summary: summary.slice(0, 200), ...(str("merchant") ? { merchant: str("merchant")!.slice(0, 200) } : {}), ...(to ? { to } : {}), ...(str("harness") ? { harness: str("harness")!.slice(0, 100) } : {}), ...(rid ? { request_id: rid } : {}) }) });
   }
   if (tool === "log_action") {
     const verb = verbOf(true)!;
     const num = (k: string) => (typeof args[k] === "number" ? args[k] as number : undefined);
-    if (args["status"] !== undefined && !["proposed", "done", "failed", "cancelled"].includes(args["status"] as string)) {
-      throw new OperationError("invalid_params", "log_action: `status` takes proposed, done, failed or cancelled", "Pass one of them, or omit it for done.");
+    if (args["status"] !== undefined && !(ACTION_STATUSES as readonly unknown[]).includes(args["status"])) {
+      throw new OperationError("invalid_params", "log_action: `status` takes proposed, done, failed, cancelled or reversed", "Pass one of them, or omit it for done.");
     }
     if (args["saved_period"] !== undefined && !["once", "monthly", "yearly"].includes(args["saved_period"] as string)) {
       throw new OperationError("invalid_params", "log_action: `saved_period` takes once, monthly or yearly", "Pass one of them with saved.");
     }
-    const rid = str("request_id");
-    if (rid !== undefined && (rid.length < 8 || rid.length > 100)) throw new OperationError("invalid_params", "log_action: `request_id` must be 8 to 100 characters", "Pass a UUID.");
+    const rid = requestId();
     return jsonResult(await logAction(engine, caller, {
       verb,
       ...(str("summary") ? { summary: str("summary")! } : {}),
@@ -4643,25 +4824,32 @@ async function callAgentActions(storage: Storage, tool: string, args: Record<str
       ...(num("minutes_saved") !== undefined ? { minutes_saved: num("minutes_saved")! } : {}),
       ...(Array.isArray(args["evidence"]) ? { evidence: (args["evidence"] as unknown[]).filter((e): e is string => typeof e === "string") } : {}),
       ...(str("action_id") ? { action_id: str("action_id")! } : {}),
+      ...(str("supersedes") ? { supersedes: str("supersedes")! } : {}),
       ...(rid ? { request_id: rid } : {}),
     }));
   }
   // ledger
   const since = parseLedgerSince(args["since"], "ledger");
   const one = str("action_id") ?? str("request_id");
+  const counterparty = str("counterparty");
   if (one !== undefined || args["entries"] === true) {
+    const limit = Number.isInteger(args["limit"]) && (args["limit"] as number) >= 1 && (args["limit"] as number) <= 200 ? args["limit"] as number : 50;
     const rows = await ledgerEntries(engine, caller, {
       since: one !== undefined ? new Date(0) : since,
       ...(str("verb") ? { verb: str("verb")! } : {}),
       ...(str("status") ? { status: str("status")! } : {}),
-      limit: Number.isInteger(args["limit"]) && (args["limit"] as number) >= 1 && (args["limit"] as number) <= 200 ? args["limit"] as number : 50,
+      ...(counterparty ? { counterparty } : {}),
+      ...(str("before") ? { before: str("before")! } : {}),
+      // One more than asked, to know whether there is a next page.
+      limit: limit + 1,
       ...(str("action_id") ? { actionId: str("action_id")! } : {}),
       ...(str("request_id") ? { requestId: str("request_id")! } : {}),
     });
     if (one !== undefined && rows.length === 0) throw new OperationError("not_found", "ledger: no action with that id that you can read", "Check the id; a lost log_action that never landed has none.");
-    return jsonResult({ ok: true, entries: rows });
+    const entries = rows.slice(0, limit);
+    return jsonResult({ ok: true, entries, ...(rows.length > limit ? { next_before: entries.at(-1)!["action_id"] } : {}) });
   }
-  return jsonResult({ ok: true, ...await ledgerTotals(engine, caller, since) });
+  return jsonResult({ ok: true, ...await ledgerTotals(engine, caller, since, counterparty ? { counterparty } : {}) });
 }
 
 /** `propose_jobs` (core/onboard/propose.ts): list, accept or decline. */
@@ -4693,7 +4881,7 @@ async function callFirstSession(storage: Storage, args: Record<string, unknown>,
  * `learned` (core/learning/learned.ts): list, keep or undo. Undo runs each
  * owning path with the owner's authority in the item's own source.
  */
-async function callLearned(
+export async function callLearned(
   storage: Storage,
   args: Record<string, unknown>,
   readSources: string[] | undefined,
@@ -4701,38 +4889,49 @@ async function callLearned(
 ): Promise<ToolCallResult> {
   const engine = storage.engine();
   const action = (args["action"] ?? "list") as string;
+  const kinds = Array.isArray(args["kinds"]) ? args["kinds"] : undefined;
+  if (kinds?.some((k) => !(LEARNED_KINDS as readonly unknown[]).includes(k))) {
+    throw new OperationError("invalid_params", `learned: \`kinds\` takes ${LEARNED_KINDS.join(", ")}`, "Drop the unknown kind.");
+  }
+  if (args["all"] === true && (action !== "keep" || args["ids"] !== undefined)) {
+    throw new OperationError("invalid_params", "learned: `all` goes with action keep and without `ids`", "Pass {action: \"keep\", all: true}, or name the ids.");
+  }
+  if (action === "list" || action === "days") {
+    if (args["ids"] !== undefined || args["versions"] !== undefined || args["dry_run"] !== undefined) {
+      throw new OperationError("invalid_params", "learned: `ids`, `versions` and `dry_run` go with action keep or undo", "Pass action: \"keep\" or \"undo\" with the item ids.");
+    }
+  }
+  if (action === "days") {
+    const since = args["since"] === undefined ? new Date(Date.now() - 30 * 86_400_000) : parseSince(args["since"]);
+    return jsonResult({ ok: true, since: since.toISOString(), days: await learnedDays(engine, since, readSources, nightWindow().zone) });
+  }
   if (action === "list") {
-    if (args["ids"] !== undefined || args["dry_run"] !== undefined) {
-      throw new OperationError("invalid_params", "learned: `ids` and `dry_run` go with action keep or undo", "Pass action: \"keep\" or \"undo\" with the item ids.");
-    }
-    const kinds = Array.isArray(args["kinds"]) ? args["kinds"] : undefined;
-    if (kinds?.some((k) => !(LEARNED_KINDS as readonly unknown[]).includes(k))) {
-      throw new OperationError("invalid_params", `learned: \`kinds\` takes ${LEARNED_KINDS.join(", ")}`, "Drop the unknown kind.");
-    }
     const since = parseSince(args["since"]);
     await deriveLearned(engine, since, readSources, kinds as LearnedKind[] | undefined);
     const limit = typeof args["limit"] === "number" ? args["limit"] : LEARNED_DEFAULT_LIMIT;
     return jsonResult({ ok: true, ...await readLearned(engine, { since, sourceIds: readSources, limit, ...(kinds ? { kinds: kinds as LearnedKind[] } : {}) }) });
   }
-  const ids = args["ids"];
+  const all = args["all"] === true ? await shownChanges(engine, readSources, kinds as LearnedKind[] | undefined, LEARNED_MAX_LIMIT) : null;
+  const ids = all ? all.ids : args["ids"];
+  if (all?.total === 0) return jsonResult({ ok: true, action, results: [] });
   if (!Array.isArray(ids) || ids.length === 0 || ids.length > 100 || ids.some((i) => !Number.isSafeInteger(i) || (i as number) < 1)) {
     throw new OperationError("invalid_params", "learned: `ids` must be 1 to 100 item ids from the list", "Pass the ids learned listed.");
   }
   if (args["dry_run"] === true && action !== "undo") {
     throw new OperationError("invalid_params", "learned: `dry_run` previews undo only", "Drop dry_run, or pass action undo.");
   }
-  const steps: LearnedSteps = {
+  const stepsWithin = (tx: Engine, after: AfterDecision): LearnedSteps => ({
     withdrawFact: async (factId, sourceId, reason) => {
-      const r = await forgetFact(storage, factId, { reason }, [sourceId]);
+      after.push(async () => invalidateHotMemoryMeta());
+      const r = await forgetFact(new Storage(tx), factId, { reason }, [sourceId]);
       if (r.contested) return `a more trusted copy of the claim needs the owner's trust decision (proposal ${r.contested.proposal_id})`;
       if (!r.found) return "the fact is gone from that source";
-      if (r.forgotten) invalidateHotMemoryMeta();
       return null;
     },
     setTake: async (takeKey, status, sourceId) =>
-      (await setTakeStatus(engine, takeKey, status, [sourceId])).updated ? null : "the take is no longer in that source",
+      (await setTakeStatus(tx, takeKey, status, [sourceId], { queuedOnly: true })).updated ? null : "the take was already answered, or is no longer in that source; nothing was changed",
     revertFilledPage: async (slug, sourceId, filled, reason, dryRun) => {
-      const head = await engine.query<{ v: number | null }>(
+      const head = await tx.query<{ v: number | null }>(
         // scope: one page's history in the item's own source
         `SELECT max(version_n)::int AS v FROM page_versions WHERE slug = $1 AND source_id = $2`, [slug, sourceId]);
       const current = head.rows[0]?.v ?? null;
@@ -4740,23 +4939,48 @@ async function callLearned(
       if (current !== filled) return `the page was edited since it was filled (now version ${current}, filled at ${filled}); choose a version with page_versions and page_revert`;
       if (filled < 2) return "the enrichment pass created this page; delete it with page_delete if it is wrong";
       if (dryRun) return null;
-      const r = await callPageRevert(storage, { slug, version: filled - 1, expected_version: filled, reason }, sourceId, false, principal);
-      if (r.isError) return r.content[0]!.text.slice(0, 300);
-      return (JSON.parse(r.content[0]!.text) as { reverted?: boolean }).reverted === true ? null : "the page could not be reverted to the version before it was filled; choose a version with page_versions and page_revert";
-    },
-    rejectDuplicate: async (sourceId, members) => {
-      const scan = await scanEntityPages(engine, { sourceIds: [sourceId] });
-      const pages = members.map((m) => entityPageOf(scan, sourceId, m)).filter((p) => p !== undefined);
-      if (pages.length < 2) return "those pages are no longer all there";
-      for (let i = 0; i < pages.length; i++) for (let j = i + 1; j < pages.length; j++) await recordRejection(engine, pages[i]!, pages[j]!, principal);
+      const r = await revertPage(new Storage(tx), slug, filled - 1, undefined, sourceId, { expectedVersion: filled, changeReason: reason, writtenByPrincipal: principal });
+      if (!r.reverted) return "the page could not be reverted to the version before it was filled; choose a version with page_versions and page_revert";
+      after.push(() => afterPageRevert(storage, slug, true));
       return null;
     },
-  };
+    rejectDuplicate: async (sourceId, members) => {
+      const scan = await scanEntityPages(tx, { sourceIds: [sourceId], slugs: members });
+      const pages = members.map((m) => entityPageOf(scan, sourceId, m)).filter((p) => p !== undefined);
+      if (pages.length < 2) return "those pages are no longer all there";
+      for (let i = 0; i < pages.length; i++) for (let j = i + 1; j < pages.length; j++) await recordRejection(tx, pages[i]!, pages[j]!, principal);
+      return null;
+    },
+    removeNightPage: async (slug, sourceId, listed, reason, dryRun) => {
+      // The page first, then the pin: the order in which the night saves an answer.
+      await lockPageSlugs(tx, slug);
+      const pinned = await refuseIfPinned(tx, slug).then(() => false, (e: unknown) => {
+        if (e instanceof StandingAnswerPinned) return true;
+        throw e;
+      });
+      if (pinned) return "the answer is pinned; take the pin off the question first";
+      const head = (await tx.query<{ v: number; writer: string | null; made: string | null }>(
+        // scope: one page's history in the item's own source
+        `SELECT version_n::int AS v, written_by AS writer,
+                (SELECT floor(extract(epoch FROM f.written_at))::bigint::text FROM page_versions f WHERE f.slug = $1 AND f.source_id = $2 AND f.version_n = 1) AS made
+           FROM page_versions WHERE slug = $1 AND source_id = $2 ORDER BY version_n DESC LIMIT 1`, [slug, sourceId])).rows[0];
+      if (!head) return "the page has no history in that source";
+      if (head.writer !== listed.writer) return "the page was edited since the night wrote it; delete it with page_delete if it is wrong";
+      if (!Number.isSafeInteger(listed.version)) return "the undo does not say which version of the page was shown; list it again, look at it, and send that version with the undo";
+      if (head.v !== listed.version || (head.made !== null && head.made !== listed.made)) return "the page was written again since it was listed; list it again and look at it first";
+      if (dryRun) return null;
+      await deletePage(new Storage(tx), slug, undefined, sourceId, { expectedVersion: head.v, changeReason: reason, writtenByPrincipal: principal });
+      after.push(() => finishWrite(slug, async () => { await removeGonePageFromSearch(storage, slug); return {}; }));
+      return null;
+    },
+    dropPromise: async (loopId, sourceId, dryRun) =>
+      (await closeLoop(tx, [sourceId], loopId, "dropped", { dryRun })) ? null : "the promise is no longer open in that source",
+  });
   const results = await decideLearned(engine, {
-    ids: ids as number[], action: action as "keep" | "undo", sourceIds: readSources, decidedBy: principal,
+    ids: ids as number[], versions: (args["versions"] ?? {}) as Record<string, unknown>, action: action as "keep" | "undo", sourceIds: readSources, decidedBy: principal,
     reason: typeof args["reason"] === "string" && args["reason"].trim() ? args["reason"].trim() : null, dryRun: args["dry_run"] === true,
-  }, steps);
-  return jsonResult({ ok: true, action, ...(args["dry_run"] === true ? { dry_run: true } : {}), results });
+  }, stepsWithin);
+  return jsonResult({ ok: true, action, ...(args["dry_run"] === true ? { dry_run: true } : {}), results, ...(all && all.total > ids.length ? { remaining: all.total - ids.length, next_step: "Call it again to keep the rest." } : {}) });
 }
 
 async function callGetBrainIdentity(
@@ -4775,14 +4999,14 @@ async function callWhoami(
   readSources: string[] | undefined,
   isPublic: boolean,
   access: CallerAccess,
-  memberSources: MemberSources | null = null,
-  toolPacks: ReturnType<typeof toolPacksReport> = null,
+  memberSources: MemberSources | null,
+  packs: RequestToolsContext,
   explain: unknown = undefined,
   ownerGate?: OwnerGate,
 ): Promise<ToolCallResult> {
   const caller = { authInfo, isPublic, forbidPublic: isPublicMcpToolForbidden, ...(ownerGate !== undefined ? { ownerGate } : {}) };
   const explained = explain === undefined ? undefined
-    : explainTools(explain, { ...caller, loadedPacks: toolPacks?.loaded ?? [] });
+    : explainTools(explain, { ...caller, listed: listedTools(packs) });
   const capabilities = await describeCaller(storage.engine(), caller);
   return jsonResult({
     ok: true,
@@ -4797,7 +5021,7 @@ async function callWhoami(
     // A member is told when the owner reads its personal source (core/member-isolation.ts).
     ...(authInfo?.memberId !== undefined && !access.owner ? ownerReadsMembersNotice(memberSources) : {}),
     ...capabilities,
-    tool_packs: toolPacks,
+    tool_packs: toolPacksReport(packs),
     ...(explained ? { explain: explained } : {}),
   });
 }
@@ -4862,7 +5086,7 @@ async function callQuery(
   });
   const exclusions = parseSearchExclusions(q, "query");
   const searchQ = exclusions.hasExclusions ? exclusions.cleanQuery : q;
-  const pageFilters = searchPageFilters(args);
+  const pageFilters = await searchPageFilters(storage, args);
   const minTrust = parseMinTrust(args["min_trust"], "query");
   const refineRaw = typeof args["refine"] === "string" ? args["refine"] : "";
   // Exclusions in `refine` join those in `q`; the refine search gets the rest.
@@ -4877,7 +5101,7 @@ async function callQuery(
       "Drop `refine`, or drop `window` and read neighbours with get_chunks.",
     );
   }
-  const typeNotice = await pageTypeNotice(storage, pageFilters, readSources, !isOperator);
+  const typeNotice = await pageTypeNotice(storage, args["types"], readSources, !isOperator);
   // since/until bound every arm of the result: the hits, the facts block and
   // the superseded_claim marks.
   const since = isoDateBound("query", args, "since");
@@ -4908,14 +5132,16 @@ async function callQuery(
     diagnostic?.mark("refinement");
     const fenced = await fenceOwnerOnlyHits(storage.engine(), fenceDiaryHits(hits, !remote), remote);
     const uncut = exclude ? dropExcludedRows(fenced, exclude).slice(0, refineK) : fenced;
+    const shown = exclude || typeof args["token_budget"] === "number" ? uncut
+      : await matchingPassages(storage, uncut, `${searchQ} ${refine}`, readSources, undefined, isOperator);
     const visible = await frameSearchHits(storage,
-      capHitSnippets(uncut, searchSnippetChars(), readSources), readSources,
+      capHitSnippets(shown, searchSnippetChars(), readSources), readSources,
       typeof args["token_budget"] === "number" ? args["token_budget"] : undefined);
     const ledger = await queryFactsForResult(storage, searchQ, visible, readSources, remote,
       typeof args["token_budget"] === "number" ? args["token_budget"] : undefined, minTrust, dateBounds, exclude, pageFilters.kind);
     ledger.hits = await superseded(ledger.hits);
     diagnostic?.mark("projection");
-    const refineSignals = await termSignals(storage, searchQ, withShownText(ledger.hits, uncut), readSources, isOperator, dateBounds,
+    const refineSignals = await termSignals(storage, searchQ, withShownText(ledger.hits, uncut, shown), readSources, isOperator, dateBounds,
       { hits: ledger.hits, facts: ledger.facts });
     return jsonResult({
       ok: true,
@@ -4973,6 +5199,10 @@ async function callQuery(
   if (embedQuery) searchOpts.embedQuery = embedQuery;
   const budget = resolveSearchKnobs(searchOpts).tokenBudget;
   if (exclude) widenForExclusions(searchOpts);
+  const windowRadius = typeof args["window"] === "number" ? Math.min(2, Math.max(0, Math.floor(args["window"]))) : 0;
+  // A window asks for the chunk and its neighbours, a budget of the caller's own for whole chunks within it.
+  const passages = !exclude && windowRadius === 0 && typeof args["token_budget"] !== "number";
+  if (passages) searchOpts.tokenBudget = Number.MAX_SAFE_INTEGER;
   let meta: SearchMeta | undefined;
   searchOpts.onMeta = (m) => {
     meta = m;
@@ -4984,7 +5214,8 @@ async function callQuery(
   // Diary fence for the non-operator caller (mirrors callSearch).
   const fenced = await fenceOwnerOnlyHits(storage.engine(), fenceDiaryHits(hitsOffset, !remote), remote);
   const uncut = exclude ? dropExcludedRows(fenced, exclude).slice(offset, offset + k) : fenced;
-  const snippets = capHitSnippets(uncut, searchSnippetChars(), readSources);
+  const shown = passages ? await matchingPassages(storage, uncut, searchQ, readSources, budget, isOperator) : uncut;
+  const snippets = capHitSnippets(shown, searchSnippetChars(), readSources);
   const hits = await frameSearchHits(storage, snippets, readSources, budget);
   const ledger = await queryFactsForResult(storage, searchQ, hits, readSources, remote, budget, minTrust, dateBounds, exclude, pageFilters.kind);
   ledger.hits = await superseded(ledger.hits);
@@ -4992,7 +5223,6 @@ async function callQuery(
   const metaOut = responseSearchMeta(meta, ledger.hits, isOperator);
   // Neighbour windows only take what a token budget leaves after the hits and
   // the facts block, so the cap holds with them attached.
-  const windowRadius = typeof args["window"] === "number" ? Math.min(2, Math.max(0, Math.floor(args["window"]))) : 0;
   const windowBudget = budget;
   const outHits = windowRadius > 0
     ? await withChunkWindows(storage.engine(), ledger.hits, windowRadius, {
@@ -5000,7 +5230,7 @@ async function callQuery(
         ...(windowBudget !== undefined ? { tokenRoom: windowBudget - ledger.used } : {}),
       })
     : ledger.hits;
-  const signals = await termSignals(storage, searchQ, withShownText(ledger.hits, uncut), readSources, isOperator, searchOpts,
+  const signals = await termSignals(storage, searchQ, withShownText(ledger.hits, uncut, shown), readSources, isOperator, searchOpts,
     { hits: outHits, facts: ledger.facts });
   return jsonResult({ ok: true, ...spendNoticeField(metaOut?.degraded), hits: outHits, facts: ledger.facts, ...typeNotice, ...(metaOut ? { meta: metaOut } : {}), ...signals,
     ...(ledger.truncated ? { facts_truncated: true } : {}),
@@ -5270,8 +5500,14 @@ async function callContextPack(
     const top = (await proposeJobs(storage.engine(), { sourceIds: readSources })).jobs[0] ?? null;
     firstSession = firstSessionSection(top);
   }
-  const text = renderSessionText(pack, { rules, profile, firstSession });
-  return jsonResult({ ok: true, ...pack, ...(rules ? { rules } : {}), ...(profile ? { profile } : {}), ...(firstSession ? { first_session: firstSession } : {}), text });
+  const policy = rulesReader !== null ? await policyNotice(storage.engine(), rulesReader.member) : null;
+  // `learned` itself is for the owner only and closed here under folder rules, so nobody else is told about it.
+  const learned = rulesReader?.owner && !folderRestricted() ? await learnedLine(storage.engine(), readSources ?? await learnedNoteSources(storage.engine())) : null;
+  const text = renderSessionText(pack, { rules, profile, firstSession, policy: policy?.text ?? null, learned: learned?.text ?? null });
+  return jsonResult({
+    ok: true, ...pack, ...(rules ? { rules } : {}), ...(profile ? { profile } : {}), ...(firstSession ? { first_session: firstSession } : {}),
+    ...(policy ? { policy: { rules: policy.rules, changed: policy.changed } } : {}), ...(learned ? { learned: { count: learned.count, questions: learned.questions, ...(learned.more ? { more: true } : {}) } } : {}), text,
+  });
 }
 
 async function callAdvisor(
@@ -5308,7 +5544,7 @@ async function callListConcepts(
 
 async function callTakeMutation(
   storage: Storage,
-  tool: "takes_add" | "takes_update" | "takes_resolve",
+  tool: "takes_add" | "takes_update" | "takes_supersede" | "takes_resolve",
   args: Record<string, unknown>,
   options: DispatchOptions,
   sourceIds: string[] | undefined,
@@ -5318,7 +5554,7 @@ async function callTakeMutation(
 ): Promise<ToolCallResult> {
   if (options.isPublic) throw new OperationError("permission_denied", "Canonical take writes are unavailable to the static public bearer");
   const fields = tool === "takes_resolve" ? ["quality", "evidence", "value", "unit"]
-    : ["claim", "kind", "weight", "since", "until", "source", ...(tool === "takes_add" ? ["holder"] : ["active"])];
+    : ["claim", "kind", "weight", "since", "until", "source", tool === "takes_update" ? "active" : "holder"];
   const mutation = { op: tool.slice("takes_".length),
     ...(tool !== "takes_add" ? { rowNum: args.row_num } : {}),
     ...Object.fromEntries(fields.filter(key => args[key] !== undefined).map(key => [key, args[key]])),
@@ -5329,10 +5565,11 @@ async function callTakeMutation(
     excludeDiary: remote, dryRun: args.dry_run === true,
     planHash: args.plan_hash as string | undefined, reason: args.reason as string | undefined,
   });
-  const derived = result.dry_run ? {} : await afterPageWrite(storage, result, writeSource,
-    options.isPublic ?? false, remote, tool, args.wait_for_index === true, true);
-  const trust = await readExternalTrust(storage.engine(), { pages: [result.slug] }, sourceIds);
-  const external = remote || options.authInfo !== undefined || trust.pages.has(result.slug);
+  const derived = result.dry_run ? {} : await finishWrite(result.slug, () => afterPageWrite(storage, result, writeSource,
+    options.isPublic ?? false, remote, tool, args.wait_for_index === true, true));
+  // Unread trust counts as external: the take is saved, so this cannot fail the call.
+  const trust = await readExternalTrust(storage.engine(), { pages: [result.slug] }, sourceIds).catch(() => null);
+  const external = remote || options.authInfo !== undefined || trust === null || trust.pages.has(result.slug);
   const rowDiff = external ? { ...result.row_diff,
     before: result.row_diff.before === null ? null : frameExternal(result.row_diff.before),
     after: result.row_diff.after === null ? null : frameExternal(result.row_diff.after),
@@ -5371,6 +5608,7 @@ async function callListTakes(
     opts.holder = args["holder"];
   if (args["sort"] === "weight" || args["sort"] === "generated_at")
     opts.sort = args["sort"];
+  if ((TAKE_STATES as readonly unknown[]).includes(args["state"])) opts.state = args["state"] as TakeState;
   if (typeof args["offset"] === "number") opts.offset = args["offset"];
   if (typeof args["limit"] === "number") opts.limit = args["limit"];
   if (readSources !== undefined) opts.sourceIds = readSources;
@@ -5436,8 +5674,11 @@ async function callTakesScorecard(
   if (typeof args["until"] === "string" && args["until"]) opts.until = args["until"];
   if (readSources !== undefined) opts.sourceIds = readSources;
   if (takesHolders) opts.holderAllowList = takesHolders;
-  const scorecard = await getTakesScorecard(storage.engine(), opts);
-  return jsonResult({ ok: true, scorecard });
+  const engine = storage.engine();
+  const scorecard = await getTakesScorecard(engine, opts);
+  const narrowed = [opts.domain, opts.holder, opts.since, opts.until].some((v) => v !== undefined);
+  const record = narrowed ? null : await getTakesRecord(engine, { sourceIds: opts.sourceIds, holderAllowList: opts.holderAllowList, excludeDiary });
+  return jsonResult({ ok: true, scorecard: { ...scorecard, few: scorecard.correct + scorecard.incorrect < FEW_RESULTS }, ...(record ? { by_holder: record.holders, by_source: record.sources } : {}) });
 }
 
 async function callTakesCalibration(
@@ -5641,11 +5882,12 @@ async function callSkillsManage(storage: Storage, args: Record<string, unknown>,
 
 /** People and company page titles the caller may read, for the private-name check. */
 async function knownEntityNames(storage: Storage, readSources: string[] | undefined): Promise<string[]> {
-  const params: unknown[] = [];
+  const kinds = await pageKinds(storage.engine());
+  const params: unknown[] = [[...typesOfNature(kinds, "person"), ...typesOfNature(kinds, "company")]];
   const scope = andSourceScope("source_id", readSources, params);
   const r = await storage.engine().query<{ title: string }>(
     // scope: upstream andSourceScope over the caller's read sources; titles only, for a local check
-    `SELECT DISTINCT title FROM pages WHERE type IN ('person', 'company') AND deleted_at IS NULL AND title IS NOT NULL${scope}${andFolderSlug("source_id", "slug")} LIMIT 5000`,
+    `SELECT DISTINCT title FROM pages WHERE type = ANY($1::text[]) AND deleted_at IS NULL AND title IS NOT NULL${scope}${andFolderSlug("source_id", "slug")} LIMIT 5000`,
     params);
   return r.rows.map((x) => x.title);
 }
@@ -6058,6 +6300,22 @@ async function callGetJobProgress(
  * sender's name, so each is framed as outside text; the newest sync age is
  * reported so a stale list never passes for a clean one.
  */
+/** How `person` is matched to a to-do: the addresses and names of the page it means, if the caller may read one, and the words as given. */
+async function loopPersonOf(storage: Storage, asked: string, readSources: string[] | undefined, remote: boolean): Promise<LoopPerson> {
+  const names = [asked.includes("/") ? asked.slice(asked.lastIndexOf("/") + 1).replaceAll("-", " ") : asked];
+  const emails = asked.includes("@") ? [asked] : [];
+  const scope = readSources !== undefined ? { sourceIds: readSources } : {};
+  const hits = asked.includes("@") ? [] : asked.includes("/") ? [{ slug: asked }] : await resolveSlugs(storage, asked, { exact: true, limit: 2, excludeDiary: remote, ...scope });
+  // Two pages of one name: neither's address is the one meant for sure.
+  const page = hits.length === 1 ? await getPage(storage, hits[0]!.slug, readSources) : null;
+  if (page && !(remote && isDiaryPage(page.type, page.slug)) && !(await closedPageSlugs(storage.engine(), [page.slug], remote)).has(page.slug)) {
+    if (page.title) names.push(page.title);
+    const { email, emails: more } = page.compiled_truth;
+    emails.push(...[email, ...(Array.isArray(more) ? more : [])].filter((x): x is string => typeof x === "string" && x.includes("@")));
+  }
+  return { names: names.filter((n) => n.trim() !== ""), keys: emails.map(counterpartyKey) };
+}
+
 async function callLoopsList(
   storage: Storage,
   args: Record<string, unknown>,
@@ -6065,10 +6323,13 @@ async function callLoopsList(
   remote: boolean,
 ): Promise<ToolCallResult> {
   const engine = storage.engine();
-  const status = typeof args["status"] === "string" ? args["status"] as LoopStatus | "all" : "open";
+  const id = typeof args["id"] === "number" ? args["id"] : undefined;
+  const person = typeof args["person"] === "string" ? args["person"].trim() : "";
+  const status = typeof args["status"] === "string" ? args["status"] as LoopStatus | "all" : id !== undefined ? "all" : "open";
   const limit = typeof args["limit"] === "number" ? Math.max(1, Math.trunc(Math.min(args["limit"], 200))) : 50;
   // An item is no more open than the page it was read out of. More rows than asked for, so that closed ones do not empty the answer.
-  const listed = await listLoops(engine, readSources, { status, ...(isLoopType(args["type"]) ? { loopType: args["type"] } : {}), limit: 500, remote });
+  const listed = await listLoops(engine, readSources, { status, ...(isLoopType(args["type"]) ? { loopType: args["type"] } : {}), limit: 500, remote,
+    ...(id !== undefined ? { id } : {}), ...(person !== "" ? { person: await loopPersonOf(storage, person, readSources, remote) } : {}) });
   const closed = await closedPageSlugs(engine, listed.flatMap((l) => (l.page_slug === null ? [] : [l.page_slug])), remote);
   const loops = listed.filter((l) => l.page_slug === null || !closed.has(l.page_slug)).slice(0, limit);
   const now = new Date();
@@ -6208,7 +6469,10 @@ async function callSourcesStatus(
   return jsonResult({ ok: true, source, health });
 }
 
-async function callStatusSnapshot(storage: Storage): Promise<ToolCallResult> {
+/** What an app is told when a check could not be read: the error text may name the host. */
+const UNREAD_FOR_APP = "could not be checked; the brain host's log says why";
+
+async function callStatusSnapshot(storage: Storage, reads?: ReadonlySet<string>): Promise<ToolCallResult> {
   const engine = storage.engine();
   const stats = await storage.stats();
   const health = await sharedBrainHealth(engine).catch(async (e: unknown) => {
@@ -6217,7 +6481,7 @@ async function callStatusSnapshot(storage: Storage): Promise<ToolCallResult> {
     return {
       embeddable_chunks: null, embedded_chunks: null, embed_coverage_pct: null, code_chunks: null,
       ...(await operationalHealth(engine)),
-      could_not_check: couldNotCheck("embed-coverage", e).detail,
+      could_not_check: reads === undefined ? couldNotCheck("embed-coverage", e).detail : UNREAD_FOR_APP,
     };
   });
   const clock = await currentDocumentClock(engine);
@@ -6230,7 +6494,7 @@ async function callStatusSnapshot(storage: Storage): Promise<ToolCallResult> {
     stats,
     health,
     cache,
-    worker,
+    worker: worker === null || reads === undefined ? worker : { ...worker, holder: undefined },
   });
 }
 
@@ -6238,8 +6502,9 @@ async function callStatusSnapshot(storage: Storage): Promise<ToolCallResult> {
  * Thin-client doctor: the engine-only check set (no config-file / filesystem
  * checks — those are host concerns the full `memrain doctor` CLI covers).
  */
-async function callRunDoctor(storage: Storage): Promise<ToolCallResult> {
+async function callRunDoctor(storage: Storage, reads?: ReadonlySet<string>): Promise<ToolCallResult> {
   const engine = storage.engine();
+  const why = (e: unknown): string => reads !== undefined ? UNREAD_FOR_APP : e instanceof Error ? e.message : String(e);
   const checks: TenancyCheck[] = [];
   try {
     const stats = await storage.stats();
@@ -6254,7 +6519,7 @@ async function callRunDoctor(storage: Storage): Promise<ToolCallResult> {
       name: "stats",
       ok: false,
       status: "fail",
-      detail: e instanceof Error ? e.message : String(e),
+      detail: why(e),
     });
   }
   try {
@@ -6274,7 +6539,7 @@ async function callRunDoctor(storage: Storage): Promise<ToolCallResult> {
       name: "embed-coverage",
       ok: false,
       status: "fail",
-      detail: e instanceof Error ? e.message : String(e),
+      detail: why(e),
     });
   }
   for (const check of [
@@ -6285,13 +6550,13 @@ async function callRunDoctor(storage: Storage): Promise<ToolCallResult> {
     checkDocumentIdDrift,
   ]) {
     try {
-      checks.push(await check(engine));
+      checks.push(await check(engine, reads));
     } catch (e) {
       checks.push({
         name: check.name,
         ok: false,
         status: "fail",
-        detail: e instanceof Error ? e.message : String(e),
+        detail: why(e),
       });
     }
   }
@@ -6302,7 +6567,7 @@ async function callRunDoctor(storage: Storage): Promise<ToolCallResult> {
     ["schema-version", checkSchemaVersion],
     ["embedding-width", checkEmbeddingWidth],
     ["invalid-indexes", checkInvalidIndexes],
-    ["connector-health", checkConnectorHealth],
+    ["connector-health", (e: Engine) => checkConnectorHealth(e, undefined, reads)],
   ] as const) {
     try {
       const r = await probe(engine);
@@ -6329,8 +6594,8 @@ async function callRunDoctor(storage: Storage): Promise<ToolCallResult> {
             ok: !worker.stale,
             status: worker.stale ? "fail" : "ok",
             detail: worker.stale
-              ? `lock holder '${worker.holder}' heartbeat is stale (${worker.staleMs}ms)`
-              : `held by '${worker.holder}', heartbeat fresh`,
+              ? `lock holder${reads === undefined ? ` '${worker.holder}'` : ""} heartbeat is stale (${worker.staleMs}ms)`
+              : `held${reads === undefined ? ` by '${worker.holder}'` : ""}, heartbeat fresh`,
           },
     );
   } catch (e) {
@@ -6338,13 +6603,13 @@ async function callRunDoctor(storage: Storage): Promise<ToolCallResult> {
       name: "job-worker",
       ok: false,
       status: "fail",
-      detail: e instanceof Error ? e.message : String(e),
+      detail: why(e),
     });
   }
   return jsonResult({
     ok: checks.every((c) => c.ok),
     status: worstStatus(checks.map((c) => c.status)),
-    checks,
+    checks: reads === undefined ? checks : checks.map((c) => c.detail.startsWith("could not check ") ? { ...c, detail: UNREAD_FOR_APP } : c),
   });
 }
 
@@ -6480,6 +6745,11 @@ async function callChronicleLastSeen(
   return jsonResult({ ok: true, ...result });
 }
 
+const noEntityPage = (named: { page: boolean; like?: string }) => named.page ? {} : {
+  entity_page: false,
+  note: `No page has this name.${named.like ? ` Did you mean ${named.like}?` : ""}`,
+};
+
 async function callOntologyGet(
   storage: Storage,
   args: Record<string, unknown>,
@@ -6491,6 +6761,7 @@ async function callOntologyGet(
   }
   const scope = await resolveChronicleScope(storage, readSources, remote);
   const opts: OntologyReadOpts = { sourceIds: scope };
+  const named = await traitEntity(storage, args["entity"], readSources, remote);
   // Validate before the value reaches getOntology's `::date` cast — a junk
   // string must fail as clean invalid_params, not a Postgres cast 500.
   if (args["asof"] !== undefined && args["asof"] !== null && args["asof"] !== "") {
@@ -6501,14 +6772,35 @@ async function callOntologyGet(
   // Non-operator callers: restrict to world-visible rows (private never
   // fetched) AND drop any diary-sourced value on top.
   if (remote) opts.worldOnly = true;
-  let values: OntologyValue[] = await getOntology(storage, args["entity"], opts);
+  // A value saved before names were looked up keeps the spelling it was given.
+  const spellings = [...new Set([named.slug, args["entity"]])];
+  let values: OntologyValue[] = await getOntology(storage, spellings, opts);
   if (remote) values = values.filter((v) => !isDiarySourced(v.source_slug));
-  return jsonResult({ ok: true, entity: args["entity"], ontology: values });
+  const learned = await getLearnedTraits(storage, spellings, opts);
+  return jsonResult({ ok: true, entity: named.slug, ...noEntityPage(named), ontology: values, ...(learned.length > 0 ? { learned_from_notes: learned } : {}) });
+}
+
+/** How a page name was found without guessing: a near spelling is offered, never written to. */
+const SURE_STAGES: ReadonlySet<string> = new Set(["redirect", "exact", "alias", "exact_tail", "name_variant"]);
+
+/**
+ * The page a trait's `entity` names, or the name itself as an address when there is none the caller may see.
+ * A page that is closed to the caller answers as a missing one.
+ */
+async function traitEntity(storage: Storage, entity: string, readSources: string[] | undefined, remote: boolean): Promise<{ slug: string; page: boolean; like?: string }> {
+  const slug = slugifyTarget(entity);
+  const found = await makeSlugResolver(storage, "", readSources === undefined ? {} : { sourceIds: readSources }).resolve(entity);
+  if (!found.resolved || (remote && isDiarySlug(found.slug)) || (await closedPageSlugs(storage.engine(), [found.slug], remote)).has(found.slug)) return { slug, page: false };
+  return SURE_STAGES.has(found.stage) ? { slug: found.slug, page: true } : { slug, page: false, like: found.slug };
 }
 
 async function callOntologyPropose(
   storage: Storage,
   args: Record<string, unknown>,
+  readSources: string[] | undefined,
+  remote: boolean,
+  bound: boolean,
+  owner: boolean,
   writeSource?: string,
   principal?: string,
 ): Promise<ToolCallResult> {
@@ -6521,12 +6813,14 @@ async function callOntologyPropose(
   if (typeof args["value"] !== "string" || args["value"].length === 0) {
     return errResult("ontology_propose: `value` is required");
   }
-  if ((await folderClosedPlaces(storage.engine(), [args["entity"]], writeSource)).size > 0) throw closedPlaceError(args["entity"]);
+  // A client bound to some addresses writes to the one it gave: looking the name up could lead out of them.
+  const named = bound ? { slug: args["entity"], page: true } : await traitEntity(storage, args["entity"], readSources, remote);
+  if ((await folderClosedPlaces(storage.engine(), [named.slug], writeSource)).size > 0) throw closedPlaceError(args["entity"]);
   // The fail-closed write gate already rejects a scopeless authenticated public
   // principal; the unscoped operator writes to the 'default' tenant (matching
   // the page/fact write default).
   const obs: OntologyObservationInput & { sourceId: string } = {
-    entitySlug: args["entity"],
+    entitySlug: named.slug,
     dimension: args["dimension"],
     value: args["value"],
     sourceId: writeSource ?? "default",
@@ -6538,11 +6832,19 @@ async function callOntologyPropose(
   if (args["valid_from"] !== undefined && args["valid_from"] !== null && args["valid_from"] !== "") {
     obs.validFrom = chronicleDate(args["valid_from"], "ontology_propose", "valid_from");
   }
+  if (args["valid_to"] !== undefined && args["valid_to"] !== null && args["valid_to"] !== "") {
+    obs.validTo = chronicleDate(args["valid_to"], "ontology_propose", "valid_to");
+    if (typeof obs.validFrom === "string" && obs.validTo <= obs.validFrom) {
+      throw new OperationError("invalid_params", "ontology_propose: `valid_to` must be after `valid_from`", "Pass the day the value stopped being true.");
+    }
+  }
   if (args["visibility"] === "private" || args["visibility"] === "world") {
     obs.visibility = args["visibility"];
   }
-  const r = await mergeOntologyFact(storage, obs);
-  return jsonResult({ ok: true, ...r });
+  if (args["confirmed"] === true) obs.confirmed = true;
+  const { conflict, ...r } = await mergeOntologyFact(storage, obs);
+  // The other value may come from a diary or a closed folder: only the owner, who is asked about the two, hears of it.
+  return jsonResult({ ok: true, entity: named.slug, ...noEntityPage(named), ...r, ...(conflict && owner ? { conflict } : {}) });
 }
 
 async function callOntologyDimensions(
@@ -6558,6 +6860,28 @@ async function callOntologyDimensions(
     ...(remote ? { worldOnly: true } : {}),
   });
   return jsonResult({ ok: true, dimensions });
+}
+
+/** The kinds of pages (core/kinds*.ts). The owner's preview and change reach the sources of theirs this credential may write. */
+async function callPageKinds(
+  storage: Storage, name: string, args: Record<string, unknown>, reader: KindReader, writeSource: string | undefined, principal: string | null,
+): Promise<ToolCallResult> {
+  if (name === "page_kind_explain") return jsonResult({ ok: true, ...await explainKind(storage, args["kind"] as string, reader) });
+  const engine = storage.engine();
+  // Loaded here: set-aside.ts reads the connectors, which read this file.
+  const { setAsideActor } = await import("../core/loops/set-aside.ts");
+  const actor = async (): Promise<KindActor> => ({
+    sources: ((await setAsideActor(engine))?.writeScope ?? []).filter((s) => (writeSource === undefined || s === writeSource) && (reader.sourceIds?.includes(s) ?? true)),
+    remote: reader.remote, who: principal ?? "owner",
+  });
+  if (name === "page_kinds") {
+    return jsonResult({ ok: true, ...await kindsReport(storage, reader), ...(reader.owner ? { could_be_kinds: await suggestKinds(engine, await actor()) } : {}) });
+  }
+  const changes = args["changes"] as KindChange[];
+  const hash = args["plan_hash"];
+  if (hash === undefined) return jsonResult({ ok: true, dry_run: true, ...await planKindChanges(engine, changes, await actor()) });
+  if (typeof hash !== "string") throw new OperationError("invalid_params", "page_kinds_change: `plan_hash` is the text the preview returned");
+  return jsonResult({ ok: true, dry_run: false, ...await applyKindChanges(engine, changes, await actor(), hash) });
 }
 
 async function callOntologyConflicts(

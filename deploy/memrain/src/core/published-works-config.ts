@@ -11,23 +11,35 @@ export const PUBLISHED_WORKS_JOB_KIND = "published_works";
 export const MAX_PUBLISHED_FEEDS = 20;
 
 const YOUTUBE_CHANNEL = /^https?:\/\/(?:www\.|m\.)?youtube\.com\/channel\/(UC[\w-]{22})\/?(?:[?#].*)?$/i;
+const YOUTUBE_PLAYLIST = /^https?:\/\/(?:www\.|m\.)?youtube\.com\/playlist\?(?:[^#]*&)?list=([\w-]{10,80})(?:[&#].*)?$/i;
+
+/** The video feed of a YouTube channel or playlist page that names its id; any other address as it is. */
+function feedAddress(entry: string): string {
+  const channel = YOUTUBE_CHANNEL.exec(entry)?.[1];
+  if (channel) return `https://www.youtube.com/feeds/videos.xml?channel_id=${channel}`;
+  const list = YOUTUBE_PLAYLIST.exec(entry)?.[1];
+  return list ? `https://www.youtube.com/feeds/videos.xml?playlist_id=${list}` : entry;
+}
 
 /**
  * The feed URLs, in order and without repeats. A YouTube channel page
- * (`youtube.com/channel/UC…`) becomes its video feed. Throws on an entry that
- * is not an http(s) URL without credentials, or on more than 20 feeds.
+ * (`youtube.com/channel/UC…`) or playlist page becomes its video feed. Throws
+ * on an entry that is not an http(s) URL without credentials, or on more than
+ * 20 feeds.
  */
 export function parsePublishedFeeds(raw: string | undefined): string[] {
   const out: string[] = [];
   for (const entry of (raw ?? "").split(/[\s,]+/)) {
     if (entry === "") continue;
-    const yt = YOUTUBE_CHANNEL.exec(entry);
-    const url = checkUrl(yt ? `https://www.youtube.com/feeds/videos.xml?channel_id=${yt[1]}` : entry).toString();
+    const url = checkUrl(feedAddress(entry)).toString();
     if (!out.includes(url)) out.push(url);
   }
   if (out.length > MAX_PUBLISHED_FEEDS) throw new Error(`takes at most ${MAX_PUBLISHED_FEEDS} feeds`);
   return out;
 }
+
+/** What is asked of the server: two addresses that differ behind the "#" only are one feed. One that is listed keeps its own, which its pages are named after. */
+export const withoutHash = (url: string): string => url.split("#", 1)[0]!;
 
 // Path segments a feed address commonly has; any other segment may be a token.
 const FEED_WORDS = new Set([

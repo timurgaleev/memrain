@@ -27,7 +27,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(result.typed[0].claims[0].fact).toContain('<external_content trust="external">');
     expect(result.typed[0].claims[0].fact).toContain("&lt;outside&gt;");
     expect(result.contradictions).toBeUndefined();
-    for (const invalid of [{ mode: "typed", slug: "notes" }, { mode: "typed", severity: "high" }, { entity_slug: "notes/left" }]) {
+    for (const invalid of [{ mode: "typed", slug: "notes" }, { mode: "typed", severity: "high" }, { entity_slug: "notes/left", slug: "notes" }]) {
       const denied = await dispatchTool(db.storage, { name: "find_contradictions", arguments: invalid }, { authInfo });
       expect(denied.isError).toBe(true);
       expect(JSON.parse(denied.content[0]!.text).error).toBe("invalid_params");

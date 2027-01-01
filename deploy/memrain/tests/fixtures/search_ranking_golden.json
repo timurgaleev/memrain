@@ -2,23 +2,12 @@
   "automobile servicing": {
     "hits": [
       {
-        "chunkId": "car_b_c0",
-        "documentId": "car_b",
-        "sourcePath": "notes/car-b",
-        "title": "Car tips",
-        "content": "car maintenance tips for winter tires and the spare wheel kit",
-        "score": 0.03141762987877968,
-        "intent": "topic",
-        "evidence": "weak_semantic",
-        "create_safety": "unknown"
-      },
-      {
         "chunkId": "veh_v_c0",
         "documentId": "veh_v",
         "sourcePath": "notes/garage",
         "title": "Garage",
         "content": "car maintenance",
-        "score": 0.016840055295090584,
+        "score": 0.01800327332242226,
         "intent": "topic",
         "evidence": "weak_semantic",
         "create_safety": "unknown"
@@ -29,7 +18,7 @@
         "sourcePath": "notes/car-a",
         "title": "Car log",
         "content": "car maintenance schedule",
-        "score": 0.01654224081237998,
+        "score": 0.017684887459807074,
         "intent": "topic",
         "evidence": "weak_semantic",
         "create_safety": "unknown"
@@ -40,7 +29,7 @@
         "sourcePath": "notes/invoice",
         "title": "Invoice",
         "content": "vehicle repair invoice paper stack folder",
-        "score": 0.016254776912006864,
+        "score": 0.017377567140600316,
         "intent": "topic",
         "evidence": "weak_semantic",
         "create_safety": "unknown"
@@ -51,7 +40,18 @@
         "sourcePath": "notes/receipt",
         "title": "Receipt",
         "content": "vehicle repair receipt paper stack folder",
-        "score": 0.015977133206988115,
+        "score": 0.017080745341614908,
+        "intent": "topic",
+        "evidence": "weak_semantic",
+        "create_safety": "unknown"
+      },
+      {
+        "chunkId": "car_b_c0",
+        "documentId": "car_b",
+        "sourcePath": "notes/car-b",
+        "title": "Car tips",
+        "content": "car maintenance tips for winter tires and the spare wheel kit",
+        "score": 0.016793893129770993,
         "intent": "topic",
         "evidence": "weak_semantic",
         "create_safety": "unknown"
@@ -62,7 +62,7 @@
         "sourcePath": "notes/quandalore",
         "title": "Quandalore",
         "content": "tool rental platform for craft businesses",
-        "score": 0.01544936003798851,
+        "score": 0.01651651651651652,
         "intent": "topic",
         "evidence": "weak_semantic",
         "create_safety": "unknown"
@@ -73,7 +73,7 @@
         "sourcePath": "notes/q-onboarding",
         "title": "Onboarding",
         "content": "quandalore onboarding quandalore",
-        "score": 0.01519833646277747,
+        "score": 0.016248153618906944,
         "intent": "topic",
         "evidence": "weak_semantic",
         "create_safety": "unknown"
@@ -84,7 +84,7 @@
         "sourcePath": "notes/q-pricing",
         "title": "Pricing",
         "content": "quandalore pricing notes quandalore quandalore",
-        "score": 0.01495533980421562,
+        "score": 0.015988372093023256,
         "intent": "topic",
         "evidence": "weak_semantic",
         "create_safety": "unknown"
@@ -95,7 +95,7 @@
         "sourcePath": "notes/quokka",
         "title": "Island trip",
         "content": "quokka habitat notes from the island trip",
-        "score": 0.014719991109156432,
+        "score": 0.015736766809728183,
         "intent": "topic",
         "evidence": "weak_semantic",
         "create_safety": "unknown"
@@ -106,7 +106,7 @@
         "sourcePath": "page://projects/zephyr",
         "title": "Zephyr",
         "content": "zephyr rollout plan for the edge fleet",
-        "score": 0.014056384952596104,
+        "score": 0.015027322404371588,
         "intent": "topic",
         "evidence": "weak_semantic",
         "create_safety": "unknown"
@@ -140,35 +140,12 @@
     },
     "explain": [
       {
-        "chunkId": "car_b_c0",
-        "documentId": "car_b",
-        "sourcePath": "notes/car-b",
-        "title": "Car tips",
-        "content": "car maintenance tips for winter tires and the spare wheel kit",
-        "score": 0.03141762987877968,
-        "intent": "topic",
-        "explain": {
-          "base": 0.016793893129770993,
-          "arms": [
-            {
-              "arm": "vector",
-              "rank": 5
-            }
-          ],
-          "recency": 0.9353885259363951,
-          "salience": 2,
-          "final": 0.03141762987877968
-        },
-        "evidence": "weak_semantic",
-        "create_safety": "unknown"
-      },
-      {
         "chunkId": "veh_v_c0",
         "documentId": "veh_v",
         "sourcePath": "notes/garage",
         "title": "Garage",
         "content": "car maintenance",
-        "score": 0.016840055295090584,
+        "score": 0.01800327332242226,
         "intent": "topic",
         "explain": {
           "base": 0.01800327332242226,
@@ -178,8 +155,7 @@
               "rank": 1
             }
           ],
-          "recency": 0.9353885259363951,
-          "final": 0.016840055295090584
+          "final": 0.01800327332242226
         },
         "evidence": "weak_semantic",
         "create_safety": "unknown"
@@ -190,7 +166,7 @@
         "sourcePath": "notes/car-a",
         "title": "Car log",
         "content": "car maintenance schedule",
-        "score": 0.01654224081237998,
+        "score": 0.017684887459807074,
         "intent": "topic",
         "explain": {
           "base": 0.017684887459807074,
@@ -200,8 +176,7 @@
               "rank": 2
             }
           ],
-          "recency": 0.9353885259363951,
-          "final": 0.01654224081237998
+          "final": 0.017684887459807074
         },
         "evidence": "weak_semantic",
         "create_safety": "unknown"
@@ -212,7 +187,7 @@
         "sourcePath": "notes/invoice",
         "title": "Invoice",
         "content": "vehicle repair invoice paper stack folder",
-        "score": 0.016254776912006864,
+        "score": 0.017377567140600316,
         "intent": "topic",
         "explain": {
           "base": 0.017377567140600316,
@@ -222,8 +197,7 @@
               "rank": 3
             }
           ],
-          "recency": 0.9353885259363951,
-          "final": 0.016254776912006864
+          "final": 0.017377567140600316
         },
         "evidence": "weak_semantic",
         "create_safety": "unknown"
@@ -234,7 +208,7 @@
         "sourcePath": "notes/receipt",
         "title": "Receipt",
         "content": "vehicle repair receipt paper stack folder",
-        "score": 0.015977133206988115,
+        "score": 0.017080745341614908,
         "intent": "topic",
         "explain": {
           "base": 0.017080745341614908,
@@ -244,8 +218,28 @@
               "rank": 4
             }
           ],
-          "recency": 0.9353885259363951,
-          "final": 0.015977133206988115
+          "final": 0.017080745341614908
+        },
+        "evidence": "weak_semantic",
+        "create_safety": "unknown"
+      },
+      {
+        "chunkId": "car_b_c0",
+        "documentId": "car_b",
+        "sourcePath": "notes/car-b",
+        "title": "Car tips",
+        "content": "car maintenance tips for winter tires and the spare wheel kit",
+        "score": 0.016793893129770993,
+        "intent": "topic",
+        "explain": {
+          "base": 0.016793893129770993,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 5
+            }
+          ],
+          "final": 0.016793893129770993
         },
         "evidence": "weak_semantic",
         "create_safety": "unknown"
@@ -256,7 +250,7 @@
         "sourcePath": "notes/quandalore",
         "title": "Quandalore",
         "content": "tool rental platform for craft businesses",
-        "score": 0.01544936003798851,
+        "score": 0.01651651651651652,
         "intent": "topic",
         "explain": {
           "base": 0.01651651651651652,
@@ -266,8 +260,7 @@
               "rank": 6
             }
           ],
-          "recency": 0.9353885259363951,
-          "final": 0.01544936003798851
+          "final": 0.01651651651651652
         },
         "evidence": "weak_semantic",
         "create_safety": "unknown"
@@ -278,7 +271,7 @@
         "sourcePath": "notes/q-onboarding",
         "title": "Onboarding",
         "content": "quandalore onboarding quandalore",
-        "score": 0.01519833646277747,
+        "score": 0.016248153618906944,
         "intent": "topic",
         "explain": {
           "base": 0.016248153618906944,
@@ -288,8 +281,7 @@
               "rank": 7
             }
           ],
-          "recency": 0.9353885259363951,
-          "final": 0.01519833646277747
+          "final": 0.016248153618906944
         },
         "evidence": "weak_semantic",
         "create_safety": "unknown"
@@ -300,7 +292,7 @@
         "sourcePath": "notes/q-pricing",
         "title": "Pricing",
         "content": "quandalore pricing notes quandalore quandalore",
-        "score": 0.01495533980421562,
+        "score": 0.015988372093023256,
         "intent": "topic",
         "explain": {
           "base": 0.015988372093023256,
@@ -310,8 +302,7 @@
               "rank": 8
             }
           ],
-          "recency": 0.9353885259363951,
-          "final": 0.01495533980421562
+          "final": 0.015988372093023256
         },
         "evidence": "weak_semantic",
         "create_safety": "unknown"
@@ -322,7 +313,7 @@
         "sourcePath": "notes/quokka",
         "title": "Island trip",
         "content": "quokka habitat notes from the island trip",
-        "score": 0.014719991109156432,
+        "score": 0.015736766809728183,
         "intent": "topic",
         "explain": {
           "base": 0.015736766809728183,
@@ -332,8 +323,7 @@
               "rank": 9
             }
           ],
-          "recency": 0.9353885259363951,
-          "final": 0.014719991109156432
+          "final": 0.015736766809728183
         },
         "evidence": "weak_semantic",
         "create_safety": "unknown"
@@ -344,7 +334,7 @@
         "sourcePath": "page://projects/zephyr",
         "title": "Zephyr",
         "content": "zephyr rollout plan for the edge fleet",
-        "score": 0.014056384952596104,
+        "score": 0.015027322404371588,
         "intent": "topic",
         "explain": {
           "base": 0.015027322404371588,
@@ -354,8 +344,7 @@
               "rank": 12
             }
           ],
-          "recency": 0.9353885259363951,
-          "final": 0.014056384952596104
+          "final": 0.015027322404371588
         },
         "evidence": "weak_semantic",
         "create_safety": "unknown"
@@ -363,23 +352,12 @@
     ],
     "detailLow": [
       {
-        "chunkId": "car_b_c0",
-        "documentId": "car_b",
-        "sourcePath": "notes/car-b",
-        "title": "Car tips",
-        "content": "car maintenance tips for winter tires and the spare wheel kit",
-        "score": 0.03141762987877968,
-        "intent": "topic",
-        "evidence": "weak_semantic",
-        "create_safety": "unknown"
-      },
-      {
         "chunkId": "zephyr_truth_c0",
         "documentId": "zephyr_truth",
         "sourcePath": "page-truth://projects/zephyr",
         "title": "Zephyr",
         "content": "zephyr is the edge fleet rollout program",
-        "score": 0.02729250340928474,
+        "score": 0.02917771883289125,
         "intent": "topic",
         "evidence": "weak_semantic",
         "create_safety": "unknown"
@@ -390,7 +368,7 @@
         "sourcePath": "notes/garage",
         "title": "Garage",
         "content": "car maintenance",
-        "score": 0.016840055295090584,
+        "score": 0.01800327332242226,
         "intent": "topic",
         "evidence": "weak_semantic",
         "create_safety": "unknown"
@@ -401,7 +379,7 @@
         "sourcePath": "notes/car-a",
         "title": "Car log",
         "content": "car maintenance schedule",
-        "score": 0.01654224081237998,
+        "score": 0.017684887459807074,
         "intent": "topic",
         "evidence": "weak_semantic",
         "create_safety": "unknown"
@@ -412,7 +390,7 @@
         "sourcePath": "notes/invoice",
         "title": "Invoice",
         "content": "vehicle repair invoice paper stack folder",
-        "score": 0.016254776912006864,
+        "score": 0.017377567140600316,
         "intent": "topic",
         "evidence": "weak_semantic",
         "create_safety": "unknown"
@@ -423,7 +401,18 @@
         "sourcePath": "notes/receipt",
         "title": "Receipt",
         "content": "vehicle repair receipt paper stack folder",
-        "score": 0.015977133206988115,
+        "score": 0.017080745341614908,
+        "intent": "topic",
+        "evidence": "weak_semantic",
+        "create_safety": "unknown"
+      },
+      {
+        "chunkId": "car_b_c0",
+        "documentId": "car_b",
+        "sourcePath": "notes/car-b",
+        "title": "Car tips",
+        "content": "car maintenance tips for winter tires and the spare wheel kit",
+        "score": 0.016793893129770993,
         "intent": "topic",
         "evidence": "weak_semantic",
         "create_safety": "unknown"
@@ -434,7 +423,7 @@
         "sourcePath": "notes/quandalore",
         "title": "Quandalore",
         "content": "tool rental platform for craft businesses",
-        "score": 0.01544936003798851,
+        "score": 0.01651651651651652,
         "intent": "topic",
         "evidence": "weak_semantic",
         "create_safety": "unknown"
@@ -445,7 +434,7 @@
         "sourcePath": "notes/q-onboarding",
         "title": "Onboarding",
         "content": "quandalore onboarding quandalore",
-        "score": 0.01519833646277747,
+        "score": 0.016248153618906944,
         "intent": "topic",
         "evidence": "weak_semantic",
         "create_safety": "unknown"
@@ -456,7 +445,7 @@
         "sourcePath": "notes/q-pricing",
         "title": "Pricing",
         "content": "quandalore pricing notes quandalore quandalore",
-        "score": 0.01495533980421562,
+        "score": 0.015988372093023256,
         "intent": "topic",
         "evidence": "weak_semantic",
         "create_safety": "unknown"
@@ -471,10 +460,10 @@
         "sourcePath": "page-truth://projects/zephyr",
         "title": "Zephyr",
         "content": "zephyr is the edge fleet rollout program",
-        "score": 0.06557377049180328,
+        "score": 0.06690598207222531,
         "intent": "factual",
-        "evidence": "weak_semantic",
-        "create_safety": "unknown"
+        "evidence": "high_vector_match",
+        "create_safety": "exists"
       },
       {
         "chunkId": "zephyr_page_c0",
@@ -482,10 +471,10 @@
         "sourcePath": "page://projects/zephyr",
         "title": "Zephyr",
         "content": "zephyr rollout plan for the edge fleet",
-        "score": 0.03225806451612903,
+        "score": 0.03415027026984713,
         "intent": "factual",
-        "evidence": "weak_semantic",
-        "create_safety": "unknown"
+        "evidence": "high_vector_match",
+        "create_safety": "exists"
       },
       {
         "chunkId": "car_a_c0",
@@ -581,9 +570,7 @@
       "intent": "factual",
       "mode": "conservative",
       "cache": "off",
-      "degraded": [
-        "keyword_zero"
-      ],
+      "degraded": [],
       "retrieved": 14,
       "returned": 10
     },
@@ -595,10 +582,10 @@
           "sourcePath": "page-truth://projects/zephyr",
           "title": "Zephyr",
           "content": "zephyr is the edge fleet rollout program",
-          "score": 0.03278688524590164,
+          "score": 0.06903590021832087,
           "intent": "factual",
-          "evidence": "weak_semantic",
-          "create_safety": "unknown"
+          "evidence": "keyword_exact",
+          "create_safety": "probable"
         },
         {
           "chunkId": "zephyr_page_c0",
@@ -606,10 +593,10 @@
           "sourcePath": "page://projects/zephyr",
           "title": "Zephyr",
           "content": "zephyr rollout plan for the edge fleet",
-          "score": 0.016129032258064516,
+          "score": 0.03519965685026071,
           "intent": "factual",
-          "evidence": "weak_semantic",
-          "create_safety": "unknown"
+          "evidence": "keyword_exact",
+          "create_safety": "probable"
         }
       ],
       "meta": {
@@ -618,10 +605,9 @@
         "mode": "conservative",
         "cache": "off",
         "degraded": [
-          "vector_arm_failed",
-          "keyword_zero"
+          "vector_arm_failed"
         ],
-        "retrieved": 2,
+        "retrieved": 3,
         "returned": 2
       }
     },
@@ -632,14 +618,18 @@
         "sourcePath": "page-truth://projects/zephyr",
         "title": "Zephyr",
         "content": "zephyr is the edge fleet rollout program",
-        "score": 0.06557377049180328,
+        "score": 0.06690598207222531,
         "intent": "factual",
         "explain": {
-          "base": 0.03278688524590164,
+          "base": 0.033452991036112656,
           "arms": [
             {
               "arm": "vector",
-              "rank": 1
+              "rank": 3
+            },
+            {
+              "arm": "keyword",
+              "rank": 3
             },
             {
               "arm": "title",
@@ -647,10 +637,10 @@
             }
           ],
           "compiled_truth": 2,
-          "final": 0.06557377049180328
+          "final": 0.06690598207222531
         },
-        "evidence": "weak_semantic",
-        "create_safety": "unknown"
+        "evidence": "high_vector_match",
+        "create_safety": "exists"
       },
       {
         "chunkId": "zephyr_page_c0",
@@ -658,24 +648,28 @@
         "sourcePath": "page://projects/zephyr",
         "title": "Zephyr",
         "content": "zephyr rollout plan for the edge fleet",
-        "score": 0.03225806451612903,
+        "score": 0.03415027026984713,
         "intent": "factual",
         "explain": {
-          "base": 0.03225806451612903,
+          "base": 0.03415027026984713,
           "arms": [
             {
               "arm": "vector",
-              "rank": 2
+              "rank": 1
+            },
+            {
+              "arm": "keyword",
+              "rank": 1
             },
             {
               "arm": "title",
-              "rank": 2
+              "rank": 1
             }
           ],
-          "final": 0.03225806451612903
+          "final": 0.03415027026984713
         },
-        "evidence": "weak_semantic",
-        "create_safety": "unknown"
+        "evidence": "high_vector_match",
+        "create_safety": "exists"
       },
       {
         "chunkId": "car_a_c0",
@@ -853,10 +847,10 @@
         "sourcePath": "page-truth://projects/zephyr",
         "title": "Zephyr",
         "content": "zephyr is the edge fleet rollout program",
-        "score": 0.06557377049180328,
+        "score": 0.06690598207222531,
         "intent": "factual",
-        "evidence": "weak_semantic",
-        "create_safety": "unknown"
+        "evidence": "high_vector_match",
+        "create_safety": "exists"
       },
       {
         "chunkId": "car_a_c0",
@@ -1467,7 +1461,7 @@
         "sourcePath": "notes/quokka",
         "title": "Island trip",
         "content": "quokka habitat notes from the island trip",
-        "score": 0.03217429342519542,
+        "score": 0.04245328821570526,
         "intent": "topic",
         "evidence": "weak_semantic",
         "create_safety": "unknown"
@@ -1577,9 +1571,7 @@
       "intent": "topic",
       "mode": "conservative",
       "cache": "off",
-      "degraded": [
-        "keyword_zero"
-      ],
+      "degraded": [],
       "retrieved": 14,
       "returned": 10
     },
@@ -1628,13 +1620,17 @@
         "sourcePath": "notes/quokka",
         "title": "Island trip",
         "content": "quokka habitat notes from the island trip",
-        "score": 0.03217429342519542,
+        "score": 0.04245328821570526,
         "intent": "topic",
         "explain": {
-          "base": 0.03439671594537308,
+          "base": 0.04538572693438407,
           "arms": [
             {
               "arm": "vector",
+              "rank": 1
+            },
+            {
+              "arm": "keyword",
               "rank": 1
             },
             {
@@ -1643,7 +1639,7 @@
             }
           ],
           "recency": 0.9353885259363951,
-          "final": 0.03217429342519542
+          "final": 0.04245328821570526
         },
         "evidence": "weak_semantic",
         "create_safety": "unknown"
@@ -1855,7 +1851,7 @@
         "sourcePath": "notes/quokka",
         "title": "Island trip",
         "content": "quokka habitat notes from the island trip",
-        "score": 0.03217429342519542,
+        "score": 0.04245328821570526,
         "intent": "topic",
         "evidence": "weak_semantic",
         "create_safety": "unknown"
@@ -3458,7 +3454,7 @@
     ]
   },
   "__cache__": {
-    "rankingSignature": "17:tb=1.25:rd=:nd=0.85:gsf=undefined:ah=1:af=1:mode=conservative:gs=:cr=:bb=:xp=:rb=:cb=:sx=:mt=0.6:rw=:rm=eu.anthropic.claude-haiku-5-5",
-    "key": "b567caf9e67fb535670262f48319352f2eee58987e933cc6907dfa1e6e183d58"
+    "rankingSignature": "18:tb=1.25:rd=:nd=0.85:gsf=undefined:ah=1:af=1:mode=conservative:gs=:cr=:bb=:xp=:rb=:cb=:sx=:mt=0.6:rw=:rm=eu.anthropic.claude-haiku-5-5",
+    "key": "1046ba6b524092f8c4e58853fd46b757176d8bc21e858b3c49cfd238175cf166"
   }
 }

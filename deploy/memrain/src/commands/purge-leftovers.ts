@@ -2,7 +2,7 @@ import { Storage } from "../core/storage.ts";
 import { loadConfig } from "../core/config.ts";
 import { planDerivedCleanup } from "../core/synthesis/derived-cleanup.ts";
 import { applyPurgeLeftovers, restorePurgeLeftovers } from "../core/purge-leftovers.ts";
-import { clearPageTombstones } from "../core/pages-purge.ts";
+import { allowAgain } from "../core/purged-items.ts";
 import { withStorage } from "./with-storage.ts";
 
 /** What to run when some page could not be mirrored back into search right away. */
@@ -52,7 +52,7 @@ export async function runUnpurge(opts: { slug: string; source?: string; storage?
   if (!opts.slug?.trim()) throw new Error("unpurge: name the purged page's slug");
   const storage = opts.storage ?? new Storage(loadConfig());
   return withStorage(storage, async () => {
-    const cleared = await clearPageTombstones(storage.engine(), opts.slug, opts.source ?? "default");
+    const cleared = await allowAgain(storage.engine(), opts.source ?? "default", opts.slug.trim());
     console.log(JSON.stringify({ ok: true, slug: opts.slug, source_id: opts.source ?? "default", cleared }));
     return 0;
   }, { owned: !opts.storage, migrate: false });

@@ -118,7 +118,8 @@ export function serializeCompiledTruth(
 ): string {
   if (!truth || typeof truth !== "object" || Array.isArray(truth)) return "";
   const entries = Object.entries(truth as Record<string, unknown>)
-    .filter(([k, v]) => v !== null && v !== undefined && v !== "" && !(k === "truncated" && v === false))
+    // A transcript part's list of message ids (transcripts/render.ts) is bookkeeping, not something to find it by.
+    .filter(([k, v]) => v !== null && v !== undefined && v !== "" && !(k === "truncated" && v === false) && k !== "inner_message_ids")
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   if (entries.length === 0) return "";
   const lines = entries.map(([k, v]) => {

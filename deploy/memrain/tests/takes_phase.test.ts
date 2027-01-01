@@ -327,10 +327,11 @@ describe("proposeTakesPhase — zero-yield tombstone", () => {
 
 describe("proposeTakesPhase — retiring takes the document no longer supports", () => {
   const oneClaim = `[{"claim_text":"the migration will finish on time","kind":"prediction","weight":0.7}]`;
+  const withdrawn = `[{"withdrawn":"the migration will finish on time"}]`;
 
-  it("marks the old takes inactive when the edited document yields nothing", async () => {
+  it("marks the old takes inactive when the edited document drops them", async () => {
     await seedDoc("d1", "Y".repeat(500));
-    const llm = scriptedLlm(oneClaim, "[]");
+    const llm = scriptedLlm(oneClaim, withdrawn);
     expect((await proposeTakesPhase(engine, { llmFn: llm.fn })).takesQueued).toBe(1);
 
     await engine.query(`UPDATE chunks SET content = $1 WHERE id = 'd1c0'`, ["Z".repeat(600)]);
@@ -358,7 +359,7 @@ describe("proposeTakesPhase — retiring takes the document no longer supports",
 
   it("writes no tombstone when the retirement fails — never memoized-but-stale", async () => {
     await seedDoc("d1", "C".repeat(500));
-    const llm = scriptedLlm(oneClaim, "[]");
+    const llm = scriptedLlm(oneClaim, withdrawn);
     expect((await proposeTakesPhase(engine, { llmFn: llm.fn })).takesQueued).toBe(1);
     await engine.query(`UPDATE chunks SET content = $1 WHERE id = 'd1c0'`, ["D".repeat(600)]);
 

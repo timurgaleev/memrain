@@ -53,19 +53,31 @@
  * issue", read 2026-12-27), so only the first two remove a page. A renamed
  * repository redirects too, and one with its issues switched off answers 410
  * for all of them, so the repository itself has to answer first, as it is
- * named and with issues on. Reviews and comments are not read.
+ * named and with issues on.
+ *
+ * Comments and reviews (github-comments.ts) are read for an item that is new
+ * or whose version changed, on the item's own page. An item settled at its
+ * version is only marked as seen: nothing is asked about it, whichever release
+ * stored it, unless GitHub counts another number of comments than when they
+ * were read (a deleted comment); its version then names that number too. An
+ * edited comment is found when GitHub moves the item's time. A page of the listing whose comments take more than TALK_REQUESTS
+ * requests is given in part, up to its last item read, and the listing goes on
+ * from there, in this run or the next.
  */
+import type { Engine } from "../engine/interface.ts";
 import type { ConnectorClient, ConnectorResponse, FetchFn } from "./client.ts";
 import { ConnectorRequestError, ETAG_RE, readTextCapped } from "./client.ts";
 import { classifyResponse } from "./classify.ts";
 import type { ApiKeyProvider, ProviderIdentity } from "./providers.ts";
 import { dedupeItems, GITHUB_API_ORIGIN, GITHUB_HEADERS, GITHUB_PROVIDER, parseRepoRef, type RepoRef } from "./github.ts";
-import { accountRepoSlugBase, parseGithubItem, renderItem } from "./github-render.ts";
+import { countMoved, readGithubTalk, storedItems, type StoredItem } from "./github-comments.ts";
+import { accountRepoSlugBase, issueSlug, parseGithubItem, pullSlug, renderItem, type GithubItem } from "./github-render.ts";
 import { accountRef, refScope } from "./model.ts";
 import { SecretRejectedError } from "../secret-scan.ts";
 import { OUTSIDE_NEUTRALIZED } from "../fence-carry.ts";
+import { getItems, holdStands, type ItemRow } from "./sync-store.ts";
 import { containerOpen, proofRefusal, type ContainerVerdict, type ProofContext, type ProofVerdict } from "./settle-held.ts";
-import type { ItemBudget, PageResult, RefetchContext, RefetchResult, SyncAccount, SyncAdapter, SyncItem } from "./sync-engine.ts";
+import { settledOn, type ItemBudget, type PageResult, type RefetchContext, type RefetchResult, type SyncAccount, type SyncAdapter, type SyncItem } from "./sync-engine.ts";
 
 export const GITHUB_SERVICE = "github";
 const GITHUB_WEB = "https://github.com";
@@ -94,6 +106,8 @@ const FULL_LIST_DAYS = 7;
 /** How far before a listing's start the look at what changed meanwhile begins. */
 const LIVE_MARGIN_MS = 5 * 60_000;
 const DAY_MS = 86_400_000;
+/** Requests for comments after which a page of the listing is handed over with the items read so far: about half a minute. */
+const TALK_REQUESTS = 40;
 /** Pages of whole listings one run reads, over all its repositories: the rest of its requests stay with what changed. */
 export const FULL_LIST_PAGES = 50;
 
@@ -306,7 +320,7 @@ function issuesSincePath(ref: RepoRef, since: string | null, perPage: number, pa
 }
 
 /** One page of a stream's listing per call; see the module comment. */
-export function githubAdapter(account: SyncAccount, ctx: { env: NodeJS.ProcessEnv; now?: () => number }): SyncAdapter {
+export function githubAdapter(account: SyncAccount, ctx: { env: NodeJS.ProcessEnv; now?: () => number; engine?: Engine }): SyncAdapter {
   const now = ctx.now ?? Date.now;
   /** Streams whose changes this run has read to the end: only then does a whole listing go on. */
   const upToDate = new Set<string>();
@@ -327,29 +341,86 @@ export function githubAdapter(account: SyncAccount, ctx: { env: NodeJS.ProcessEn
   const ref = accountRef(account.accountLabel ?? "", GITHUB_PROVIDER, refScope(account.config));
   const repos = new Map(githubAccountRepos(account, ctx.env).map((r) => [repoStream(r), r]));
 
-  const itemsOf = (repo: RepoRef, stream: string, raw: readonly unknown[]): { items: SyncItem[]; newest: string | null } => {
+  const slugOf = (repo: RepoRef, item: GithubItem): string => {
+    const base = accountRepoSlugBase(ref, repo.owner, repo.repo);
+    return item.is_pull_request ? pullSlug(base, item.number) : issueSlug(base, item.number);
+  };
+  const pagesOf = (repo: RepoRef, items: readonly (GithubItem | null)[]): Promise<Map<string, StoredItem>> => ctx.engine === undefined
+    ? Promise.resolve(new Map())
+    : storedItems(ctx.engine, account.sourceId, items.flatMap((i) => (i === null ? [] : [slugOf(repo, i)])));
+
+  /**
+   * The items of one page of the listing, each new or changed one with its comments; the settled ones are only in `seen`.
+   * `rest`: the page was given up before its end, and `newest` is the newest item's before it; `stopped` is the answer
+   * that ended it; `fresh`: it holds an item that was not settled or held before.
+   */
+  const itemsOf = async (client: ConnectorClient, repo: RepoRef, stream: string, raw: readonly unknown[], held = false): Promise<{ items: SyncItem[]; seen: string[]; newest: string | null; rest: boolean; stopped: ConnectorResponse | null; fresh: boolean }> => {
     const base = accountRepoSlugBase(ref, repo.owner, repo.repo);
     const items: SyncItem[] = [];
+    const seen: string[] = [];
     let newest: string | null = null;
-    for (const [i, element] of dedupeItems(raw).entries()) {
-      const item = parseGithubItem(element);
+    const elements = dedupeItems(raw).map(parseGithubItem);
+    const rows: Map<string, ItemRow> = ctx.engine === undefined || held
+      ? new Map()
+      : await getItems(ctx.engine, account.id, elements.filter((i) => i !== null).map((i) => itemId(repo, i.number)));
+    const pages = await pagesOf(repo, elements);
+    let asked = 0;
+    let fresh = false;
+    for (const [i, item] of elements.entries()) {
       if (item === null) {
         items.push({ externalId: `${stream}#invalid-${i}`, version: null, failure: { code: "invalid_item", message: "list element is not an issue", holdNow: true } });
         continue;
       }
-      if (newest === null || Date.parse(item.updated_at) > Date.parse(newest)) newest = item.updated_at;
       const externalId = itemId(repo, item.number);
+      const read = (): void => {
+        if (newest === null || Date.parse(item.updated_at) > Date.parse(newest)) newest = item.updated_at;
+      };
+      const slug = slugOf(repo, item);
+      const row = rows.get(externalId);
+      const counted = `${item.updated_at} comments=${item.comments}`;
+      const version = countMoved(pages.get(slug), item) || row?.external_version === counted ? counted : item.updated_at;
+      if (row !== undefined && row.external_version === version) {
+        const reason = row.held_reason;
+        const standing = holdStands(row, now());
+        if (settledOn(row, slug)) {
+          read();
+          seen.push(externalId);
+          continue;
+        }
+        // Held at this version: named without its comments, and the engine leaves its hold as it is.
+        if (standing) {
+          read();
+          items.push({ externalId, version, failure: { code: reason!, message: "the item is held at this version", holdNow: true } });
+          continue;
+        }
+      }
+      if (asked >= TALK_REQUESTS) return { items, seen, newest, rest: true, stopped: null, fresh };
+      const got = await readGithubTalk(client, repo.owner, repo.repo, item, pages.get(slug)?.kept);
+      asked += got.requests;
+      if (!got.ok) {
+        const { response } = got;
+        if (response.class === "rate_limited" || response.class === "auth_required") return { items, seen, newest, rest: true, stopped: response, fresh };
+        // This item's alone, and it is tried again: its stored page stays as it is until then.
+        read();
+        fresh = true;
+        items.push({ externalId, version, failure: { code: "comments_failed", message: response.error ?? "its comments could not be read" } });
+        if (got.own) continue;
+        // The page ends at it: when GitHub is down, one item says so and not a hundred.
+        return { items, seen, newest, rest: true, stopped: response, fresh };
+      }
+      fresh = true;
+      read();
       let rendered;
       try {
-        rendered = renderItem(repo.owner, repo.repo, item, base);
+        rendered = renderItem(repo.owner, repo.repo, item, base, got.talk);
       } catch (e) {
         if (!(e instanceof SecretRejectedError)) throw e;
-        items.push({ externalId, version: item.updated_at, failure: { code: e.code, message: e.message, holdNow: true } });
+        items.push({ externalId, version, failure: { code: e.code, message: e.message, holdNow: true } });
         continue;
       }
       items.push({
         externalId,
-        version: item.updated_at,
+        version,
         slug: rendered.slug,
         type: rendered.type,
         title: rendered.title,
@@ -365,8 +436,11 @@ export function githubAdapter(account: SyncAccount, ctx: { env: NodeJS.ProcessEn
         },
       });
     }
-    return { items, newest };
+    return { items, seen, newest, rest: false, stopped: null, fresh };
   };
+  /** The answer that ends the whole run, not one item: GitHub asks to wait, or refuses the token. What was read before it is stored first. */
+  const endsRun = (stopped: ConnectorResponse | null): { stopped: ConnectorResponse; spent: true } | Record<string, never> =>
+    stopped !== null && (stopped.class === "rate_limited" || stopped.class === "auth_required") ? { stopped, spent: true } : {};
 
   /** The picked repository and number an item id names; `repo` is undefined for one no longer picked, null for no item id. */
   const named = (externalId: string): { repo: RepoRef | undefined; number: string } | null => {
@@ -388,7 +462,11 @@ export function githubAdapter(account: SyncAccount, ctx: { env: NodeJS.ProcessEn
     return { ok: true, items: [], done: false, checkpoint: serializeRepoCursor({ ...state, full: state.full ?? { began: new Date(now()).toISOString(), since: null, page: 1 } }) };
   };
 
-  /** One page of a whole listing: its items are only marked as still there, and what it never named waits to be asked about. */
+  /**
+   * One page of a whole listing: its items are only marked as still there, and what it never named waits to be asked about.
+   * One whose comments GitHub counts otherwise now is read again, as far as one page's share of requests goes; the next
+   * whole listing finds the rest.
+   */
   const fullPage = async (client: ConnectorClient, repo: RepoRef, state: RepoCursor, full: NonNullable<RepoCursor["full"]>): Promise<PageResult> => {
     fullPages++;
     const res = await client.get(issuesSincePath(repo, full.since, PAGE_SIZE, full.page), { maxBytes: MAX_PAGE_BYTES });
@@ -397,18 +475,27 @@ export function githubAdapter(account: SyncAccount, ctx: { env: NodeJS.ProcessEn
     if (res.class !== "ok") return { ok: false, response: res };
     if (!Array.isArray(res.body)) return { ok: false, response: { class: "challenge", status: res.status, body: null, next: null, error: "issue list is not an array" } };
     const listed = (res.body as unknown[]).map(parseGithubItem).filter((i) => i !== null);
+    const pages = await pagesOf(repo, listed);
+    const moved = (res.body as unknown[]).filter((raw) => {
+      const i = parseGithubItem(raw);
+      return i !== null && countMoved(pages.get(slugOf(repo, i)), i);
+    });
+    const { items, stopped } = await itemsOf(client, repo, repoStream(repo), moved);
+    const ends = endsRun(stopped);
+    // The same page again next run: what it read by then is settled.
+    if (ends.stopped !== undefined) return { ok: true, items, checkpoint: null, done: false, ...ends };
     const seen = listed.map((i) => itemId(repo, i.number));
     const more = res.body.length >= PAGE_SIZE;
     if (!more) {
       return {
-        ok: true, items: [], seen, done: true,
+        ok: true, items, seen, done: true,
         checkpoint: serializeRepoCursor({ since: state.since, page: state.page, etag: state.etag, listedAt: full.began }),
         reconcile: { prefix: `${repo.owner}/${repo.repo}#`.toLowerCase(), unseenSince: full.began },
       };
     }
     const newest = listed.reduce<string | null>((a, i) => a === null || Date.parse(i.updated_at) > Date.parse(a) ? i.updated_at : a, null);
     const { since, page } = nextPlace(full, newest, more);
-    return { ok: true, items: [], seen, done: fullPages >= FULL_LIST_PAGES, checkpoint: serializeRepoCursor({ ...state, full: { began: full.began, since, page } }) };
+    return { ok: true, items, seen, done: fullPages >= FULL_LIST_PAGES, checkpoint: serializeRepoCursor({ ...state, full: { began: full.began, since, page } }) };
   };
 
   return {
@@ -440,11 +527,14 @@ export function githubAdapter(account: SyncAccount, ctx: { env: NodeJS.ProcessEn
       // Deleted, or transferred: it waits for the proof like any other missing item.
       if (res.status === 410 || res.status === 301) return { kind: "missing" };
       if (res.class !== "ok") return { kind: "failed", response: res };
-      const item = itemsOf(repo, repoStream(repo), [res.body]).items[0];
+      const { items: [item], stopped } = await itemsOf(client, repo, repoStream(repo), [res.body], true);
+      if (stopped !== null) return { kind: "failed", response: stopped };
       if (item?.externalId !== externalId) return { kind: "failed", response: { class: "challenge", status: res.status, body: null, next: null, error: "unexpected issue response" } };
       return { kind: "item", item };
     },
     streams: () => [...repos.keys()],
+    // One repository with more changes than a run's requests must not keep the others from their news.
+    longestWaitingFirst: true,
     loadsOld: (stream, cursor) => (newestPlace(stream, cursor) === null ? undefined : false),
     page: async ({ client, stream, cursor, budget }: { client: ConnectorClient; stream: string; cursor: string | null; budget?: ItemBudget }): Promise<PageResult> => {
       const repo = repos.get(stream);
@@ -479,19 +569,26 @@ export function githubAdapter(account: SyncAccount, ctx: { env: NodeJS.ProcessEn
         return { ok: false, response: { class: "challenge", status: res.status, body: null, next: null, error: "issue list is not an array" } };
       }
       const raw = res.body as unknown[];
-      const { items, newest } = itemsOf(repo, stream, raw);
-      const full = raw.length >= perPage;
-      const { since, page, moved } = nextPlace(at, newest, full);
+      const { items, seen, newest, rest, stopped, fresh } = await itemsOf(client, repo, stream, raw);
+      // Nothing of this page is new, so asking again from here would give the same one.
+      if (stopped !== null && !fresh) return { ok: false, response: stopped };
+      const full = rest || raw.length >= perPage;
+      const place = nextPlace(at, newest, full);
+      const { since, moved } = place;
+      // Given in part without getting past its first second: the same page goes on with the items not read yet.
+      const page = rest && !moved ? at.page : place.page;
       if (look !== null) {
         if (!full) newestRead.add(stream);
-        return { ok: true, items, checkpoint: serializeRepoCursor({ ...state, live: { since: since!, page } }), done: false };
+        return { ok: true, items, seen, checkpoint: serializeRepoCursor({ ...state, live: { since: since!, page } }), done: false, ...endsRun(stopped) };
       }
       const live = full ? state.live ?? newestFrom(stream, cursor, since) : undefined;
       const next: RepoCursor = { ...state, since, page, etag: null, live };
       const done = !full;
       // The next run asks for exactly this first page again: its ETag answers 304 while nothing changed.
       if (done && !moved && state.page === 1 && res.etag !== undefined) next.etag = res.etag;
-      return done ? { ...afterChanges(stream, next, serializeRepoCursor(next)), items } : { ok: true, items, checkpoint: serializeRepoCursor(next), done };
+      return done
+        ? { ...afterChanges(stream, next, serializeRepoCursor(next)), items, seen }
+        : { ok: true, items, seen, checkpoint: serializeRepoCursor(next), done, ...endsRun(stopped) };
     },
   };
 }

@@ -39,6 +39,7 @@
  * FALLS-OPEN per page: a failure is collected in `errors[]` and the phase
  * never throws (the cycle marks it `warn`).
  */
+import { withoutOwnText } from "../own-text.ts";
 import type { Engine } from "../engine/interface.ts";
 import type { Storage } from "../storage.ts";
 import { brainDailyCapUsd, daySpendUsd, paidPathWallet, runInWallet, runWithSpendClient } from "../budget.ts";
@@ -451,7 +452,7 @@ const BATCH_PAGES = 10;
 /** The version to record a file page at without reading it: it has no text, or is a copy of a file read before; null when it must be read. */
 async function readWithoutCall(engine: Engine, accountId: string, page: FactsPageRow): Promise<string | null> {
   if (page.type !== DOCUMENT_PAGE_TYPE) return null;
-  if (documentHasNoText(documentParts(page.markdown_body).text)) return FACTS_DOCUMENT_VERSION;
+  if (documentHasNoText(documentParts(withoutOwnText(page.markdown_body)).text)) return FACTS_DOCUMENT_VERSION;
   const copied = await readCopyOf(engine, accountId, page);
   return copied ? copyScanVersion(copied) : null;
 }

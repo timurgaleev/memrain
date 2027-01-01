@@ -158,13 +158,23 @@ describe("runCapture", () => {
       if (first === rtf) process.env.MEMRAIN_FILE_EXTRACT_MAX_CHARS = "5";
       expect((await capture(first, slug)).code).toBe(0);
       if (cap === undefined) delete process.env.MEMRAIN_FILE_EXTRACT_MAX_CHARS; else process.env.MEMRAIN_FILE_EXTRACT_MAX_CHARS = cap;
-      await within((s) => appendPage(s, { slug, content: "My correction", written_by: "owner" }));
+      await within(async (s) => {
+        const page = (await getPage(s, slug))!;
+        await putPage(s, { slug, markdown_body: page.markdown_body.replace("first", "My correction"), compiled_truth: page.compiled_truth, written_by: "owner" });
+      });
       const edited = await body(slug);
       writeFileSync(plain, "second text");
       expect(await capture(plain, slug)).toMatchObject({ code: 1, said: expect.stringMatching(/The page was changed.*nothing captured/) });
       expect(await body(slug)).toBe(edited!);
       writeFileSync(plain, "first text");
     }
+
+    // A note below the file's text is no correction of it: the new text comes in above it.
+    expect((await capture(rtf, "capture/noted")).code).toBe(0);
+    await within((s) => appendPage(s, { slug: "capture/noted", content: "My note", written_by: "owner" }));
+    writeFileSync(rtf, "{\\rtf1 second text}");
+    expect((await capture(rtf, "capture/noted")).code).toBe(0);
+    expect(await body("capture/noted")).toMatch(/^second text\n[\s\S]*My note/);
 
     const slug = "capture/table";
     expect((await capture(plain, slug)).code).toBe(0);

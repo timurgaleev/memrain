@@ -38,6 +38,7 @@ const WRITES_THAT_READ: ReadonlySet<string> = new Set([
   "extract_facts",
   "takes_add",
   "takes_update",
+  "takes_supersede",
   "takes_resolve",
   "page_edit",
   "add_timeline_event",

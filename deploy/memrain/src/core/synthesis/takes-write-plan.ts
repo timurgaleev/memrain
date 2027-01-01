@@ -58,13 +58,13 @@ export function prepareTakeMutation(body: string, slug: string, version: number,
       echo: switchedOn("MEMRAIN_SECRET_SCAN_ECHO"), highEntropy: switchedOn("MEMRAIN_SECRET_SCAN_HIGH_ENTROPY") } }));
   if (input.planHash !== undefined && input.planHash !== planHash) throw new OperationError("conflict", "Take mutation plan changed; preview again");
   return { ...patch, body: guarded.body, reason: guarded.reason, findings,
-    changedRowNums: guarded.body === body ? [] : [patch.rowNum],
+    changedRowNums: guarded.body === body ? [] : patch.changedRowNums,
     plan_hash: planHash, before_hash: hash(body), after_hash: hash(guarded.body),
-    row_diff: { before: rowPreview(body, patch.rowNum), after: rowPreview(guarded.body, patch.rowNum), max_code_points: 2000 },
+    row_diff: { before: rowPreview(body, patch.supersededRow ?? patch.rowNum), after: rowPreview(guarded.body, patch.rowNum), max_code_points: 2000 },
   };
 }
 export type PreparedTakeMutation = ReturnType<typeof prepareTakeMutation>;
 export function takeMutationSummary(prepared: PreparedTakeMutation) {
-  return { row_num: prepared.rowNum, plan_hash: prepared.plan_hash, before_hash: prepared.before_hash,
+  return { row_num: prepared.rowNum, ...(prepared.supersededRow === undefined ? {} : { superseded_row: prepared.supersededRow }), plan_hash: prepared.plan_hash, before_hash: prepared.before_hash,
     after_hash: prepared.after_hash, row_diff: prepared.row_diff, warnings: prepared.warnings };
 }

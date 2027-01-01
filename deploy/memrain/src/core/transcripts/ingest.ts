@@ -6,13 +6,16 @@
  * is refused whole rather than landing with some parts written. Parts go
  * through `putPage`, whose content-hash no-op makes a re-run of an unchanged
  * export write nothing; only parts that changed are mirrored into search.
- * Parts past the session's new end (it shrank) are soft-deleted and dropped
- * from search, within the same source only; one that somebody else also wrote
- * is left as it is and counted.
+ * A turn a saved page has and the file lost stays (saved-turns.ts). Parts past the session's new end are
+ * then soft-deleted and dropped from search, within the same source only; one
+ * that somebody else also wrote is left as it is and counted. What a newer
+ * reader makes of a file that says nothing new is not written over pages that
+ * hold the earlier reading (`TranscriptSession.earlier`).
  *
- * Imports of one conversation have an order: the time a pushed log was accepted, or an import on this machine began. Each
- * write and deletion of a part runs under the lock of the first part, which carries the place of the import saved last
- * (core/capture-order.ts). An import that finds a later place there stops: it writes and deletes nothing more.
+ * Imports of one conversation have an order: the time a pushed log was accepted, or an import on this machine began. The
+ * saved turns are read, and every part written or deleted, in one transaction under the lock of the first part, which carries
+ * the place of the import saved last (core/capture-order.ts). An import that finds a later place there only adds the turns
+ * that are missing. Search is brought up to date after the commit, also for a part an earlier run wrote and left out of it.
  *
  * A session whose parts cannot be written (a part slug owned by another
  * source, or merged away) is reported as failed and the run moves on: one
@@ -21,10 +24,16 @@
 import { storageWithin, type Storage } from "../storage.ts";
 import type { Engine } from "../engine/interface.ts";
 import type { EmbedFn } from "../indexer.ts";
-import { deletePage, lockPageSlugs, putPage } from "../pages.ts";
-import { mirrorPage, removePageFromSearch } from "../page-index.ts";
+import { importWithOwnText, ownTextOn, sameImport, splitOwnText } from "../own-text.ts";
+import { deletePage, lockPageSlugs, PurgedContentError, putPage, type PutResult } from "../pages.ts";
+import { purgedRootSql } from "../purged-root.ts";
+import { mirrorPage, PAGE_MIRROR_PATH_SQL, removePageFromSearch } from "../page-index.ts";
 import { logIngest } from "../ingest-log.ts";
 import { OperationError } from "../operation-error.ts";
+import { currentSpendContext } from "../budget.ts";
+import { PAGE_MIRROR_JOB_KIND } from "../jobs/kinds.ts";
+import { Queue } from "../jobs/queue.ts";
+import { spendPayload } from "../jobs/types.ts";
 import { deadlockSafeTransaction } from "../retry.ts";
 import { capturePlace, laterTextOn, markCapture, type CapturePlace } from "../capture-order.ts";
 import { assertPartsFree, PART_WRITERS, partPages, type PartOwner } from "../part-pages.ts";
@@ -46,12 +55,13 @@ import {
 import { allowedSecretFingerprints } from "../secret-store.ts";
 import { keyedFingerprint } from "../secret-marker-key.ts";
 import { loadKek, seal, unseal, type Sealed } from "../connectors/vault.ts";
-import { renderSession, sessionBaseSlug, type RenderedPart } from "./render.ts";
+import { INNER_IDS_KEY, renderSession, sessionBaseSlug, sessionBlocks, type RenderedPart, type TurnBlock } from "./render.ts";
+import { keepSavedTurns, readSavedTurns, type SavedPart, type SavedTurns, turnKey, withMissing } from "./saved-turns.ts";
 import type { TranscriptSession } from "./types.ts";
 import type { TrustTier } from "../trust-tier.ts";
 import { SPEAKER_OWNER_KEY, transcriptImportOwner } from "../speaker-owner.ts";
 import { ownerMemberId } from "../brain-owner.ts";
-import { carryForwardFences, FenceCarryHeldError } from "../fence-carry.ts";
+import { carryForwardFences, FenceCarryHeldError, OUTSIDE_NEUTRALIZED } from "../fence-carry.ts";
 import { wellFormForJsonb } from "../well-form.ts";
 
 export const TRANSCRIPT_PAGE_TYPE = "conversation";
@@ -63,9 +73,13 @@ export interface PreparedSession {
   session: TranscriptSession;
   base: string;
   parts: RenderedPart[];
+  /** As given in PrepareSessionOptions. */
+  owner: { member: string | null } | null;
   findings: SecretFinding[];
   /** The values this preparation redacted, by fingerprint, for the part writes to seal. Memory only. */
   originals: Map<string, SecretOriginal>;
+  /** The same for the session as an earlier release read it. */
+  earlier?: PreparedSession;
 }
 
 export interface PrepareSessionOptions {
@@ -88,7 +102,12 @@ export function prepareSession(session: TranscriptSession, opts: PrepareSessionO
   // One dictionary for the whole session: a token claimed in message 9 is
   // also swept from the title and messages 1-8 that echoed it bare.
   const echo: EchoDictionary = new Map();
-  return withSecretOriginals({ originals, allow: opts.allow ?? new Set() }, () => {
+  const allow = opts.allow ?? new Set<string>();
+  const owner = opts.owner ?? null;
+  // What was taken back is found by its id; its text goes nowhere.
+  const removed = session.removed?.flatMap((m) => m.id === "" ? [] : [{ ...m, text: "" }]);
+  const earlier = session.earlier === undefined ? undefined : prepareSession({ ...session.earlier, format: session.format, id: session.id }, opts);
+  return withSecretOriginals({ originals, allow }, () => {
     const guard = (text: string, leadingDangling: ReturnType<typeof trailingDanglingLabel> = null): string => {
       const r = guardSecrets(text, where, { echo, transcriptRules: true, leadingDangling });
       findings.push(...r.findings);
@@ -102,9 +121,65 @@ export function prepareSession(session: TranscriptSession, opts: PrepareSessionO
       ...session,
       title: title === null ? null : sweep(title),
       messages: session.messages.map((m, i) => ({ ...m, text: sweep(texts[i]!) })),
+      ...(removed ? { removed } : {}),
+      ...(earlier ? { earlier: earlier.session } : {}),
     };
-    return { session: clean, base, parts: renderSession(clean, undefined, opts.owner ?? undefined), findings, originals };
+    return { session: clean, base, parts: renderSession(clean, undefined, owner ?? undefined), owner, findings, originals, ...(earlier ? { earlier } : {}) };
   });
+}
+
+const sameTurns = (a: readonly TurnBlock[], b: readonly TurnBlock[]): boolean => a.length === b.length && a.every((t, i) => t.text === b[i]!.text);
+
+/** Of `ids`, the messages that stood in the conversation at some time. */
+async function everSaved(engine: Engine, base: string, sourceId: string, ids: readonly string[]): Promise<Set<string>> {
+  const prefix = `${base}-p`;
+  // scope: upstream ids the import itself names, asked of its own parts' versions
+  const r = await engine.query<{ id: string }>(
+    `SELECT DISTINCT t.id FROM page_versions v
+      CROSS JOIN LATERAL jsonb_array_elements_text(jsonb_build_array(v.compiled_truth_snapshot->'first_message_id', v.compiled_truth_snapshot->'last_message_id')
+        || COALESCE(v.compiled_truth_snapshot->'${INNER_IDS_KEY}', '[]'::jsonb)) AS t(id)
+      WHERE v.slug >= $1 AND v.slug < $2 AND v.slug LIKE $3 AND v.source_id = $4 AND t.id = ANY($5::text[])`,
+    [prefix, `${base}-q`, `${prefix}%`, sourceId, ids],
+  );
+  return new Set(r.rows.map((row) => row.id));
+}
+
+/**
+ * The parts to write: the session's own, or, when saved pages hold turns the file lost, both together. `older`: a later
+ * import is saved, so the pages stay and only turns that were never on them come in; null when there is none.
+ */
+async function partsToWrite(engine: Engine, prepared: PreparedSession, sourceId: string, saved: SavedTurns | null, older: boolean): Promise<RenderedPart[] | null> {
+  if (saved === null) return prepared.parts;
+  const parts = ({ session, parts: own }: PreparedSession, now: readonly TurnBlock[], blocks: readonly TurnBlock[]): RenderedPart[] => {
+    if (blocks === now) return own;
+    // A conversation that lost its beginning keeps the title and day that came from it.
+    const head = older || blocks[0]!.index < 0;
+    return renderSession({
+      ...session,
+      ...(head && saved.title !== "" ? { title: saved.title } : {}),
+      ...(head && saved.date !== null ? { startedAt: Date.parse(`${saved.date}T00:00:00Z`) } : {}),
+    }, undefined, prepared.owner ?? undefined, blocks);
+  };
+  const { session, earlier } = prepared;
+  const now = sessionBlocks(session.messages);
+  const gone = older ? await everSaved(engine, prepared.base, sourceId, session.messages.map((m) => m.id).filter((id) => id !== "")) : new Set<string>();
+  const onPage = new Set(saved.blocks.map(turnKey));
+  const merged = (file: readonly TurnBlock[], removed: ReadonlySet<string>) =>
+    older ? withMissing(saved.blocks, file.filter((b) => !gone.has(b.messageId) || onPage.has(turnKey(b)))) : keepSavedTurns(saved.blocks, file, removed);
+  const removed = new Set(sessionBlocks(session.removed ?? []).map(turnKey));
+  const blocks = merged(now, removed);
+  if (older && blocks === saved.blocks) return null;
+  if (earlier !== undefined && !sameTurns(blocks, saved.blocks)) {
+    const was = sessionBlocks(earlier.session.messages);
+    const read = new Set(was.map((b) => b.text));
+    // An earlier release stored the copies and summaries that only stand in for turns; they are in no newer reading.
+    const nowNamed = new Set(now.map(turnKey));
+    const standIns = new Set(was.map(turnKey).filter((key) => !nowNamed.has(key)));
+    const before = merged(was, new Set([...removed].filter((key) => !standIns.has(key))));
+    const saidSince = now.some((b) => !read.has(b.text) && (session.messages[b.index]!.ts ?? 0) > saved.at);
+    if (!saidSince && sameTurns(before, saved.blocks)) return older ? null : parts(earlier, was, before);
+  }
+  return parts(prepared, now, blocks);
 }
 
 /** A push's originals ride the queue sealed, never in clear; past this many the rest are not kept. */
@@ -177,7 +252,7 @@ export interface IngestTranscriptsOptions {
   /** Called for every part written or rewritten (not unchanged, not deleted). */
   onPartWritten?: (part: { slug: string; body: string; sourceId: string }) => void;
   /**
-   * Checked before each session and each part write: once aborted (a job that
+   * Checked before each session, part write and search update: once aborted (a job that
    * lost its lease or timed out), the run throws the signal's reason instead of
    * writing on alongside the attempt that took over.
    */
@@ -193,7 +268,7 @@ export interface IngestTranscriptsOptions {
   pushedBy?: { memberId?: string };
   /** When this import was accepted; now, unless a queued job names its own. */
   place?: CapturePlace;
-  /** Runs in the transaction of every write and deletion, under its page locks; throwing leaves the page as it is. */
+  /** Runs in the transaction that writes a session, as its last step; throwing leaves every page of it as it was. */
   beforeWrite?: (tx: Engine) => Promise<void>;
 }
 
@@ -205,8 +280,6 @@ export interface IngestTranscriptsResult {
   parts_deleted: number;
   /** Parts past the end of a session that shrank, left because somebody else wrote on them too. */
   parts_left: number;
-  /** Sessions a newer import of the same conversation is saved for: nothing (more) of them was written. */
-  sessions_older: number;
   /** Credentials found (redacted, or left in place under `flag`). */
   redactions: number;
   /** Parts whose search mirror failed; each also has a page-mirror-failed row. */
@@ -214,18 +287,19 @@ export interface IngestTranscriptsResult {
   /** Parts written with the search mirror left to the cycle (`deferMirror`). */
   mirror_deferred: number;
   rejected: Array<{ id: string; reason: string }>;
-  /** Sessions that could not be written; earlier parts of one may have landed. */
+  /** Sessions that could not be written. */
   sessions_failed: number;
   failed: Array<{ id: string; code: string; reason: string }>;
 }
 
-/** Part slugs this session would write that another source already owns. */
-async function foreignParts(storage: Storage, prepared: PreparedSession, sourceId: string): Promise<string[]> {
-  const r = await storage.engine().query<{ slug: string }>(
-    `SELECT slug FROM pages WHERE slug = ANY($1::text[]) AND source_id <> $2`,
-    [prepared.parts.map((p) => p.slug), sourceId],
+/** Part slugs this session would write that another source already owns, and whether a person purged the conversation or a part of it. */
+async function foreignParts(storage: Storage, prepared: PreparedSession, sourceId: string): Promise<{ foreign: string[]; purged: boolean }> {
+  const r = await storage.engine().query<{ foreign_slugs: string[]; purged: boolean }>(
+    `SELECT ARRAY(SELECT slug FROM pages WHERE slug = ANY($1::text[]) AND source_id <> $2) AS foreign_slugs,
+            ${purgedRootSql("ARRAY[$3::text]", "$2")} IS NOT NULL AS purged`,
+    [prepared.parts.map((p) => p.slug), sourceId, prepared.base],
   );
-  return r.rows.map((row) => row.slug).sort();
+  return { foreign: r.rows[0]!.foreign_slugs.sort(), purged: r.rows[0]!.purged };
 }
 
 /**
@@ -247,23 +321,18 @@ async function auditRejectionOnce(
   if (seen.rows.length === 0) await auditRejection(storage.engine(), e, ref, sourceId);
 }
 
-async function staleParts(storage: Storage, base: string, sourceId: string, keep: number): Promise<string[]> {
+/** The addresses of the conversation's parts, in order. */
+async function partAddresses(engine: Engine, base: string, sourceId: string): Promise<string[]> {
   const prefix = `${base}-p`;
   // A parameterized LIKE cannot use the slug index under a non-C collation;
   // the range bounds the index scan (a slug-safe prefix ends in `-p`, so `-q`
   // is its successor) and the LIKE keeps the match exact.
-  const r = await storage.engine().query<{ slug: string }>(
+  const r = await engine.query<{ slug: string }>(
     `SELECT slug FROM pages
       WHERE slug >= $1 AND slug < $2 AND slug LIKE $3 AND source_id = $4 AND deleted_at IS NULL`,
     [prefix, `${base}-q`, `${prefix}%`, sourceId],
   );
-  return r.rows
-    .map((row) => row.slug)
-    .filter((slug) => {
-      const tail = slug.slice(prefix.length);
-      return /^\d{1,6}$/.test(tail) && Number(tail) > keep;
-    })
-    .sort();
+  return r.rows.map((row) => row.slug).filter((slug) => /^\d{1,6}$/.test(slug.slice(prefix.length))).sort();
 }
 
 /** transcriptImportOwner, held to the pusher for a pushed log (IngestTranscriptsOptions.pushedBy). */
@@ -283,34 +352,40 @@ function truthKey(truth: unknown): string {
     : v);
 }
 
-/**
- * A part stored before speaker_owner existed gets the marker only on a write
- * it needs anyway: when the stored part has the same text and the same truth
- * but for the marker, it is left as it is. Adding the marker alone would
- * rewrite every part of a session imported again.
- */
-async function truthToWrite(storage: Storage, part: RenderedPart, sourceId: string): Promise<Record<string, unknown>> {
-  if (!(SPEAKER_OWNER_KEY in part.truth)) return part.truth;
-  const { [SPEAKER_OWNER_KEY]: _marker, ...plain } = part.truth;
-  const r = await storage.engine().query<{ markdown_body: string; compiled_truth: Record<string, unknown> | null }>(
-    `SELECT markdown_body, compiled_truth FROM pages WHERE slug = $1 AND source_id = $2 AND deleted_at IS NULL`,
-    [part.slug, sourceId],
-  );
-  const row = r.rows[0];
-  const stored = row?.compiled_truth ?? null;
-  if (row === undefined || stored === null || SPEAKER_OWNER_KEY in stored || truthKey(stored) !== truthKey(plain)) return part.truth;
-  // The body as putPage would store it: managed fences on the stored page are carried into the new text.
-  let body: string;
+/** What a part stored by an earlier release lacks. It comes with a write the part needs anyway: added alone, it would rewrite every part of a session imported again. */
+const LATER_KEYS = [SPEAKER_OWNER_KEY, INNER_IDS_KEY];
+
+/** Whether the saved page holds all of `part`: its text, as putPage would store it, and its title and truth. */
+function holds(page: SavedPart, part: RenderedPart): boolean {
+  // A page somebody wrote on lost the mark that its outside text was made safe.
+  const may = page.imported === null ? LATER_KEYS : [...LATER_KEYS, OUTSIDE_NEUTRALIZED];
+  const truth = Object.fromEntries(Object.entries(part.truth).filter(([key]) => !may.includes(key) || (page.truth !== null && key in page.truth)));
+  if (page.title !== part.title || page.type !== TRANSCRIPT_PAGE_TYPE || truthKey(page.truth) !== truthKey(truth)) return false;
+  if (page.imported !== null) return sameImport(page.imported, part.body);
+  // Managed fences and somebody's notes on the stored page are carried into the new text.
   try {
-    body = carryForwardFences({ slug: part.slug, markdown_body: row.markdown_body, compiled_truth: stored }, part.body);
+    return page.body === importWithOwnText(page.body, carryForwardFences({ slug: part.slug, markdown_body: splitOwnText(page.body).rest, compiled_truth: page.truth ?? {} }, part.body),
+      ownTextOn(page.body, null, part.body));
   } catch (e) {
-    if (e instanceof FenceCarryHeldError) return part.truth;
+    if (e instanceof FenceCarryHeldError) return false;
     throw e;
   }
-  return body === row.markdown_body ? plain : part.truth;
 }
 
-class OlderImportError extends Error {}
+/** Of the live pages `slugs`, those search does not have as they are. What only an older chunker cut is the cycle's to renew. */
+async function notInSearch(engine: Engine, sourceId: string, slugs: readonly string[]): Promise<Array<{ slug: string; title: string | null; markdown_body: string; content_hash: string }>> {
+  // scope: upstream the pages this import just compared or wrote, for their own search documents
+  const r = await engine.query<{ slug: string; title: string | null; markdown_body: string; content_hash: string }>(
+    `SELECT p.slug, p.title, p.markdown_body, p.content_hash
+       FROM pages p LEFT JOIN documents d ON d.source_path = ${PAGE_MIRROR_PATH_SQL}
+      WHERE p.slug = ANY($1::text[]) AND p.source_id = $2 AND p.deleted_at IS NULL
+        AND (d.id IS NULL OR (d.source_id = p.source_id AND (d.frontmatter->>'page_content_hash' IS DISTINCT FROM p.content_hash
+             OR COALESCE(d.frontmatter->>'page_title', '') <> COALESCE(p.title, ''))))
+      ORDER BY length(p.slug), p.slug`,
+    [slugs, sourceId],
+  );
+  return r.rows;
+}
 
 async function writeSession(
   storage: Storage,
@@ -321,91 +396,94 @@ async function writeSession(
   result: IngestTranscriptsResult,
   touched: string[],
 ): Promise<void> {
-  let sessionChanged = false;
   const owner: PartOwner = { key: "conversation_id", value: wellFormForJsonb(prepared.session.id) };
-  await assertPartsFree(storage.engine(), sourceId, owner, prepared.parts.map((p) => p.slug));
   const first = `${prepared.base}-p1`;
-  const inOrder = async (tx: Engine, slug: string) => {
-    await lockPageSlugs(tx, first, slug);
-    if (await laterTextOn(tx, first, place)) throw new OlderImportError();
-    await opts.beforeWrite?.(tx);
-  };
-  try {
-    for (const part of prepared.parts) {
+  const { kept, written, deleted, left } = await deadlockSafeTransaction(storage.engine(), async (tx) => {
+    await lockPageSlugs(tx, first);
+    const there = await partAddresses(tx, prepared.base, sourceId);
+    await lockPageSlugs(tx, ...there);
+    const saved = await readSavedTurns(tx, sourceId, owner, prepared.base);
+    const older = saved !== null && await laterTextOn(tx, first, place);
+    const parts = await partsToWrite(tx, prepared, sourceId, saved, older);
+    if (parts === null) return { kept: [...saved!.parts.keys()], written: [], deleted: [], left: 0 };
+    const addresses = new Set(parts.map((p) => p.slug));
+    const stale = there.filter((slug) => !addresses.has(slug));
+    // Whose page each one is, its writing or deletion and its place in search go together under its lock: a page saved here
+    // meanwhile is either seen as another one or comes after.
+    await assertPartsFree(tx, sourceId, owner, [...addresses]);
+    const within = storageWithin(tx);
+    const kept: string[] = [];
+    const written: Array<{ part: RenderedPart; put: PutResult }> = [];
+    for (const part of parts) {
       opts.signal?.throwIfAborted();
-      const put = await putPage(storage, {
+      const page = saved?.parts.get(part.slug);
+      const same = page !== undefined && holds(page, part);
+      const marks = !older && part.slug === first;
+      if (same && !marks) {
+        kept.push(part.slug);
+        continue;
+      }
+      const put = await putPage(within, {
         slug: part.slug,
         type: TRANSCRIPT_PAGE_TYPE,
         allowAdHocType: true,
         title: part.title,
         markdown_body: part.body,
-        compiled_truth: await truthToWrite(storage, part, sourceId),
+        compiled_truth: same ? page.truth! : part.truth,
         written_by: WRITTEN_BY,
         source_id: sourceId,
         outsideText: true,
+        keepOwnText: true,
         secretOriginals: prepared.originals,
         ...(opts.trustTier ? { trust_tier: opts.trustTier } : {}),
-        beforeWrite: async (tx) => {
-          await inOrder(tx, part.slug);
-          await assertPartsFree(tx, sourceId, owner, [part.slug]);
-        },
-        ...(part.slug === first ? { withinWrite: (tx, written) => markCapture(tx, place, written) } : {}),
+        ...(marks ? { withinWrite: (t, w) => markCapture(t, place, w) } : {}),
       });
       if (put.held) throw new OperationError("conflict", `Import held: ${put.held}`);
-      const body = put.outside_body!;
-      if (!put.changed && !put.created) {
-        result.parts_unchanged++;
-        continue;
-      }
-      sessionChanged = true;
-      result.parts_written++;
-      touched.push(part.slug);
-      opts.onPartWritten?.({ slug: part.slug, body, sourceId });
-      if (opts.deferMirror) {
-        result.mirror_deferred++;
-        continue;
-      }
-      const ok = await mirrorPage(
-        storage,
-        {
-          slug: part.slug,
-          title: part.title,
-          markdown_body: body,
-          content_hash: put.content_hash,
-          source_id: sourceId,
-        },
-        { remote: opts.remote === true, timingLabel: "transcripts_ingest", ...(opts.embedFn ? { embedFn: opts.embedFn } : {}) },
-      );
-      if (!ok) result.mirror_failures++;
+      if (put.changed || put.created) written.push({ part, put });
+      else kept.push(part.slug);
     }
-
-    for (const slug of await staleParts(storage, prepared.base, sourceId, prepared.parts.length)) {
+    const deleted: string[] = [];
+    let left = 0;
+    for (const page of await partPages(tx, sourceId, owner, stale)) {
       opts.signal?.throwIfAborted();
-      // Whose page it is, its deletion and its place in search go together under its lock: a page saved here meanwhile is
-      // either seen as another one or comes after.
-      const deleted = await deadlockSafeTransaction(storage.engine(), async (tx) => {
-        await inOrder(tx, slug);
-        const [page] = await partPages(tx, sourceId, owner, [slug]);
-        if (!page?.untouched) return page?.part ? "left" : false;
-        const within = storageWithin(tx);
-        if ((await deletePage(within, slug, WRITTEN_BY, sourceId)).already_deleted) return false;
-        await removePageFromSearch(within, slug, sourceId);
-        return true;
-      });
-      if (deleted === "left") result.parts_left++;
-      if (deleted !== true) continue;
-      sessionChanged = true;
-      result.parts_deleted++;
-      touched.push(slug);
+      if (!page.untouched) {
+        if (page.part) left++;
+        continue;
+      }
+      if ((await deletePage(within, page.slug, WRITTEN_BY, sourceId)).already_deleted) continue;
+      await removePageFromSearch(within, page.slug, sourceId);
+      deleted.push(page.slug);
     }
-  } finally {
-    // Audited only when the session was written, so an unchanged re-run leaves
-    // no new rows, and also when a later part failed: the parts that landed
-    // hold the redactions. Under `flag` the credential is still in each part's
-    // text and putPage audits every part it writes; a session row would repeat
-    // that.
-    if (sessionChanged && secretDisposition() !== "flag") {
-      await auditSecrets(storage.engine(), prepared.findings, prepared.base, sourceId);
+    await opts.beforeWrite?.(tx);
+    return { kept, written, deleted, left };
+  });
+  result.parts_unchanged += kept.length;
+  result.parts_written += written.length;
+  result.parts_deleted += deleted.length;
+  result.parts_left += left;
+  touched.push(...written.map(({ part }) => part.slug), ...deleted);
+  // Audited only when the session was written, so an unchanged re-run leaves no new rows. Under `flag` the credential is
+  // still in each part's text and putPage audits every part it writes; a session row would repeat that.
+  if (written.length + deleted.length > 0 && secretDisposition() !== "flag") {
+    await auditSecrets(storage.engine(), prepared.findings, prepared.base, sourceId);
+  }
+  for (const { part, put } of written) opts.onPartWritten?.({ slug: part.slug, body: put.outside_body!, sourceId });
+  if (opts.deferMirror) {
+    result.mirror_deferred += written.length;
+    return;
+  }
+  for (const page of await notInSearch(storage.engine(), sourceId, [...kept, ...written.map(({ part }) => part.slug)])) {
+    opts.signal?.throwIfAborted();
+    const ok = await mirrorPage(storage, { ...page, source_id: sourceId },
+      { remote: opts.remote === true, timingLabel: "transcripts_ingest", ...(opts.embedFn ? { embedFn: opts.embedFn } : {}) });
+    if (ok) continue;
+    result.mirror_failures++;
+    // Nobody waits for a pushed log: the job queue tries again, also where no cycle runs.
+    if (opts.remote) {
+      await new Queue(storage.engine()).enqueueOrRevive({
+        kind: PAGE_MIRROR_JOB_KIND, id: `page_mirror:${sourceId}:${page.slug}:${page.content_hash}`, timeoutMs: 300_000,
+        payload: { slug: page.slug, remote: true, op: "transcripts_ingest", contentHash: page.content_hash, ...spendPayload(currentSpendContext()) },
+      }, { succeeded: true });
     }
   }
 }
@@ -434,7 +512,6 @@ export async function ingestSessions(
     parts_unchanged: 0,
     parts_deleted: 0,
     parts_left: 0,
-    sessions_older: 0,
     redactions: 0,
     mirror_failures: 0,
     mirror_deferred: 0,
@@ -464,7 +541,7 @@ export async function ingestSessions(
     }
     result.redactions += prepared.findings.length;
 
-    const foreign = await foreignParts(storage, prepared, sourceId);
+    const { foreign, purged } = await foreignParts(storage, prepared, sourceId);
     if (foreign.length > 0) {
       result.sessions_failed++;
       result.failed.push({
@@ -476,12 +553,9 @@ export async function ingestSessions(
       continue;
     }
     try {
+      if (purged) throw new PurgedContentError(prepared.base);
       await writeSession(storage, prepared, sourceId, place, opts, result, touched);
     } catch (e) {
-      if (e instanceof OlderImportError) {
-        result.sessions_older++;
-        continue;
-      }
       if (!(e instanceof OperationError)) throw e;
       result.sessions_failed++;
       result.failed.push({ id: session.id, code: e.code, reason: e.message });
@@ -496,7 +570,7 @@ export async function ingestSessions(
       summary:
         `sessions ${result.sessions}, parts written ${result.parts_written}, ` +
         `unchanged ${result.parts_unchanged}, deleted ${result.parts_deleted}, left ${result.parts_left}, ` +
-        `older ${result.sessions_older}, rejected ${result.sessions_rejected}, failed ${result.sessions_failed}, ` +
+        `rejected ${result.sessions_rejected}, failed ${result.sessions_failed}, ` +
         `redactions ${result.redactions}`,
       source_id: sourceId,
     });

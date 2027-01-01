@@ -16,6 +16,7 @@ import {
   parseTakesResponse,
   parseVerdictResponse,
   aggregateVerdicts,
+  GRADE_ENSEMBLE_PROMPT_VERSION,
 } from "../src/core/synthesis/takes.ts";
 import { STOP_REASON_MAX_TOKENS } from "../src/core/llm/sonnet.ts";
 import type { LlmFn } from "../src/core/llm/haiku.ts";
@@ -224,18 +225,12 @@ describe("gradeTakesPhase", () => {
     expect(calls).toBe(0);
   });
 
-  it("records a parse failure as unresolvable rather than dropping the take", async () => {
+  it("writes no verdict when the answer cannot be read", async () => {
     await seedTake(1, "claim");
-    const r = await gradeTakesPhase(engine, {
-      evidenceFn: async () => "e",
-      llmFn: fakeLlm("not json"),
-    });
-    expect(r.gradesWritten).toBe(1);
-    const { rows } = await engine.query<{ verdict: string; reasoning: string }>(
-      `SELECT verdict, reasoning FROM synth_take_grades`,
-    );
-    expect(rows[0]?.verdict).toBe("unresolvable");
-    expect(rows[0]?.reasoning).toBe("judge_output_parse_failed");
+    const r = await gradeTakesPhase(engine, { evidenceFn: async () => "e", llmFn: fakeLlm("not json") });
+    expect(r.gradesWritten).toBe(0);
+    expect(r.errors[0]).toContain("unreadable");
+    expect((await engine.query(`SELECT 1 FROM synth_take_grades`)).rows).toHaveLength(0);
   });
 
   it("is idempotent — an already-graded take is not re-scanned, no duplicate grade", async () => {
@@ -429,10 +424,10 @@ describe("gradeTakesPhase — Sonnet ensemble (S1)", () => {
     expect(rows[0]?.grader_model).toBe("ensemble:3");
     expect(Number(rows[0]?.judge_count)).toBe(3);
     expect(rows[0]?.model_id).toContain("sonnet");
-    expect(rows[0]?.prompt_version).toBe("v1-sonnet-ensemble");
+    expect(rows[0]?.prompt_version).toBe(GRADE_ENSEMBLE_PROMPT_VERSION);
   });
 
-  it("judges spent but all unparseable → writes unresolvable, does NOT halt the phase", async () => {
+  it("judges spent but all unreadable → no verdict is written, and the phase goes on", async () => {
     await seedTake(1, "claim one");
     await seedTake(2, "claim two");
     const r = await gradeTakesPhase(engine, {
@@ -442,15 +437,10 @@ describe("gradeTakesPhase — Sonnet ensemble (S1)", () => {
       sonnetFn: seqSonnet(["not json at all"]),
       judges: 2,
     });
-    // Both takes are graded (phase not halted); each gets an unresolvable row.
     expect(r.takesScanned).toBe(2);
-    expect(r.gradesWritten).toBe(2);
-    const { rows } = await engine.query<{ verdict: string; grader_model: string; judge_count: number }>(
-      `SELECT verdict, grader_model, judge_count FROM synth_take_grades ORDER BY take_id`,
-    );
-    expect(rows[0]?.verdict).toBe("unresolvable");
-    expect(rows[0]?.grader_model).toBe("ensemble:0");
-    expect(Number(rows[0]?.judge_count)).toBe(0);
+    expect(r.gradesWritten).toBe(0);
+    expect(r.errors).toHaveLength(2);
+    expect((await engine.query(`SELECT 1 FROM synth_failures WHERE phase = 'grade_takes'`)).rows).toHaveLength(2);
   });
 
   it("stops (partial progress) when the budget leaves no room for a judge", async () => {
@@ -484,9 +474,6 @@ describe("gradeTakesPhase — Sonnet ensemble (S1)", () => {
       judges: 1,
     });
     expect(caps).toEqual([500, 1000]); // the judge bought more room once
-    // Contrast with "judges spent but all unparseable" above: THAT writes an
-    // unresolvable row. A judge the cap cut off never gave a verdict at all, and
-    // the row would key (take_id, prompt_version, evidence_sig) forever.
     expect(r.gradesWritten).toBe(0);
     expect(r.errors.some((e) => e.includes("truncated"))).toBe(true);
     const { rows } = await engine.query<{ n: number }>(
@@ -498,10 +485,12 @@ describe("gradeTakesPhase — Sonnet ensemble (S1)", () => {
   it("ensemble and single-pass grades coexist under distinct prompt versions", async () => {
     await seedTake(1, "coexist claim");
     await gradeTakesPhase(engine, {
+      promptVersion: "v1-nova",
       evidenceFn: async () => "evidence",
       llmFn: fakeLlm(`{"verdict":"partial","confidence":0.5,"reasoning":"nova"}`),
     });
     await gradeTakesPhase(engine, {
+      again: true,
       ensemble: true,
       llmFn: fakeLlm(BORDERLINE),
       evidenceFn: async () => "evidence",
@@ -597,13 +586,11 @@ describe("grade_takes — truncated single judge", () => {
     expect(rows[0]?.verdict).toBe("correct");
   });
 
-  it("still truncated → no grade row, and the take stays in the pool", async () => {
+  it("still truncated → no grade row, and the take waits a day for its next try", async () => {
     await seedTake("the claim");
     const { fn } = scriptedLlm([{ text: CUT, stopReason: STOP_REASON_MAX_TOKENS }]);
     const r = await gradeTakesPhase(engine, { evidenceFn: async () => "e", llmFn: fn });
-    // NOT the unresolvable parse-failure row: that row keys (take_id,
-    // prompt_version, evidence_sig) and would retire the take over a ceiling
-    // the operator can raise.
+    // A row would retire the take over a ceiling the operator can raise.
     expect(r.gradesWritten).toBe(0);
     expect(r.errors[0]).toContain("truncated");
     const { rows } = await engine.query<{ n: number }>(
@@ -614,11 +601,11 @@ describe("grade_takes — truncated single judge", () => {
       `SELECT status FROM synth_takes`,
     );
     expect(takes[0]?.status).toBe("queued");
-    // Re-graded next run once the answer fits.
-    const again = await gradeTakesPhase(engine, {
-      evidenceFn: async () => "e",
-      llmFn: scriptedLlm([{ text: WHOLE }]).fn,
-    });
+    // Not paid for again the same night; graded after the wait once the answer fits.
+    const next = () => gradeTakesPhase(engine, { evidenceFn: async () => "e", llmFn: scriptedLlm([{ text: WHOLE }]).fn });
+    expect((await next()).takesScanned).toBe(0);
+    await engine.query(`UPDATE synth_failures SET next_eligible_at = now() - interval '1 minute'`);
+    const again = await next();
     expect(again.takesScanned).toBe(1);
     expect(again.gradesWritten).toBe(1);
   });
@@ -645,7 +632,7 @@ describe("gradeTakeEnsemble — a truncated judge respects the shared budget", (
       { text: WHOLE },
     ]);
     const budget = new BudgetTracker(1, "test");
-    const r = await gradeTakeEnsemble("claim", "evidence", {
+    const r = await gradeTakeEnsemble("the question", {
       sonnetFn: fn,
       budget,
       judges: 1,
@@ -664,7 +651,7 @@ describe("gradeTakeEnsemble — a truncated judge respects the shared budget", (
     const { fn, caps } = scriptedSonnet([{ text: CUT, stopReason: STOP_REASON_MAX_TOKENS }]);
     // Room for one judge, not for the doubled-output retry on top of it.
     const budget = new BudgetTracker(0.01, "test");
-    const r = await gradeTakeEnsemble("claim", "evidence", {
+    const r = await gradeTakeEnsemble("the question", {
       sonnetFn: fn,
       budget,
       judges: 1,

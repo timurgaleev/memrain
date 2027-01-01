@@ -114,16 +114,32 @@ export interface ContentLintIssue {
   fixable: boolean;
 }
 
-// Punctuation is [.!]? — the artifact class the docstrings name is
-// "Of course! Here is..." and the enthusiastic bang is the common form.
-const LLM_PREAMBLES = [
-  /^Of course[.!]?\s*Here is (?:a |the )?(?:detailed |comprehensive |updated )?page[^.\n]*\.?\s*/gim,
-  /^Certainly[.!]?\s*Here is[^.\n]*\.?\s*/gim,
-  /^Here is (?:a |the )?(?:detailed |comprehensive |updated )?page[^.\n]*\.?\s*/gim,
-  /^I've (?:created|updated|written|prepared) (?:a |the )?(?:detailed |comprehensive )?page[^.\n]*\.?\s*/gim,
-  /^Sure[.!,]?\s*Here (?:is|are)[^.\n]*\.?\s*/gim,
-  /^Absolutely[.!]?\s*Here[^.\n]*\.?\s*/gim,
-];
+/**
+ * A line an assistant puts above the page it was asked for: "Of course! Here is
+ * a detailed page about databases." Only a whole line that announces the page
+ * counts, at the top of the page and with the page below it. "Sure! Here are the
+ * door codes: front 4512." is the note's own text, and so is such a line
+ * further down, which quotes somebody.
+ */
+const PREAMBLE_LINE = /^(?:(?:Of course|Certainly|Sure|Absolutely)[.!,]?[ \t]*)?(?:Here is (?:a |the )?(?:detailed |comprehensive |updated )?page|I've (?:created|updated|written|prepared) (?:a |the )?(?:detailed |comprehensive )?brain page)(?: (?:for|about|on)(?: \p{L}[\p{L}\p{M}'’-]*){1,3})?[.:!]?\s*$/iu;
+
+/** The page without the preamble lines at its top (below a frontmatter block when it has one). */
+function stripPreambles(content: string): string {
+  const lines = content.split("\n");
+  let start = 0;
+  if (lines[0]!.trim() === "---") start = lines.findIndex((l, i) => i > 0 && l.trim() === "---") + 1;
+  while (start < lines.length && lines[start]!.trim() === "") start++;
+  let end = start;
+  while (end < lines.length && PREAMBLE_LINE.test(lines[end]!)) {
+    const blank = end + 1;
+    let next = blank;
+    while (next < lines.length && lines[next]!.trim() === "") next++;
+    // Right above more text it is that paragraph's first line; with nothing below it, it is all the page says.
+    if (next === lines.length || (next === blank && !/^(?:#{1,6}[ \t]|`{3}|~{3}|---\s*$)/.test(lines[next]!))) break;
+    end = next;
+  }
+  return end === start ? content : [...lines.slice(0, start), ...lines.slice(end)].join("\n");
+}
 
 /**
  * Does this line open a `[Source:` that it never closes?
@@ -142,12 +158,6 @@ const LLM_PREAMBLES = [
  */
 function hasUnclosedCitation(line: string): boolean {
   return line.includes("[Source:", line.lastIndexOf("]") + 1);
-}
-
-function stripPreambles(content: string): string {
-  let out = content;
-  for (const pattern of LLM_PREAMBLES) out = out.replace(pattern, "");
-  return out;
 }
 
 /** The fence marker a line starts with, and whether it carries an info string (only an opener may). */
@@ -203,21 +213,20 @@ export function lintContent(content: string, filePath: string): ContentLintIssue
   const lines = content.split("\n");
 
   // LLM preamble artifacts ("Of course! Here is ...").
-  for (const pattern of LLM_PREAMBLES) {
-    pattern.lastIndex = 0;
-    if (pattern.test(content)) {
-      issues.push({
-        file: filePath,
-        line: 1,
-        rule: "llm-preamble",
-        message: 'LLM preamble artifact detected (e.g., "Of course! Here is...")',
-        fixable: true,
-      });
-    }
+  const unprefaced = stripPreambles(content);
+  const wrapped = unwrapPage(unprefaced);
+  if (unprefaced !== content || (wrapped !== null && stripPreambles(wrapped) !== wrapped)) {
+    issues.push({
+      file: filePath,
+      line: 1,
+      rule: "llm-preamble",
+      message: 'LLM preamble artifact detected (e.g., "Of course! Here is...")',
+      fixable: true,
+    });
   }
 
   // Whole page wrapped in ```markdown fences (LLM artifact).
-  if (unwrapPage(stripPreambles(content)) !== null) {
+  if (wrapped !== null) {
     issues.push({
       file: filePath,
       line: 1,
@@ -335,7 +344,7 @@ export function lintContent(content: string, filePath: string): ContentLintIssue
 export function fixContent(content: string): string {
   let fixed = stripPreambles(content);
   // Until nothing wraps it, so a second run changes nothing.
-  for (let inner = unwrapPage(fixed); inner !== null; inner = unwrapPage(fixed)) fixed = inner;
+  for (let inner = unwrapPage(fixed); inner !== null; inner = unwrapPage(fixed)) fixed = stripPreambles(inner);
   // Collapse the blank-line craters the removals leave behind.
   return collapseBlankLines(fixed).trim() + "\n";
 }

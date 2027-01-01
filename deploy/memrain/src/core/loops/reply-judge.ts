@@ -35,6 +35,7 @@
  * Spend runs through callHaiku's tracked chokepoint under the operation
  * `loops-reply-judge`, inside the daemon's wallet (its day and run caps).
  */
+import { withoutOwnText } from "../own-text.ts";
 import type { Engine } from "../engine/interface.ts";
 import { modelReadablePageSql } from "../model-read-opt-out.ts";
 import { isBudgetRefusal, reportedCostUsd } from "../budget.ts";
@@ -323,7 +324,7 @@ export async function judgeReplyLoops(engine: Engine, sourceId: string, opts: Ju
       const resp = await llm({
         system: replyJudgeSystemPrompt(row.loop_type),
         user: buildReplyJudgePrompt({
-          subject: row.title ?? "", sender: row.counterparty_label, body: judgedBody(row.markdown_body ?? "", row.quote),
+          subject: row.title ?? "", sender: row.counterparty_label, body: judgedBody(withoutOwnText(row.markdown_body ?? ""), row.quote),
           loopType: row.loop_type, summary: row.summary, context,
           origin: row.kind === "mail" ? "mail" : "conversation",
           ageDays: Math.max(0, Math.floor(((opts.now ?? new Date()).getTime() - Date.parse(iso(row.last_activity_at))) / 86_400_000)),

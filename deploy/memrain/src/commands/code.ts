@@ -64,7 +64,8 @@ function parsePathLine(target: string): { file: string; line: number } | null {
 async function printReadiness(engine: Engine, graph: CodeReadinessGraph): Promise<void> {
   const r = await codeIndexReadiness(engine, undefined, graph);
   console.error(
-    `no results — code index: ${r.state} (${r.code_documents} code documents, ${r.symbols} symbols)`,
+    `no results — code index: ${r.state} (${r.code_documents} code documents, ${r.symbols} symbols)` +
+      (r.hint ? `\n${r.hint}` : ""),
   );
 }
 

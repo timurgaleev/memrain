@@ -43,6 +43,7 @@
 import type { Storage } from "../storage.ts";
 import type { AuthInfo } from "../auth-info.ts";
 import { logIngest } from "../ingest-log.ts";
+import { purgedRootSql } from "../purged-root.ts";
 import { registerHandler } from "../jobs/handlers.ts";
 import { classifyJobError } from "../jobs/error-classify.ts";
 import { VOICENOTES_WEBHOOK_JOB_KIND } from "../jobs/kinds.ts";
@@ -258,12 +259,13 @@ interface LivePage {
   added: number;
 }
 
-/** The page version, the newest event it holds and the page, read in one statement so they agree; `deleted`: a person deleted it. */
+/** The page version, the newest event it holds and the page, read in one statement so they agree; `deleted`: a person deleted or purged it. */
 async function pageState(storage: Storage, slug: string, p: VoicenotesJobPayload): Promise<{ version: number; at: number | null; rank: number; deleted: boolean; live: LivePage | null }> {
   const importer = p.member_id === undefined ? voiceImportVersionSql("v", "$2") : `(v.written_by = '${VOICENOTES_WRITTEN_BY}' AND v.written_by_principal = 'member:' || $4)`;
   const r = await storage.engine().query<Omit<LivePage, "body" | "truth"> & { version: number; deleted: boolean; body: string | null; truth: Record<string, unknown> | null; at: string | null; rank: string | null }>(
     `SELECT (SELECT COALESCE(MAX(version_n), 0)::int FROM page_versions WHERE slug = $1) AS version,
-            o.truth->>'voicenotes_event_at' AS at, o.truth->>'voicenotes_event_rank' AS rank, p.deleted_at IS NOT NULL AS deleted,
+            o.truth->>'voicenotes_event_at' AS at, o.truth->>'voicenotes_event_rank' AS rank,
+            p.deleted_at IS NOT NULL OR (p.slug IS NULL AND ${purgedRootSql("ARRAY[$1::text]", "$2")} IS NOT NULL) AS deleted,
             p.title, p.markdown_body AS body, p.compiled_truth AS truth, COALESCE(${dateTextSql("o.truth->>'voicenotes_first_at'")}, ${voicenotesFirstSql("p")}) AS first,
             o.body_snapshot AS written, COALESCE((o.truth->>'voicenotes_added_chars')::int, 0) AS added
        FROM (SELECT $4::text) one LEFT JOIN pages p ON p.slug = $1 AND p.source_id = $2

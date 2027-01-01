@@ -19,6 +19,8 @@ import type { Engine } from "./engine/interface.ts";
 export type EmbeddingVectorType = "vector" | "halfvec";
 
 const resolved = new WeakMap<Engine, Promise<EmbeddingVectorType>>();
+/** The reads still on their way. */
+const reading = new WeakSet<Promise<EmbeddingVectorType>>();
 
 function rootOf(engine: Engine): Engine {
   let e = engine;
@@ -38,7 +40,9 @@ export function parseEmbeddingVectorType(formatted: string | null | undefined): 
 export function embeddingVectorType(engine: Engine): Promise<EmbeddingVectorType> {
   const root = rootOf(engine);
   let p = resolved.get(root);
-  if (p === undefined) {
+  // PGLite has one connection: another caller's read waits for this transaction, so it cannot be waited for here.
+  const blocked = p !== undefined && reading.has(p) && engine.kind === "pglite" && engine.inOpenTransaction?.() === true;
+  if (p === undefined || blocked) {
     p = engine
       .query<{ formatted: string | null }>(
         `SELECT format_type(a.atttypid, a.atttypmod) AS formatted
@@ -59,7 +63,10 @@ export function embeddingVectorType(engine: Engine): Promise<EmbeddingVectorType
         resolved.delete(root);
         return "vector" as const;
       });
-    resolved.set(root, p);
+    const read = p;
+    reading.add(read);
+    void read.then(() => reading.delete(read));
+    resolved.set(root, read);
   }
   return p;
 }

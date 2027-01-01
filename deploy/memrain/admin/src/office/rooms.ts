@@ -11,69 +11,34 @@ export type RoomId =
   | "back_office"
   | "break_room";
 
-const WRITE_TOOLS = new Set([
-  "page_put",
-  "page_append",
-  "page_edit",
-  "page_delete",
-  "page_rename",
-  "page_restore",
-  "page_revert",
-  "add_fact",
-  "add_tag",
-  "remove_tag",
-  "forget_fact",
-  "link",
-  "unlink",
-  "takes_add",
-  "takes_update",
-  "put_raw_data",
-  "log_ingest",
-  "add_timeline_event",
-  "set_take_status",
-  "takes_resolve",
-  "ontology_propose",
-  "log_friction",
-  "index",
-  "extract_facts",
-  "think",
-  "retry_job",
-  "chronicle_backfill",
-]);
-
+// Where a job's figure works. A task without a room here goes to the back office; its name
+// comes from the list the rest of the panel uses, so a new task needs no change in Office.
 const JOB_ROOM: Record<string, RoomId> = {
   connector_sync: "mailroom",
   cycle: "night_shift",
   loops_sweep: "waiting_board",
+  loops_reply_judge: "waiting_board",
+  loops_extract: "waiting_board",
   notifications: "post_office",
+  digest: "post_office",
+  digest_advice: "post_office",
   assistant: "assistant_desk",
   worker: "library",
+  dedupe_auto: "library",
+  folder_sync: "library",
+  published_works: "library",
 };
 
-export function roomFor(e: { kind: "tool" | "job"; agent: string; operation: string }): RoomId {
+/** `writes` is the server's own word on whether the tool changes memory. */
+export function roomFor(e: { kind: "tool" | "job"; agent: string; operation: string; writes?: boolean }): RoomId {
   if (e.kind === "job") return JOB_ROOM[e.agent] ?? "back_office";
-  return WRITE_TOOLS.has(e.operation) ? "writing" : "archive";
+  return e.writes ? "writing" : "archive";
 }
 
-export const ROOM_PHRASE: Record<RoomId, string> = {
+// What an app is doing, by where it is; a task is described by its name.
+export const ROOM_PHRASE: Partial<Record<RoomId, string>> = {
   reception: "arriving at reception",
   archive: "searching memory",
   writing: "writing to memory",
-  mailroom: "reading new mail",
-  library: "indexing pages",
-  night_shift: "running the nightly cycle",
-  waiting_board: "checking follow-ups",
-  post_office: "sending notifications",
-  assistant_desk: "working on a request",
-  back_office: "running a background task",
   break_room: "idle",
-};
-
-export const WORKER_LABEL: Record<string, string> = {
-  connector_sync: "Mail sync",
-  cycle: "Night shift",
-  loops_sweep: "Follow-ups",
-  notifications: "Notifier",
-  assistant: "Assistant",
-  worker: "Librarian",
 };

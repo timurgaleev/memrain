@@ -150,6 +150,55 @@ function timelineShaped(lines: readonly string[]): boolean {
  */
 export function bodyWithoutTimeline(body: string): string {
   const lines = body.split("\n");
+  const drop = timelineSections(lines);
+  if (drop.length === 0) return body;
+  return lines.filter((_, i) => !drop.some((sec) => i >= sec.start && i < sec.end)).join("\n");
+}
+
+/** `parseBodyTimeline` enters a Timeline section at level two only. */
+const isReadSection = (lines: readonly string[], s: { start: number }): boolean => headingLevel(lines[s.start]!) === 2;
+
+/**
+ * The entries `parseBodyTimeline` reads as headers and bullets, each with the
+ * lines that belong to it: dated bullets of any Timeline section, tidy or not,
+ * and dated `###` headers wherever they stand, with the text under them.
+ * `read`: only what the parser reads, which takes no bullet under a `# Timeline`.
+ */
+export function datedBlocks(lines: readonly string[], read = false): string[] {
+  const inside = new Set(allTimelineSections(lines).filter((s) => !read || isReadSection(lines, s)).flatMap((s) => lines.slice(s.start, s.end).map((_, i) => s.start + i)));
+  const entries: string[] = [];
+  let open: "header" | "bullet" | null = null;
+  let fence: string | null = null;
+  for (const [i, line] of lines.entries()) {
+    const trimmed = line.trimStart();
+    const marker = trimmed.startsWith("```") ? "```" : trimmed.startsWith("~~~") ? "~~~" : null;
+    const code = fence !== null || marker !== null;
+    if (marker !== null && (fence === null || fence === marker)) fence = fence === null ? marker : null;
+    const header = !code && DATED_HEADER_RE.test(line);
+    if (header || (!code && inside.has(i) && (DATED_BULLET_RE.test(line) || YEAR_BULLET_RE.test(line)))) {
+      // A bullet under a dated header is an entry of its own in a Timeline section only.
+      open = header ? "header" : "bullet";
+      entries.push(line);
+      continue;
+    }
+    // A table or the notes, whose first line is a mark, belong to no entry.
+    if (!code && (headingLevel(line) > 0 || line.startsWith("<!---"))) open = null;
+    if (open === "bullet" && line.trim() !== "" && !/^\s{2,}\S/.test(line)) open = null;
+    if (open !== null) entries.push(`${entries.pop()!}\n${line}`);
+  }
+  return entries.map((e) => e.trimEnd());
+}
+
+/** The sections `bodyWithoutTimeline` leaves out, from each heading to the line after its last. */
+function timelineSections(lines: readonly string[]): Array<{ start: number; end: number }> {
+  return allTimelineSections(lines).filter((sec) => timelineShaped(lines.slice(sec.start + 1, sec.end)));
+}
+
+/** Where a page's dated bullets are read: its first tidy timeline, else its first Timeline section. */
+export const timelineAt = (lines: readonly string[]): { start: number; end: number } | undefined =>
+  [...timelineSections(lines), ...allTimelineSections(lines)].find((s) => isReadSection(lines, s));
+
+function allTimelineSections(lines: readonly string[]): Array<{ start: number; end: number }> {
   const sections: Array<{ start: number; end: number }> = [];
   let fence: string | null = null;
   let open: { start: number; level: number } | null = null;
@@ -169,9 +218,7 @@ export function bodyWithoutTimeline(body: string): string {
     if ((level === 1 || level === 2) && line.slice(level).trim().toLowerCase() === "timeline") open = { start: i, level };
   });
   if (open) sections.push({ start: (open as { start: number }).start, end: lines.length });
-  const drop = sections.filter((sec) => timelineShaped(lines.slice(sec.start + 1, sec.end)));
-  if (drop.length === 0) return body;
-  return lines.filter((_, i) => !drop.some((sec) => i >= sec.start && i < sec.end)).join("\n");
+  return sections;
 }
 
 interface CitationSpan {

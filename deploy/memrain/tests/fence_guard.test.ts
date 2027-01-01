@@ -160,7 +160,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     await call("page_put", { slug: "projects/paths", markdown_body: "# Page" }, agent);
     await call("page_put", { slug: "projects/paths", markdown_body: facts(fact(1, "Owner's fact")) });
     const back = await call("page_revert", { slug: "projects/paths", version: 1 }, agent);
-    expect(back.body.kept_rows).toEqual([{ fence: "facts", row: 1 }]);
+    expect(back.body.saved_since).toMatchObject({ facts: [1] });
     expect(await claims("projects/paths")).toEqual([[1, "Owner's fact", true]]);
 
     // The owner drops the table from the text; its facts stay live, as they always did.

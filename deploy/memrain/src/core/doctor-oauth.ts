@@ -29,7 +29,7 @@
  * verdict so a probe failure never crashes the doctor — and never passes for a
  * clean bill either.
  */
-import { couldNotCheck, type CheckStatus } from "./doctor-categories.ts";
+import { couldNotCheck, linesFor, type CheckStatus } from "./doctor-categories.ts";
 import { tenantFailClosedEnabled } from "./auth-info.ts";
 import type { Engine } from "./engine/interface.ts";
 import { isAllowedRedirectUri } from "./oauth-provider.ts";
@@ -58,6 +58,7 @@ function toInt(v: unknown): number {
  */
 export async function checkFederationHealth(
   engine: Engine,
+  reads?: ReadonlySet<string>,
 ): Promise<TenancyCheck> {
   const name = "federation-health";
   try {
@@ -77,24 +78,27 @@ export async function checkFederationHealth(
     const rows = (await collectPerSourceHealth(engine)).filter(
       (m) => m.source_id !== "(unclassified)",
     );
-    const fails: string[] = [];
-    const warns: string[] = [];
+    const fails: { source: string; text: string }[] = [];
+    const low: { source: string; text: string }[] = [];
     for (const m of rows) {
       const pct = m.embed_coverage_pct * 100;
       if (pct < 50 && m.embeddable_chunks > 1000) {
-        fails.push(
-          `${m.source_id}: ${pct.toFixed(1)}% embed coverage ` +
+        fails.push({
+          source: m.source_id,
+          text: `${m.source_id}: ${pct.toFixed(1)}% embed coverage ` +
             `(${m.embedded_chunks}/${m.embeddable_chunks}) — run 'memrain reindex --source ${m.source_id}'`,
-        );
+        });
         continue;
       }
       if (pct < 95 && m.embeddable_chunks > 100) {
-        warns.push(
-          `${m.source_id}: ${pct.toFixed(1)}% embed coverage ` +
+        low.push({
+          source: m.source_id,
+          text: `${m.source_id}: ${pct.toFixed(1)}% embed coverage ` +
             `(${m.embedded_chunks}/${m.embeddable_chunks})`,
-        );
+        });
       }
     }
+    const warns = linesFor(low, reads);
     // Failed-job burst is brain-level (jobs carry no source_id).
     const failedR = await engine.query<{ n: number | string }>(
       `SELECT COUNT(*)::int AS n FROM jobs
@@ -110,7 +114,7 @@ export async function checkFederationHealth(
         name,
         ok: false,
         status: "fail",
-        detail: `${fails.length} federation failure(s): ${fails.join("; ")}`,
+        detail: `${fails.length} federation failure(s): ${linesFor(fails, reads).join("; ")}`,
       };
     }
     if (warns.length > 0) {
@@ -134,6 +138,7 @@ export async function checkFederationHealth(
  */
 export async function checkOauthClientHealth(
   engine: Engine,
+  reads?: ReadonlySet<string>,
 ): Promise<TenancyCheck> {
   const name = "oauth-client-health";
   try {
@@ -161,8 +166,8 @@ export async function checkOauthClientHealth(
         ok: false,
         status: "fail",
         detail:
-          `${broken.length} confidential OAuth client(s) have a NULL/empty secret hash: ${ids}` +
-          (broken.length > 5 ? ` (+${broken.length - 5} more)` : "") +
+          `${broken.length} confidential OAuth client(s) have a NULL/empty secret hash` +
+          (reads !== undefined ? "" : `: ${ids}` + (broken.length > 5 ? ` (+${broken.length - 5} more)` : "")) +
           " — revoke and re-register each with 'memrain auth register-client'",
       };
     }
@@ -201,6 +206,7 @@ function sample(names: string[]): string {
  */
 export async function checkOauthClientHygiene(
   engine: Engine,
+  reads?: ReadonlySet<string>,
 ): Promise<TenancyCheck> {
   const name = "oauth-client-hygiene";
   try {
@@ -240,29 +246,31 @@ export async function checkOauthClientHygiene(
       .filter((c) => (c.scope ?? "").split(/\s+/).some((x) => x !== "" && x !== "read" && x !== "write"))
       .map((c) => `${label(c)} [${c.scope}]`);
 
+    // An app is told how many, not which: the others are other people's apps.
+    const which = (names: string[]): string => reads === undefined ? `: ${sample(names)}` : "";
     const warns: string[] = [];
     if (idle.length > 0) {
       warns.push(
-        `${idle.length} client(s) with no call in 90 days: ${sample(idle)} — ` +
+        `${idle.length} client(s) with no call in 90 days${which(idle)} — ` +
           "revoke any nobody uses with 'memrain auth revoke-client <id>'",
       );
     }
     if (publicClient.length > 0) {
       warns.push(
-        `${publicClient.length} public client(s) in client tenant mode: ${sample(publicClient)} — ` +
+        `${publicClient.length} public client(s) in client tenant mode${which(publicClient)} — ` +
           "anyone with the client id gets that tenant if MEMRAIN_OAUTH_REQUIRE_LOGIN=0; " +
           "use --tenant-mode enrollment or a confidential client",
       );
     }
     if (badRedirect.length > 0) {
       warns.push(
-        `${badRedirect.length} redirect URI(s) neither https nor loopback: ${sample(badRedirect)} — ` +
+        `${badRedirect.length} redirect URI(s) neither https nor loopback${which(badRedirect)} — ` +
           "fix with 'memrain auth set-redirect-uris <id> <uri...>'",
       );
     }
     if (wideConnector.length > 0) {
       warns.push(
-        `${wideConnector.length} browser connector(s) with scope beyond read/write: ${sample(wideConnector)}`,
+        `${wideConnector.length} browser connector(s) with scope beyond read/write${which(wideConnector)}`,
       );
     }
     if (warns.length > 0) {
@@ -327,6 +335,7 @@ export async function checkPatScopesRecorded(
  */
 export async function checkSourceRoutingHealth(
   engine: Engine,
+  reads?: ReadonlySet<string>,
 ): Promise<TenancyCheck> {
   const name = "source-routing-health";
   try {
@@ -350,7 +359,7 @@ export async function checkSourceRoutingHealth(
     const empty = perSource.rows.filter((r) => toInt(r.n) === 0).map((r) => r.id);
     if (empty.length > 0) {
       warns.push(
-        `${empty.length} source(s) have zero documents: ${empty.join(", ")} — ` +
+        `${empty.length} source(s) have zero documents: ${linesFor(empty.map((id) => ({ source: id, text: id })), reads).join(", ")} — ` +
           "writes may have silently fallen to another source; verify the ingest path",
       );
     }

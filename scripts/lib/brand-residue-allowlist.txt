@@ -554,6 +554,7 @@ deploy/memrain/tests/longmemeval_cli.test.ts|COMPAT-TEST|1|clears both the MEMRA
 deploy/memrain/src/core/migrations/146_function_search_path.sql|COMPAT|2|Pins search paths on the two retained legacy SQL functions.
 deploy/memrain/src/core/migrations-down/146_function_search_path.down.sql|COMPAT|3|Restores the exact prior search paths of retained legacy SQL functions.
 deploy/memrain/src/core/migrations-down/278_telegram_reading_choice.down.sql|COMPAT|4|refuses to run while the setting is stored under either prefix
+deploy/memrain/src/core/own-text.ts|COMPAT|1|page versions written under the old name of the facts writer
 deploy/memrain/tests/migration_146_search_path.test.ts|COMPAT-TEST|4|Verifies both legacy and current SQL functions, including rollback and shadow tables.
 deploy/memrain/tests/migration_278_telegram_reading_choice.test.ts|COMPAT-TEST|3|the undo refuses while the setting is stored under either prefix
 deploy/memrain/tests/migration_279_fireflies_reading_choice.test.ts|COMPAT-TEST|1|the undo refuses while the setting is stored under either prefix

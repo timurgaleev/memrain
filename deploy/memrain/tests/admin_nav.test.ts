@@ -11,7 +11,7 @@ const PAGES = [...ROUTE_NAMES].filter((n) => n !== "login" && n !== "enroll" && 
 describe("the menu", () => {
   test("has two headings with their items", () => {
     const under = (group: string) => NAV.filter((i) => i.group === group).map((i) => i.label);
-    expect(under("Mine")).toEqual(["Home", "Promises", "Ask", "Library", "To review", "My settings"]);
+    expect(under("Mine")).toEqual(["Home", "Promises", "Predictions", "Ask", "Library", "To review", "My settings"]);
     expect(under("This server")).toEqual(["Connected accounts", "Apps", "Who can read what", "Features", "Spend", "System"]);
   });
 

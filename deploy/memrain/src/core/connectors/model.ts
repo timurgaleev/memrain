@@ -71,6 +71,8 @@ export interface MailMessage {
   date: string;
   bodyText: string | null;
   bodyHtml: string | null;
+  /** The parts as they came, when plain and HTML ones mix; `bodyText` then holds all of them as text. */
+  bodyPieces?: Array<{ text: string; isHtml: boolean }>;
   /** Receipts only: the file itself is never fetched or stored. */
   attachments: MailAttachment[];
   /** The message carried a List-Unsubscribe header. */
@@ -145,6 +147,8 @@ export interface ChatMessage {
   author: Person;
   ts: string;
   text: string;
+  /** The text as an earlier release read it, when that was another one. */
+  earlierText?: string;
   /** The parent message id when this is a thread reply. */
   threadId: string | null;
   /** Written by the connected account itself; needed, with ChatDay.direct, for reply loops. */

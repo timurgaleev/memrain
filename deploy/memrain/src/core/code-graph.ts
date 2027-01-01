@@ -16,7 +16,8 @@
 import type { Engine } from "./engine/interface.ts";
 import { storedEntityIds, type EntityType } from "./entities.ts";
 import { andSourceScope, isNoGrant, normalizeScope, type SourceScope } from "./source-scope.ts";
-import { codeSweepCovers, codeSweepInProgress } from "./sweep-code.ts";
+import { CODE_SWEEP_JOB_KIND } from "./jobs/kinds.ts";
+import { CODE_SWEEP_LOCK_ID, configuredCodeRoots, pathsOverlap, unreadCodeRoots } from "./sweep-code.ts";
 import { visibilityClause } from "./visibility.ts";
 
 export interface CodeMention {
@@ -47,17 +48,37 @@ const SNIPPET_CHARS = 500;
 
 /**
  * Why a code lookup came back empty. `ready` means the index is built and the
- * symbol really is absent; the other states mean the answer cannot be trusted.
+ * symbol really is absent; with the other states the answer proves nothing.
+ * `unknown`: the last sweep did not finish or could not read a folder, or the
+ * check itself failed.
  */
-export type CodeIndexState = "not_built" | "indexing" | "no_symbols" | "ready";
+export type CodeIndexState = "not_built" | "indexing" | "no_symbols" | "ready" | "unknown";
 
 export interface CodeIndexReadiness {
   state: CodeIndexState;
-  /** Live code documents in the caller's scope, saturating at READINESS_COUNT_CAP + 1. */
+  /** `state === "ready"`: the one thing to test before trusting an empty answer. */
+  ready: boolean;
+  /** Code documents the caller can read, saturating at READINESS_COUNT_CAP + 1. */
   code_documents: number;
   /** Rows of the graph the tool reads, in the caller's scope, same saturation. */
   symbols: number;
+  /**
+   * The walk tools only: some calls are not tied to their exact definition yet.
+   * The state stays what it is, because a walk follows such a call by its name.
+   */
+  pending_edges?: boolean;
+  /** What to do next; absent when `ready` and nothing is waiting. Only a caller without a source scope is told a path. */
+  hint?: string;
 }
+
+const HINTS: Readonly<Record<Exclude<CodeIndexState, "ready">, string>> = {
+  not_built: "No code you can read is indexed. Read the files directly. The person who runs Memrain sets MEMRAIN_CODE_PATHS and runs `memrain reindex --source code`.",
+  indexing: "The code index is being read again, or waits for its turn. Ask again in a few minutes, or read the files directly.",
+  no_symbols: "Code is indexed, but this tool found no symbols in it. Use `search` for the text, or read the files directly.",
+  unknown: "The state of the code index is not known: its last run did not finish or could not read a folder, or the check failed. Read the files directly. `memrain reindex --source code` finishes the run.",
+};
+const OTHER_LANGUAGE_HINT = "Code is indexed, but none in the language you asked for. Leave the language out, use `search` for the text, or read the files directly.";
+const PENDING_EDGES_HINT = "Some calls are not tied to their exact definition yet and are matched by name; the next upkeep round ties them.";
 
 /**
  * Which graph a tool reads: the mention-based tools look up one entity type in
@@ -106,29 +127,52 @@ function clampLimit(limit: number | undefined): number {
 }
 
 
+const NOT_BUILT: CodeIndexReadiness = { state: "not_built", ready: false, code_documents: 0, symbols: 0, hint: HINTS.not_built };
+
 /**
- * How far the code index is built for the caller's scope, counted over the
- * graph `graph` names. A caller granted nothing gets `not_built` without a
- * query, so it learns nothing about other tenants' code.
+ * How far the code index is built for the caller, counted over the graph
+ * `graph` names and over the documents the caller can read, folder rules
+ * included. A caller granted nothing gets `not_built` without a query, so it
+ * learns nothing about other tenants' code. A check that fails is `unknown`.
+ * With `lang` only what is indexed in that language counts.
  */
 export async function codeIndexReadiness(
   engine: Engine,
   sourceIds?: SourceScope,
   graph: CodeReadinessGraph = "code-def",
+  lang?: string | null,
 ): Promise<CodeIndexReadiness> {
-  if (isNoGrant(sourceIds)) {
-    return { state: "not_built", code_documents: 0, symbols: 0 };
+  if (isNoGrant(sourceIds)) return NOT_BUILT;
+  try {
+    return await readinessOf(engine, sourceIds, graph, lang || null);
+  } catch (e) {
+    console.warn("[code] readiness check failed:", e instanceof Error ? e.message : e);
+    return { state: "unknown", ready: false, code_documents: 0, symbols: 0, hint: HINTS.unknown };
   }
+}
+
+async function readinessOf(engine: Engine, sourceIds: SourceScope, graph: CodeReadinessGraph, lang: string | null): Promise<CodeIndexReadiness> {
   const params: unknown[] = [READINESS_COUNT_CAP + 1];
   const docScope = andSourceScope("d.source_id", sourceIds, params);
+  let inLang = "";
+  if (lang !== null) {
+    params.push(lang);
+    inLang = ` AND c.language = $${params.length}`;
+  }
   let symbolsSql: string;
+  let pendingCol = "";
   if (graph === "edges") {
     // The walk filters on the edge's own source_id, so readiness does too.
     const edgeScope = andSourceScope("e.source_id", sourceIds, params);
     symbolsSql = `SELECT 1 FROM code_edges_symbol e
              JOIN chunks c ON c.id = e.from_chunk_id
              JOIN documents d ON d.id = c.document_id
-            WHERE d.deleted_at IS NULL${edgeScope}`;
+            WHERE ${visibilityClause("d")}${edgeScope}${inLang}`;
+    pendingCol = `,
+       EXISTS (SELECT 1 FROM chunks c
+                 JOIN documents d ON d.id = c.document_id
+                WHERE c.symbol_name_qualified IS NOT NULL AND c.edges_backfilled_at IS NULL
+                  AND ${visibilityClause("d")}${docScope}) AS pending_edges`;
   } else {
     // Driven from entities(type, name)'s unique index, then the mention index —
     // the same rows mentionsFor reads by entity_id.
@@ -137,46 +181,74 @@ export async function codeIndexReadiness(
              JOIN entity_mentions em ON em.entity_id = e.id
              JOIN chunks c ON c.id = em.chunk_id
              JOIN documents d ON d.id = c.document_id
-            WHERE e.type = $${params.length} AND d.deleted_at IS NULL${docScope}`;
+            WHERE e.type = $${params.length} AND ${visibilityClause("d")}${docScope}${inLang}`;
   }
-  const r = await engine.query<{ code_documents: number | string; symbols: number | string }>(
+  const docs = `SELECT 1 FROM documents d WHERE d.frontmatter->>'kind' = 'code' AND ${visibilityClause("d")}${docScope}`;
+  const r = await engine.query<{ code_documents: number | string; symbols: number | string; other_language: boolean; pending_edges?: boolean }>(
     `SELECT
        (SELECT count(*) FROM (
-          SELECT 1 FROM documents d
-           WHERE d.frontmatter->>'kind' = 'code' AND d.deleted_at IS NULL${docScope}
+          ${docs}${inLang.replace("c.language", "d.frontmatter->>'language'")}
            LIMIT $1) docs) AS code_documents,
+       ${inLang === "" ? "false" : `EXISTS (${docs})`} AS other_language,
        (SELECT count(*) FROM (
           ${symbolsSql}
-           LIMIT $1) syms) AS symbols`,
+           LIMIT $1) syms) AS symbols${pendingCol}`,
     params,
   );
   const code_documents = Number(r.rows[0]?.code_documents ?? 0);
   const symbols = Number(r.rows[0]?.symbols ?? 0);
-  let state: CodeIndexState;
-  if (await sweepCoversScope(engine, sourceIds)) state = "indexing";
-  else if (code_documents === 0) state = "not_built";
-  else if (symbols === 0) state = "no_symbols";
-  else state = "ready";
-  return { state, code_documents, symbols };
+  const sweep = await sweepStateFor(engine, sourceIds);
+  const otherLanguage = code_documents === 0 && r.rows[0]?.other_language === true;
+  const state = sweep?.state
+    ?? (otherLanguage ? "no_symbols" : code_documents === 0 ? "not_built" : symbols === 0 ? "no_symbols" : "ready");
+  const pending = graph === "edges" ? r.rows[0]?.pending_edges === true : undefined;
+  const hint = sweep?.hint ?? (sweep === null && otherLanguage ? OTHER_LANGUAGE_HINT
+    : state !== "ready" ? HINTS[state] : pending ? PENDING_EDGES_HINT : undefined);
+  return {
+    state, ready: state === "ready", code_documents, symbols,
+    ...(pending === undefined ? {} : { pending_edges: pending }),
+    ...(hint === undefined ? {} : { hint }),
+  };
 }
 
 /**
- * A running sweep only makes a tenant's answer untrustworthy when it walks a
- * root that tenant's sources own; the operator sees every sweep.
+ * What the sweep says about the caller's answer, read from the database, so it
+ * holds across a restart and for a sweep in another process: `indexing` while
+ * one runs or its job waits, `unknown` when the job ended without finishing,
+ * lost its worker or could not read a root, null when the counts decide. It only
+ * makes an answer untrustworthy when a configured root overlaps a source of the
+ * caller; the operator sees every sweep, and alone is told the folder.
  */
-async function sweepCoversScope(engine: Engine, sourceIds: SourceScope): Promise<boolean> {
-  if (!codeSweepInProgress()) return false;
+async function sweepStateFor(engine: Engine, sourceIds: SourceScope): Promise<{ state: "indexing" | "unknown"; hint?: string } | null> {
+  const r = await engine.query<{ sweeping: boolean; queued: boolean; unfinished: boolean }>(
+    `SELECT EXISTS (SELECT 1 FROM cycle_locks WHERE id = $1 AND ttl_expires_at > NOW()) AS sweeping,
+            EXISTS (SELECT 1 FROM jobs WHERE kind = $2 AND (status = 'pending' OR (status = 'running' AND lock_until > NOW()))) AS queued,
+            EXISTS (SELECT 1 FROM jobs WHERE id = $2 AND kind = $2 AND (status IN ('failed', 'cancelled') OR (status = 'running' AND COALESCE(lock_until, NOW()) <= NOW()))) AS unfinished`,
+    [CODE_SWEEP_LOCK_ID, CODE_SWEEP_JOB_KIND],
+  );
+  const row = r.rows[0];
+  const roots = configuredCodeRoots();
   const sources = normalizeScope(sourceIds);
-  if (sources === undefined) return true;
-  if (sources.length === 0) return false;
-  const r = await engine.query<{ path_prefix: string | null }>(
+  // A root no sweep has met yet is only waited for while one is due.
+  const unread = row?.sweeping ? [] : (await unreadCodeRoots(engine)).filter((u) => !(u.never && row?.queued));
+  // A job left behind by an install that reads no code any more says nothing.
+  const state = row?.sweeping || (row?.queued && roots.length > 0) ? "indexing"
+    : row?.unfinished && roots.length > 0 ? "unknown" : null;
+  if (sources === undefined) {
+    const [first] = unread;
+    if (first === undefined) return state === null ? null : { state };
+    const more = unread.length > 1 ? ` (and ${unread.length - 1} more)` : "";
+    return { state: "unknown", hint: `The last sweep could not read the code folder '${first.root}'${more}: ${first.why}. Mount it or take it out of MEMRAIN_CODE_PATHS, then run \`memrain reindex --source code\`. Until then read its files directly.` };
+  }
+  if (state === null && unread.length === 0) return null;
+  const own = await engine.query<{ path_prefix: string | null }>(
     "SELECT path_prefix FROM sources WHERE id = ANY($1::text[])",
     [sources],
   );
-  const prefixes = r.rows
-    .map((row) => row.path_prefix)
-    .filter((p): p is string => typeof p === "string" && p.length > 0);
-  return codeSweepCovers(prefixes);
+  const touches = (paths: readonly string[]): boolean =>
+    own.rows.some(({ path_prefix: p }) => typeof p === "string" && p.length > 0 && paths.some((root) => pathsOverlap(root, p)));
+  if (touches(unread.map((u) => u.root))) return { state: "unknown" };
+  return state !== null && touches(roots) ? { state } : null;
 }
 
 async function withReadiness<T extends CodeGraphResult>(
@@ -184,9 +256,10 @@ async function withReadiness<T extends CodeGraphResult>(
   result: T,
   graph: CodeReadinessGraph,
   sourceIds?: string[],
+  lang?: string,
 ): Promise<T> {
   if (result.count > 0) return result;
-  return { ...result, readiness: await codeIndexReadiness(engine, sourceIds, graph) };
+  return { ...result, readiness: await codeIndexReadiness(engine, sourceIds, graph, lang) };
 }
 
 interface MentionFilter {
@@ -244,6 +317,7 @@ async function mentionsFor(
     { query: { type, name }, count: r.rows.length, mentions: r.rows },
     type,
     sourceIds,
+    filter.lang,
   );
 }
 

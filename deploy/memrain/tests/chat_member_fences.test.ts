@@ -362,26 +362,27 @@ describe("a follow-up", () => {
 
 describe("scheduled synthesis", () => {
   const RUNS: Array<[string, (question: string, sourceId: string) => Promise<unknown>, string]> = [
-    ["auto-think", (q, sourceId) => autoThinkPhase(storage, { questions: [q], sourceId, sonnetFn: model, cooldownHours: 0, embedFn: null }), "drafts/think/"],
-    ["deep synthesis", (q, sourceId) => runDeepSynthPhase(storage, { questions: [q], persistSourceId: sourceId, sonnetFn: model }), "synthesis/"],
+    ["auto-think", (q, sourceId) => autoThinkPhase(storage, { questions: [q], sourceId, sonnetFn: model, cooldownHours: 0, embedFn: null }), "-team-notes"],
+    ["deep synthesis", (q, sourceId) => runDeepSynthPhase(storage, { questions: [q], persistSourceId: sourceId, sonnetFn: model }), ""],
   ];
-  const pagesUnder = async (prefix: string) => (await storage.engine().query<{ slug: string; refs: number }>(
+  // The saved-question step ends the page name with its source, deep synthesis does not.
+  const pagesOf = async (ending: string) => (await storage.engine().query<{ slug: string; refs: number }>(
     `SELECT p.slug, (SELECT count(*)::int FROM derived_origin_refs r WHERE r.row_kind = 'page' AND r.row_id = p.slug) AS refs
-       FROM pages p WHERE starts_with(p.slug, $1) ORDER BY p.slug`, [prefix])).rows;
+       FROM pages p WHERE p.slug LIKE 'synthesis/%' AND (p.slug LIKE '%-team-notes') = ($1 <> '') ORDER BY p.slug`, [ending])).rows;
 
-  it.each(RUNS)("%s reads for a shared page as its readers do, and stores what it read with the page", async (_name, run, prefix) => {
+  it.each(RUNS)("%s reads for a shared page as its readers do, and stores what it read with the page", async (_name, run, ending) => {
     await run("What is Carol doing now?", "team-notes");
     expect(prompt).toContain("WORLD_FACT");
     expect(prompt).not.toMatch(/PRIVATE_FACT|OWN_FACT/);
     prompt = "";
     await run("garden project", "team-notes");
     expect([...new Set(prompt.match(/TAKE_[A-Z_]+/g))]).toEqual(["TAKE_OPEN"]);
-    const pages = await pagesUnder(prefix);
+    const pages = await pagesOf(ending);
     expect(pages).toHaveLength(2);
     for (const p of pages) expect(p.refs).toBeGreaterThan(1);
     await withRefsFailing(async () => {
       await run("Which project is Carol on now?", "team-notes");
-      expect(await pagesUnder(prefix)).toHaveLength(2);
+      expect(await pagesOf(ending)).toHaveLength(2);
     });
   });
 

@@ -21,7 +21,7 @@ const OPS: MemberActor = { actor: "ops", via: "cli" };
 describe("requiresRequesterScope: every operation is classified (deny by default)", () => {
   it("covers every read, admin and agent op, and the writes that read; the exempt list is exactly the reviewed one", () => {
     expect([...REQUESTER_SCOPE_EXEMPT].sort()).toEqual(["get_brain_identity", "whoami"]);
-    expect([...READING_WRITES].sort()).toEqual(["takes_resolve", "takes_update", "think"]);
+    expect([...READING_WRITES].sort()).toEqual(["takes_resolve", "takes_supersede", "takes_update", "think"]);
     for (const op of OPERATIONS) {
       const expected = !REQUESTER_SCOPE_EXEMPT.has(op.name) && (op.scope !== "write" || READING_WRITES.has(op.name));
       expect(`${op.name}: ${requiresRequesterScope(op, op.name)}`).toBe(`${op.name}: ${expected}`);

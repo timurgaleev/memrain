@@ -5,9 +5,10 @@
  * The streaming log opens with a metadata record (`sessionId`, `startTime`,
  * `kind`, ...), then one record per message, plus three edit operations the
  * CLI appends instead of rewriting the file: `$set` replaces metadata and the
- * whole message list, `$patch` updates, removes or reorders messages by id,
- * and `$rewindTo` drops a message and everything after it (the user rewound
- * the conversation). The legacy file is one object with a `messages` array.
+ * message list, `$patch` updates, removes or reorders messages by id, and
+ * `$rewindTo` drops a message and everything after it. The first two say what
+ * the model is sent from then on, not what was said: see {@link GeminiLog}.
+ * The legacy file is one object with a `messages` array.
  *
  * Only text turns are kept: `user` and `gemini` messages, without thinking
  * parts (`thought: true`), tool calls or tool output; `info`, `error` and
@@ -122,93 +123,260 @@ function mergeMeta(meta: GeminiMeta, src: Rec): void {
   if (kind && (!meta.kind || kind === "subagent")) meta.kind = kind;
 }
 
-function applyPatch(messages: Map<string, Rec>, patch: Rec): void {
-  const applyOne = (p: Rec) => {
-    if (typeof p["id"] !== "string") return;
-    const existing = messages.get(p["id"]);
-    if (!existing) return;
-    const next: Rec = { ...existing };
-    if (p["content"] !== undefined) next["content"] = p["content"];
-    if (p["displayContent"] !== undefined) next["displayContent"] = p["displayContent"];
-    if (typeof p["timestamp"] === "string") next["timestamp"] = p["timestamp"];
-    messages.set(p["id"], next);
-  };
-  if (typeof patch["id"] === "string") applyOne(patch);
-  if (Array.isArray(patch["updates"])) for (const u of patch["updates"]) { const r = asRecord(u); if (r) applyOne(r); }
-  if (Array.isArray(patch["removeIds"])) for (const id of patch["removeIds"]) if (typeof id === "string") messages.delete(id);
-  if (Array.isArray(patch["orderIds"])) {
-    const seen = new Set<string>();
-    const ordered: Array<[string, Rec]> = [];
-    for (const id of patch["orderIds"]) {
-      if (typeof id === "string" && messages.has(id) && !seen.has(id)) {
-        seen.add(id);
-        ordered.push([id, messages.get(id)!]);
-      }
+/** What Gemini CLI has itself answer to the summary it shortens a chat into. */
+const SUMMARY_ACK = "Got it. Thanks for the additional context!";
+
+/** Who says what, to tell a copy from a new turn: streamed text is stored in one piece or in several. */
+function saidBy(msg: Rec | undefined): string {
+  const text = msg?.["type"] === "user" || msg?.["type"] === "gemini" ? messageText(msg).replace(/\s+/g, "") : "";
+  return text && `${msg!["type"]}:${text}`;
+}
+
+/** A summary the CLI wrote for the model, with its own answer after it. */
+function isSummary(msg: Rec | undefined, after: Rec | undefined): boolean {
+  if (msg?.["type"] !== "user" || after?.["type"] !== "gemini" || messageText(after) !== SUMMARY_ACK) return false;
+  const text = messageText(msg);
+  const open = text.indexOf("<state_snapshot>");
+  return open >= 0 && text.includes("</state_snapshot>", open);
+}
+
+/** The CLI writes a history at once; an answer is never that quick. */
+function sameWrite(a: Rec | undefined, b: Rec | undefined): boolean {
+  return Math.abs(Date.parse(String(a?.["timestamp"])) - Date.parse(String(b?.["timestamp"]))) <= 50;
+}
+
+const idsIn = (list: unknown): string[] => (Array.isArray(list) ? list.filter((id): id is string => typeof id === "string") : []);
+
+/**
+ * The turns of one log, in the order they were said. When a chat gets long the
+ * CLI replaces its older turns for the model: it writes a summary, its own
+ * answer to it and copies of the latest turns as new messages, then removes
+ * the old ones (`$patch.removeIds`, or a `$set` list without them). A request
+ * that was cancelled is dropped the same way. Those turns were said, so they
+ * stay, and the messages that only stand in for them are not turns. Only a
+ * rewind the user made takes a turn back.
+ */
+class GeminiLog {
+  readonly turns = new Map<string, Rec>();
+  /** What a page saved before may show and must lose, with its id: turns taken back, stand-ins, replaced texts. */
+  readonly removed: Array<[string, Rec]> = [];
+  /** The ids of `turns` in order, a dropped one still among them, and the place of each that is there: the latest are found from the end. */
+  private order: string[] = [];
+  private placeOf = new Map<string, number>();
+  /** When each message first came. */
+  private firstSeen = new Map<string, number>();
+  /** A copy's id with the id of the turn it copies; a summary's and its answer's with null. */
+  private copyOf = new Map<string, string | null>();
+  /** Each message as the log last wrote it. */
+  private last = new Map<string, Rec>();
+  /** What the model is sent, in that order. */
+  private sent = new Set<string>();
+  private withoutId = new Map<string, number>();
+  private pendingRewind: string | null = null;
+
+  add(msg: Rec): void {
+    this.sent.add(this.put(msg));
+  }
+
+  private drop(turn: string): void {
+    this.removed.push([turn, this.turns.get(turn)!]);
+    this.turns.delete(turn);
+    this.placeOf.delete(turn);
+  }
+
+  /** The text that says more stays, because a list can carry a shortened turn, unless this one was put in its place (`replaces`). */
+  private put(msg: Rec, replaces = false): string {
+    let id = msg["id"];
+    if (typeof id !== "string" || id === "") {
+      // Known by what it says and how often, so the same message in a later list is not a new one.
+      const key = JSON.stringify([msg["type"], msg["timestamp"], msg["content"], msg["displayContent"]]);
+      const nth = this.withoutId.get(key) ?? 0;
+      this.withoutId.set(key, nth + 1);
+      id = `__msg_${nth}_${key}`;
     }
-    const rest = [...messages.entries()].filter(([k]) => !seen.has(k));
-    messages.clear();
-    for (const [k, v] of [...rest, ...ordered]) messages.set(k, v);
+    this.last.set(id as string, msg);
+    if (!this.firstSeen.has(id as string)) this.firstSeen.set(id as string, this.firstSeen.size);
+    let turn = id as string;
+    const original = this.copyOf.get(turn);
+    if (original === null) return turn;
+    const newText = replaces && saidBy(msg) !== "";
+    if (original !== undefined && newText) turn = original;
+    else if (original !== undefined) {
+      const [whole, now] = [saidBy(this.turns.get(original)), saidBy(msg)];
+      if (now !== "" && (whole === "" || !(now.startsWith(whole) || whole.startsWith(now)))) this.copyOf.delete(turn);
+      else if (now.length <= whole.length) return turn;
+      else turn = original;
+    }
+    const earlier = this.turns.get(turn);
+    if (earlier && !newText && saidBy(earlier).length > saidBy(msg).length) return id as string;
+    if (earlier && saidBy(earlier) !== saidBy(msg)) this.removed.push([turn, earlier]);
+    if (!earlier) this.placeOf.set(turn, this.order.push(turn) - 1);
+    const keepsTime = earlier !== undefined && (turn !== id || toEpochMs(msg["timestamp"]) === null);
+    this.turns.set(turn, keepsTime ? { ...msg, timestamp: earlier["timestamp"] } : msg);
+    return id as string;
+  }
+
+  setList(list: readonly unknown[]): void {
+    this.withoutId.clear();
+    const before = [...this.sent];
+    this.sent = new Set(list.flatMap((item) => {
+      const msg = asRecord(item);
+      return msg && isMessageRecord(msg) ? [this.put(msg)] : [];
+    }));
+    this.replaced(before.filter((id) => !this.sent.has(id)));
+  }
+
+  patch(patch: Rec): void {
+    for (const raw of [patch, ...(Array.isArray(patch["updates"]) ? patch["updates"] : [])]) {
+      const p = asRecord(raw);
+      const existing = typeof p?.["id"] === "string" ? this.last.get(p["id"]) : undefined;
+      if (!p || !existing) continue;
+      this.put({
+        ...existing,
+        ...(p["content"] !== undefined ? { content: p["content"] } : {}),
+        ...(p["displayContent"] !== undefined ? { displayContent: p["displayContent"] } : {}),
+        ...(typeof p["timestamp"] === "string" ? { timestamp: p["timestamp"] } : {}),
+      }, p["content"] !== undefined || p["displayContent"] !== undefined);
+    }
+    const gone = [...new Set(idsIn(patch["removeIds"]))].filter((id) => this.sent.has(id)).sort((a, b) => this.firstSeen.get(a)! - this.firstSeen.get(b)!);
+    for (const id of gone) this.sent.delete(id);
+    this.replaced(gone);
+    const order = idsIn(patch["orderIds"]).filter((id) => this.sent.has(id));
+    for (const id of order) this.sent.delete(id);
+    for (const id of order) this.sent.add(id);
+  }
+
+  /** The log as releases before 2027 read it: what the model is sent at its end. */
+  sentAtEnd(): Array<[string, Rec]> {
+    return [...this.sent].map((id) => [id, this.last.get(id)!]);
+  }
+
+  private turnOf(id: string): string | null {
+    const original = this.copyOf.get(id);
+    return original === undefined ? id : original;
+  }
+
+  /** The model is no longer sent `gone`: of the messages written in their place, the ones that only stand in for them go. */
+  private replaced(gone: readonly string[]): void {
+    const old = gone.map((id) => ({ turn: this.turnOf(id), says: [saidBy(this.last.get(id)), saidBy(this.turns.get(this.turnOf(id) ?? ""))] }))
+      .filter((o) => o.says.some((t) => t !== ""));
+    if (old.length === 0) return;
+    const end = old.reduce((n, o) => Math.max(n, 1 + (this.placeOf.get(o.turn ?? "") ?? -1)), 0);
+    const sentIn = (from: number, to?: number) => this.order.slice(from, to).filter((id, i) => this.placeOf.get(id) === from + i && this.sent.has(id));
+    const later = sentIn(end);
+    const msg = (i: number) => this.turns.get(later[i] ?? "");
+    let summary = -1;
+    later.forEach((_, i) => { if (isSummary(msg(i), msg(i + 1))) summary = i; });
+    const standIn = (id: string, turn: string | null) => {
+      this.copyOf.set(id, turn);
+      this.drop(id);
+    };
+    let stop = Math.max(summary, 0) + 1;
+    while (stop < later.length && sameWrite(msg(stop - 1), msg(stop))) stop++;
+    if (summary >= 0) {
+      // Latest first: the copies are of the latest turns.
+      const copies = later.slice(summary + 2, stop).reverse().map((id) => ({ id, says: saidBy(this.turns.get(id)) }));
+      for (const id of later.slice(summary, summary + 2)) standIn(id, null);
+      const free = new Map<string, typeof old>();
+      for (const o of old) {
+        if (o.turn === null) continue;
+        for (const text of new Set(o.says)) {
+          const same = free.get(text);
+          if (same) same.push(o);
+          else if (text !== "") free.set(text, [o]);
+        }
+      }
+      const copied = new Set<(typeof old)[number]>();
+      for (const { id, says } of copies) {
+        const same = free.get(says) ?? [];
+        let o = same.pop();
+        while (o !== undefined && copied.has(o)) o = same.pop();
+        if (o === undefined) continue;
+        copied.add(o);
+        standIn(id, o.turn);
+      }
+      return;
+    }
+    // No summary: a stand-in only when the whole history was written once more.
+    const again = later.filter((id) => saidBy(this.turns.get(id)) !== "");
+    if (old.length < 2 || stop < later.length || again.length !== old.length || sentIn(0, end).length > 0) return;
+    if (again.every((id, i) => old[i]!.says.includes(saidBy(this.turns.get(id))))) again.forEach((id, i) => standIn(id, old[i]!.turn));
+  }
+
+  rewindTo(id: string): void {
+    this.pendingRewind = id;
+  }
+
+  /**
+   * Called with every record before it is applied, and without one at the end.
+   * The CLI also writes `$rewindTo` for a request that was cancelled or
+   * failed, and then, never after the user's own rewind, a `$set` of nothing
+   * but the time: what was said stays said.
+   */
+  next(record?: Rec | null): void {
+    const id = this.pendingRewind;
+    this.pendingRewind = null;
+    if (id === null || !this.sent.has(id)) return;
+    const sent = [...this.sent];
+    const back = sent.slice(sent.indexOf(id)).map((b) => this.turnOf(b));
+    this.sent = new Set(sent.slice(0, sent.indexOf(id)));
+    if (Object.keys(asRecord(record?.["$set"]) ?? {}).join() === "lastUpdated") return;
+    const first = back.find((turn) => turn !== null && this.turns.has(turn));
+    if (first === undefined) return;
+    const still = new Set([...this.sent].map((s) => this.turnOf(s)));
+    let found = false;
+    for (const turn of [...this.turns.keys()]) {
+      found ||= turn === first;
+      if (found && !still.has(turn)) this.drop(turn);
+    }
   }
 }
 
-/** `$rewindTo: id` drops that message and everything written after it. */
-function applyRewind(messages: Map<string, Rec>, rewindId: string): void {
-  let found = false;
-  for (const id of [...messages.keys()]) {
-    if (id === rewindId) found = true;
-    if (found) messages.delete(id);
-  }
+function toTurn(id: string, msg: Rec, speaker: "User" | "Gemini", text: string): TranscriptMessage {
+  return { id: id.startsWith("__msg_") ? "" : id, role: speaker === "User" ? "user" : "assistant", speaker, text, ts: toEpochMs(msg["timestamp"]) };
 }
 
 export function parseGeminiCliSession(records: readonly unknown[]): AdapterResult {
   const meta: GeminiMeta = {};
-  const messages = new Map<string, Rec>();
-  let synthetic = 0;
+  const log = new GeminiLog();
   let recognized = false;
   let unreadable = 0;
-  const put = (msg: Rec) => {
-    const id = typeof msg["id"] === "string" && msg["id"] ? msg["id"] : `__msg_${synthetic++}`;
-    messages.set(id, msg);
-  };
-  const setAll = (arr: unknown[]) => {
-    messages.clear();
-    for (const it of arr) { const r = asRecord(it); if (r && isMessageRecord(r)) put(r); }
-  };
-
   for (const raw of records) {
     const obj = asRecord(raw);
+    log.next(obj);
     if (!obj) { unreadable++; continue; }
     if (isMetadataRecord(obj)) {
       recognized = true;
       mergeMeta(meta, obj);
-      if (Array.isArray(obj["messages"])) setAll(obj["messages"]);
+      if (Array.isArray(obj["messages"])) log.setList(obj["messages"]);
       continue;
     }
     const set = asRecord(obj["$set"]);
     if (set) {
       recognized = true;
       mergeMeta(meta, set);
-      if (Array.isArray(set["messages"])) setAll(set["messages"]);
+      if (Array.isArray(set["messages"])) log.setList(set["messages"]);
       continue;
     }
     if (typeof obj["$rewindTo"] === "string") {
       recognized = true;
-      applyRewind(messages, obj["$rewindTo"]);
+      log.rewindTo(obj["$rewindTo"]);
       continue;
     }
     const patch = asRecord(obj["$patch"]);
     if (patch) {
       recognized = true;
-      applyPatch(messages, patch);
+      log.patch(patch);
       continue;
     }
     if (isMessageRecord(obj)) {
       recognized = true;
-      put(obj);
+      log.add(obj);
       continue;
     }
     unreadable++;
   }
+  log.next();
 
   const id = meta.sessionId ?? null;
   if (!recognized || id === null) {
@@ -216,9 +384,14 @@ export function parseGeminiCliSession(records: readonly unknown[]): AdapterResul
   }
 
   const turns: TranscriptMessage[] = [];
+  const removed = log.removed.flatMap(([key, msg]) => {
+    const text = msg["type"] === "user" || msg["type"] === "gemini" ? messageText(msg) : "";
+    return text ? [toTurn(key, msg, msg["type"] === "user" ? "User" : "Gemini", text)] : [];
+  });
+  const said = [...log.turns];
   let skippedMessages = 0;
   let malformed = 0;
-  for (const [key, msg] of messages) {
+  for (const [i, [key, msg]] of said.entries()) {
     const type = msg["type"];
     if (type !== "user" && type !== "gemini") { skippedMessages++; continue; }
     const text = messageText(msg);
@@ -227,19 +400,26 @@ export function parseGeminiCliSession(records: readonly unknown[]): AdapterResul
       if (!isKnownNonTextTurn(msg)) malformed++;
       continue;
     }
-    turns.push({
-      id: key.startsWith("__msg_") ? "" : key,
-      role: type === "user" ? "user" : "assistant",
-      speaker: type === "user" ? "User" : "Gemini",
-      text,
-      ts: toEpochMs(msg["timestamp"]),
-    });
+    // All that is left of turns the log no longer holds, and not the person's words.
+    const lone = isSummary(msg, said[i + 1]?.[1]);
+    if (lone) removed.push(toTurn(key, msg, "User", text));
+    turns.push(toTurn(key, msg, type === "user" && !lone ? "User" : "Gemini", text));
   }
 
   if (turns.length === 0) {
     return { sessions: [], skipped: [{ index: 0, id, reason: malformed > 0 || unreadable > 0 ? "no user or assistant text" : EMPTY_SESSION }], skippedMessages };
   }
+  const before = log.sentAtEnd().flatMap(([key, msg]) => {
+    const text = msg["type"] === "user" || msg["type"] === "gemini" ? messageText(msg) : "";
+    return text ? [toTurn(key, msg, msg["type"] === "user" ? "User" : "Gemini", text)] : [];
+  });
   const subagent = meta.kind === "subagent";
+  const reading = (said: TranscriptMessage[]) => ({
+    title: titleFromText(said.find((t) => t.role === "user")?.text),
+    startedAt: meta.startTime ?? said.find((t) => t.ts !== null)?.ts ?? null,
+    messages: said,
+    ...(subagent ? {} : { ownerBasis: "session_user" as const }),
+  });
   if (!turns.some((t) => t.role === "user")) {
     return subagent
       ? { sessions: [], skipped: [{ index: 0, id, reason: "subagent session" }], skippedMessages }
@@ -250,10 +430,9 @@ export function parseGeminiCliSession(records: readonly unknown[]): AdapterResul
       {
         format: "gemini-cli",
         id,
-        title: titleFromText(turns.find((t) => t.role === "user")?.text),
-        startedAt: meta.startTime ?? turns.find((t) => t.ts !== null)?.ts ?? null,
-        messages: turns,
-        ...(subagent ? {} : { ownerBasis: "session_user" as const }),
+        ...reading(turns),
+        ...(removed.length > 0 ? { removed } : {}),
+        ...(before.some((t) => t.role === "user") && JSON.stringify(before) !== JSON.stringify(turns) ? { earlier: reading(before) } : {}),
       },
     ],
     skipped: [],

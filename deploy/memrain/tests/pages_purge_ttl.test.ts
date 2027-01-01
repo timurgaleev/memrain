@@ -10,6 +10,7 @@ import { Storage } from "../src/core/storage.ts";
 import { purgeDeletedPages } from "../src/core/pages-purge.ts";
 import { purgePhase } from "../src/core/cycle/purge.ts";
 import { deletePage, putPage } from "../src/core/pages.ts";
+import { archiveSource, restoreSource } from "../src/core/destructive-guard.ts";
 
 let tmp: string;
 let storage: Storage;
@@ -56,6 +57,18 @@ describe("page purge TTL", () => {
     expect(r.purged_documents_deleted).toBe(1);
     const left = await storage.engine().query(`SELECT 1 FROM documents WHERE id = 'doc-old'`);
     expect(left.rows).toHaveLength(0);
+  });
+
+  // Value: protects=archiving hides a document and never erases it; fails_when=the nightly purge deletes what was archived once its time is over; why_new=nothing purged an archived row in a test.
+  it("an archived document is still there after its time, and can be restored", async () => {
+    const engine = storage.engine();
+    await engine.query(`INSERT INTO sources (id, kind, path_prefix) VALUES ('old-wiki', 'other', '/v')`);
+    await engine.query(`INSERT INTO documents (id, source_path, title, source_id) VALUES ('doc-archived', '/v/archived.md', 'archived', 'old-wiki')`);
+    await archiveSource(engine, "old-wiki");
+    // As an earlier release stored it: with a time at which it would be erased.
+    await engine.query(`UPDATE documents SET archive_expires_at = NOW() - interval '1 hour' WHERE id = 'doc-archived'`);
+    await purgePhase(engine);
+    expect(await restoreSource(engine, "old-wiki")).toEqual({ restored: 1 });
   });
 
   it("purgeDeletedPages reports the TTL it applied", async () => {

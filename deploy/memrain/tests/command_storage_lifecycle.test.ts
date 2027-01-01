@@ -72,7 +72,7 @@ function writeConfig(path: string, dbPath: string): void {
 
 /**
  * A database that opens but cannot migrate: `migrations` exists with the wrong
- * shape, so the bookkeeping read fails AFTER `ready()` has already taken the
+ * shape, so the migration run refuses it AFTER `ready()` has already taken the
  * data-directory lock. That is the window where a missed close() strands it.
  */
 async function poisonedDb(dir: string): Promise<string> {
@@ -153,7 +153,7 @@ describe("command handlers", () => {
       () => null,
       (e: Error) => e,
     );
-    expect(first?.message ?? "").toContain("id");
+    expect(first?.message ?? "").toContain("another program");
 
     // The retry must hit the SAME failure. "already open in this process" here
     // means the first run kept the engine it failed to initialise.

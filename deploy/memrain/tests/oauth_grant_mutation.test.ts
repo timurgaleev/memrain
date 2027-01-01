@@ -161,6 +161,7 @@ describe("rescopeClient — apply", () => {
       tool_surface: "full",
       budget_usd_per_day: null,
       min_trust: null,
+      tool_list: "short",
     });
     expect(history[0]!.after).toEqual(res.after);
 
@@ -451,6 +452,7 @@ describe("grantWidens", () => {
     tool_surface: "starter",
     budget_usd_per_day: 2,
     min_trust: "member",
+    tool_list: "standard",
   };
   // protects: the step-up gate's classifier. fails_when: a rule stops seeing a
   // widening (no passkey asked) or flags a narrowing (owner asked for nothing).

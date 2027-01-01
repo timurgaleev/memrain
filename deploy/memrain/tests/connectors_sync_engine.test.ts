@@ -9,6 +9,7 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import { appendPage, deletePage, getPage, putPage } from "../src/core/pages.ts";
+import { splitOwnText } from "../src/core/own-text.ts";
 import { EDITED_PAGE_REFUSAL } from "../src/core/file-extract.ts";
 import { dispatchTool } from "../src/mcp/dispatch.ts";
 import * as links from "../src/core/links.ts";
@@ -58,7 +59,7 @@ const STREAM = "items";
 const TOKEN = ["live", "access", "token", "value"].join("-");
 const ENV = { MEMRAIN_CONNECTORS_ENABLED: "1" };
 
-type Wire = { id: string; v?: string; title?: string; body?: string; broken?: string; dk?: string };
+type Wire = { id: string; v?: string; title?: string; body?: string; broken?: string; dk?: string; earlier?: string };
 const wirePage = (items: Wire[], cursor: string | null, more = false, deleted: string[] = []): Recorded => ({
   status: 200,
   headers: { "content-type": "application/json" },
@@ -76,9 +77,10 @@ const adapter: SyncAdapter = {
     const res = await client.get(`/v1/items${cursor === null ? "" : `?after=${encodeURIComponent(cursor)}`}`);
     if (res.class !== "ok") return { ok: false, response: res };
     const body = res.body as { items: Wire[]; deleted: string[]; cursor: string | null; more: boolean };
+    const stored = (w: Wire) => ({ externalId: w.id, version: w.v ?? "1", slug: `test/acct/${w.id}`, type: "note", title: w.title ?? `Item ${w.id}`, body: w.body ?? `Body of ${w.id}.`, dedupeKey: w.dk ?? null });
     const items: SyncItem[] = body.items.map((w) => w.broken
       ? { externalId: w.id, version: w.v ?? "1", failure: { code: w.broken, message: `cannot read ${w.id}` } }
-      : { externalId: w.id, version: w.v ?? "1", slug: `test/acct/${w.id}`, type: "note", title: w.title ?? `Item ${w.id}`, body: w.body ?? `Body of ${w.id}.`, dedupeKey: w.dk ?? null });
+      : { ...stored(w), ...(w.earlier === undefined ? {} : { earlier: stored({ ...w, body: w.earlier }) }) });
     return { ok: true, items, deletions: body.deleted, checkpoint: body.cursor, done: !body.more };
   },
 };
@@ -193,6 +195,44 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(r2.status).toBe("success");
       expect(r2.counts).toMatchObject({ items: 1, pages_written: 0, pages_unchanged: 1 });
       expect(again.urls).toEqual([`${ORIGIN}/v1/items?after=c2`]);
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=an update that renders mail better must not write and embed a whole mailbox again for money.
+  it("leaves an item as an earlier release rendered it until the item itself changes", async () => {
+    const db = await open();
+    try {
+      await setup(db.storage);
+      const long = Array.from({ length: 60 }, (_, i) => `Line ${i} of a long thread.`).join("\n\n");
+      const old = { short: `Agreed. [source: a mail] The key is ghp_${"a1B2c3D4e5F6".repeat(3)}.`, long };
+      const sync = async (v: string, items: Wire[]) => {
+        const h = harness([wirePage(items.map((w) => ({ ...w, v })), v)]);
+        let embedded = 0;
+        h.deps.embedFn = async (t: string) => { embedded++; return deterministicEmbed(t); };
+        h.deps.maxPartBytes = 700;
+        const r = await runConnectorSync(db.storage, account(), h.deps);
+        expect(r.status).toBe("success");
+        return { written: r.counts.pages_written, embedded };
+      };
+      const versions = async () => (await db.storage.engine().query<{ n: number }>(`SELECT COUNT(*)::int AS n FROM page_versions`)).rows[0]!.n;
+      expect((await sync("1", [{ id: "short", body: old.short }, { id: "long", body: old.long }])).written).toBeGreaterThan(3);
+      const before = await versions();
+      // A label or a read mark: the version is new, the mail is not.
+      const better = [
+        { id: "short", body: "Agreed.\n\n4,000 is fine.", earlier: old.short },
+        { id: "long", body: `${old.long}\n\nAn answer under the quote.`, earlier: old.long },
+      ];
+      expect(await sync("2", better)).toEqual({ written: 0, embedded: 0 });
+      expect(await versions()).toBe(before);
+      // A note of the reader's changes nothing about that.
+      await appendPage(db.storage, { slug: "test/acct/short", content: "\nAsk Bob about this.", source_id: SOURCE, written_by: "me" });
+      expect((await sync("3", better)).written).toBe(0);
+      // A new message: the whole item is rendered anew, and the note stays.
+      const grown = await sync("4", [{ id: "short", body: "Agreed.\n\n4,000 is fine.\n\nNew mail.", earlier: `${old.short}\n\nNew mail.` }]);
+      expect(grown.written).toBe(1);
+      const page = (await getPage(db.storage, "test/acct/short"))!.markdown_body;
+      expect(page).toContain("4,000 is fine.");
+      expect(page).toContain("Ask Bob about this.");
     } finally { await db.close(); }
   });
 
@@ -802,6 +842,11 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const text = async (slug: string) => (await getPage(db.storage, slug))?.markdown_body;
       const error = async (id: string) => (await db.storage.engine().query<{ last_error: string }>(`SELECT last_error FROM connector_items WHERE external_id = $1`, [id])).rows[0]!.last_error;
 
+      /** Words of a person in place of the document's. */
+      const correct = async (slug: string, word: string) => {
+        const page = (await getPage(db.storage, slug))!;
+        await putPage(db.storage, { slug, type: page.type, allowAdHocType: true, title: page.title!, compiled_truth: page.compiled_truth, markdown_body: page.markdown_body.replace(word, EDIT), source_id: SOURCE, written_by: "owner" });
+      };
       for (const next of [true, false]) {
         const slug = `test/acct/part-${next}`;
         await run(slug, "1", body("one"), true);
@@ -810,7 +855,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         expect(take.isError, take.content[0]!.text).toBeFalsy();
         expect(await run(slug, "2", body("second"), true)).toMatchObject({ items_failed: 0, pages_written: 1 });
         expect(await text(slug)).toContain("An added note");
-        await appendPage(db.storage, { slug, content: EDIT, source_id: SOURCE, written_by: "owner" });
+        await correct(slug, "second");
         const edited = await text(slug);
         expect(await run(slug, "3", body("the third"), next)).toMatchObject({ items_failed: 1, items_held: 1, pages_written: 0 });
         expect(await text(slug)).toBe(edited!);
@@ -823,14 +868,16 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
 
       const whole = "test/acct/whole";
       await run(whole, "1", body("one"), false);
-      await appendPage(db.storage, { slug: whole, content: EDIT, source_id: SOURCE, written_by: "owner" });
+      await correct(whole, "one");
       expect(await run(whole, "2", body("second"), false)).toMatchObject({ items_failed: 0 });
-      expect(await text(whole)).toBe(body("second"));
+      // A whole document follows its source, and what the person wrote is carried along as a note.
+      const { rest, notes } = splitOwnText((await text(whole))!);
+      expect([rest.trim(), notes.startsWith(EDIT)]).toEqual([body("second"), true]);
 
       const long = "test/acct/long"; const part = `${long}/part-002`;
       await run(long, "1", body("one"), true, 64);
       expect(await run(long, "2", body("two"), true, 64)).toMatchObject({ items_failed: 0 });
-      await appendPage(db.storage, { slug: part, content: EDIT, source_id: SOURCE, written_by: "owner" });
+      await correct(part, "two");
       const contents = await text(long);
       expect(await run(long, "3", body("the third"), false, 64)).toMatchObject({ items_failed: 1, items_held: 1, pages_written: 0 });
       expect(await error(long)).toBe(`${EDITED_PAGE_REFUSAL} The page is “${part}”.`);

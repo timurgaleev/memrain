@@ -199,7 +199,8 @@ backfill is running: remove `gmail_history_days` first.
 - One page per thread, under `mail/`, titled with the subject. Each message
   shows From, To, Cc, date, attachment receipts and its own text: quoted
   history, a `-- ` signature and a closing "Sent from my iPhone" style line
-  are cut, a forwarded message is kept whole,
+  are cut, answers written between or below the quoted lines stay, text the
+  sender hid from view is left out, a forwarded message is kept whole,
   and a message longer than 20,000 characters is cut with a marker. New
   replies are appended to the same page. Nothing older than the window is
   stored: a recent reply in an old thread brings in only the messages from

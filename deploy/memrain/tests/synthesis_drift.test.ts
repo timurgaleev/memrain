@@ -8,7 +8,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Storage } from "../src/core/storage.ts";
-import { getPage } from "../src/core/pages.ts";
+import { getPage, putPage } from "../src/core/pages.ts";
+import { syncTakesForPage } from "../src/core/synthesis/takes-canon.ts";
 import { driftPhase } from "../src/core/synthesis/drift.ts";
 import { QUARANTINE_KEY } from "../src/core/quarantine.ts";
 import type { SonnetFn } from "../src/core/llm/sonnet.ts";
@@ -185,5 +186,128 @@ describe("driftPhase", () => {
     expect(r.ran).toBe(true);
     expect(r.driftedFlagged).toBe(0);
     expect(r.reportSlug).toBeUndefined();
+  });
+
+  const judged = (holds: boolean): SonnetFn => async (input) => {
+    lastPrompt = input.user;
+    const ids = [...input.user.matchAll(/^### take (\d+) /gm)].map((m) => Number(m[1]));
+    return { text: JSON.stringify(ids.map((take_id) => ({ take_id, holds, reason: "r" }))), modelId: "eu.anthropic.claude-sonnet-4-6", usage: { inputTokens: 1, outputTokens: 1 } };
+  };
+
+  it("leaves out a take that is no longer in use or already has a result", async () => {
+    const id = await seedDriftedTake("The project will ship in Q1.", "Pushed to Q4.");
+    const eng = storage.engine();
+    await eng.query("UPDATE synth_takes SET active = false WHERE id = $1", [id]);
+    expect((await driftPhase(storage, { sonnetFn: judged(false) })).candidatesConsidered).toBe(0);
+    await eng.query("UPDATE synth_takes SET active = true, resolved_at = now(), resolved_quality = 'incorrect', resolved_outcome = false WHERE id = $1", [id]);
+    expect((await driftPhase(storage, { sonnetFn: judged(false) })).candidatesConsidered).toBe(0);
+  });
+
+  it("asks about a take once for each version of its evidence, so the ones behind it get their turn", async () => {
+    const id = await seedDriftedTake("The project will ship in Q1.", "Still on track.");
+    const eng = storage.engine();
+    await eng.query(`INSERT INTO synth_takes (take_key, source_ref, source_hash, prompt_version, claim_text, kind, weight, status, model_id, generated_at)
+      VALUES ('k2', 'doc1', 'h-old', 'v1', 'The team grows to ten.', 'judgment', 0.4, 'queued', 'm', now() - interval '10 days')`);
+    const run = () => driftPhase(storage, { sonnetFn: judged(true), maxCandidates: 1 });
+    await run();
+    expect(lastPrompt).toContain("ship in Q1");
+    await run();
+    expect(lastPrompt).toContain("grows to ten");
+    lastPrompt = "";
+    expect(await run()).toMatchObject({ ran: false, candidatesConsidered: 0 });
+    expect(lastPrompt).toBe("");
+    await eng.query("UPDATE chunks SET content = 'Pushed to Q4.' WHERE id = 'ck1'");
+    await run();
+    expect(lastPrompt).toContain("Pushed to Q4");
+    expect(lastPrompt).toContain(`take ${id} `);
+  });
+
+  it("does not ask again at once about a take the answer left out, nor after an answer nobody can read", async () => {
+    await seedDriftedTake("The project will ship in Q1.", "Pushed to Q4.");
+    expect((await driftPhase(storage, { sonnetFn: fakeSonnet("no list here") })).candidatesConsidered).toBe(1);
+    expect((await driftPhase(storage, { sonnetFn: judged(false) })).candidatesConsidered).toBe(0);
+    await storage.engine().query("UPDATE synth_failures SET next_eligible_at = now() - interval '1 minute'");
+    expect((await driftPhase(storage, { sonnetFn: judged(false) })).driftedFlagged).toBe(1);
+  });
+
+  it("checks a take written on a page against what the page's timeline says since", async () => {
+    await putPage(storage, { slug: "projects/shop", title: "Shop", markdown_body: "# Shop\n\n<!--- memrain:takes:begin -->\n| # | claim | kind | who | weight | since | source |\n| --- | --- | --- | --- | --- | --- | --- |\n| 1 | The shop opens in spring | take | brain | 0.6 | 2026-01-01 | talk |\n<!--- memrain:takes:end -->\n" });
+    await syncTakesForPage(storage, "projects/shop");
+    const eng = storage.engine();
+    await eng.query("UPDATE synth_takes SET generated_at = now() - interval '30 days' WHERE source_ref = 'projects/shop'");
+    const event = (text: string, days: number) => eng.query("INSERT INTO timeline_events (slug, occurred_at, event, source_id) VALUES ('projects/shop', now() - $2 * interval '1 day', $1, 'default')", [text, days]);
+    await event("The old lease ended", 60);
+    expect((await driftPhase(storage, { sonnetFn: judged(false) })).candidatesConsidered).toBe(0);
+    await event("The opening moved to autumn", 3);
+    const r = await driftPhase(storage, { sonnetFn: judged(false) });
+    expect(r).toMatchObject({ candidatesConsidered: 1, driftedFlagged: 1, errors: [] });
+    expect(lastPrompt).toContain("The opening moved to autumn");
+    expect(lastPrompt).not.toContain("The old lease ended");
+  });
+
+  it("pays for nothing when the most opinions a run may check is 0, and never for a plain fact", async () => {
+    await seedDriftedTake("The project will ship in Q1.", "Pushed to Q4.");
+    const none = { candidatesConsidered: 0, ran: false };
+    lastPrompt = "";
+    expect(await driftPhase(storage, { sonnetFn: judged(false), maxCandidates: 0 })).toMatchObject(none);
+    process.env.MEMRAIN_DRIFT_MAX_CANDIDATES = "0";
+    try {
+      expect(await driftPhase(storage, { sonnetFn: judged(false) })).toMatchObject(none);
+    } finally {
+      delete process.env.MEMRAIN_DRIFT_MAX_CANDIDATES;
+    }
+    await storage.engine().query("UPDATE synth_takes SET kind = 'fact'");
+    expect(await driftPhase(storage, { sonnetFn: judged(false) })).toMatchObject(none);
+    expect(lastPrompt).toBe("");
+  });
+
+  it("does not ask again about a change in text the judge is not shown, but does when the weight it is shown changed", async () => {
+    await seedDriftedTake("The project will ship in Q1.", "Still on track. ".repeat(100));
+    const eng = storage.engine();
+    const asked = async () => (await driftPhase(storage, { sonnetFn: judged(true) })).candidatesConsidered;
+    expect(await asked()).toBe(1);
+    await eng.query("INSERT INTO chunks (id, document_id, chunk_index, content) VALUES ('ck2', 'doc1', 1, 'Lunch is at noon.')");
+    expect(await asked()).toBe(0);
+    await eng.query("UPDATE synth_takes SET weight = 0.8");
+    expect(await asked()).toBe(1);
+  });
+
+  it("reports nothing on an answer without a yes or no, or with both, and asks again later", async () => {
+    const id = await seedDriftedTake("The project will ship in Q1.", "Pushed to Q4.");
+    for (const reply of [[{ take_id: id }], [{ take_id: id, holds: "maybe" }], [{ take_id: id, holds: false }, { take_id: id, holds: true }]]) {
+      await storage.engine().query("DELETE FROM synth_failures");
+      expect(await driftPhase(storage, { sonnetFn: fakeSonnet(JSON.stringify(reply)) })).toMatchObject({ candidatesConsidered: 1, driftedFlagged: 0 });
+      expect((await storage.engine().query("SELECT kind FROM synth_failures")).rows).toEqual([{ kind: "unparseable" }]);
+    }
+    await storage.engine().query("DELETE FROM synth_failures");
+    expect((await driftPhase(storage, { sonnetFn: fakeSonnet(JSON.stringify([{ take_id: id, holds: "false", reason: "r" }])) })).driftedFlagged).toBe(1);
+  });
+
+  it("does not buy the same answers again at once when the report cannot be written", async () => {
+    const id = await seedDriftedTake("The project will ship in Q1.", "Pushed to Q4.");
+    const eng = storage.engine();
+    await eng.query(`INSERT INTO synth_takes (take_key, source_ref, source_hash, prompt_version, claim_text, kind, weight, status, model_id, generated_at)
+      VALUES ('k2', 'doc1', 'h-old', 'v1', 'The team grows to ten.', 'judgment', 0.4, 'queued', 'm', now() - interval '10 days')`);
+    const reply: SonnetFn = async (input) => {
+      const ids = [...input.user.matchAll(/^### take (\d+) /gm)].map((m) => Number(m[1]));
+      return { text: JSON.stringify(ids.map((take_id) => ({ take_id, holds: take_id !== id, reason: "r" }))), modelId: "eu.anthropic.claude-sonnet-4-6", usage: { inputTokens: 1, outputTokens: 1 } };
+    };
+    await eng.exec("ALTER TABLE pages ADD CONSTRAINT no_report CHECK (type <> 'drift-report')");
+    expect(await driftPhase(storage, { sonnetFn: reply })).toMatchObject({ candidatesConsidered: 2, driftedFlagged: 1, errors: [expect.stringContaining("no_report")] });
+    await eng.exec("ALTER TABLE pages DROP CONSTRAINT no_report");
+    expect((await driftPhase(storage, { sonnetFn: reply })).candidatesConsidered).toBe(0);
+    await eng.query("UPDATE synth_failures SET next_eligible_at = now() - interval '1 minute' WHERE kind <> 'skipped'");
+    expect(await driftPhase(storage, { sonnetFn: reply })).toMatchObject({ candidatesConsidered: 1, driftedFlagged: 1, errors: [] });
+    expect((await driftPhase(storage, { sonnetFn: reply })).candidatesConsidered).toBe(0);
+  });
+
+  it("keeps the first report of a day when a second run finds more", async () => {
+    await seedDriftedTake("The project will ship in Q1.", "Pushed to Q4.");
+    const first = (await driftPhase(storage, { sonnetFn: judged(false) })).reportSlug!;
+    await storage.engine().query("UPDATE chunks SET content = 'Pushed to next year.' WHERE id = 'ck1'");
+    const second = (await driftPhase(storage, { sonnetFn: judged(false) })).reportSlug!;
+    expect(second).not.toBe(first);
+    expect(second.startsWith("drift-reports/")).toBe(true);
+    expect(await getPage(storage, first)).not.toBeNull();
   });
 });

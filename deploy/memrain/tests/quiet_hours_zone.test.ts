@@ -161,7 +161,7 @@ describe("off and the pause", () => {
     expect(quietWindow()).toBeNull();
     expect(inQuietHours(inside)).toBe(false);
     expect(inQuietHours(inside, nightWindow())).toBe(true);
-    const phases = selectTickPhases({ inQuiet: true, pauseOff: true, synthEnabled: true, factsBackfillEnabled: true, skipPhases: new Set() });
+    const phases = selectTickPhases({ inQuiet: true, pauseOff: true, synthPhases: cycleCore.SYNTHESIS_PHASES, factsBackfillEnabled: true, skipPhases: new Set() });
     for (const p of ["embed-stale", "embed-gaps", "extract-atoms", "conversation-facts-backfill"] as const) expect(phases).toContain(p);
   });
 
@@ -207,7 +207,7 @@ describe("with a brain", () => {
     const e = storage.engine();
     const signal = new AbortController().signal;
     let paid = 0;
-    const result = (ran: boolean) => ({ ran, questionsAsked: 0, syntheses: [], spentUsd: 0, budgetExhausted: false, saved: [] });
+    const result = (ran: boolean) => ({ ran, questionsAsked: 0, syntheses: [], spentUsd: 0, budgetExhausted: false, unchanged: 0, saved: [] });
     const pass = (out: () => ReturnType<typeof result>) => async () => { paid++; return out(); };
     const tonight = () => phasesRunSince(e, new Date(Date.now() - 12 * H));
 
@@ -231,7 +231,7 @@ describe("with a brain", () => {
     });
     const synth = spyOn(deepSynth, "runDeepSynthPhase").mockImplementation(async () => {
       deep++;
-      return { ran: true, questionsAsked: 0, syntheses: [], spentUsd: 0, budgetExhausted: false, saved: [] };
+      return { ran: true, questionsAsked: 0, syntheses: [], spentUsd: 0, budgetExhausted: false, unchanged: 0, saved: [] };
     });
     const log = spyOn(console, "log").mockImplementation(() => {});
     const has = (i: number) => ["embed-stale", "extract-atoms"].map((p) => seen[i]!.includes(p));
@@ -270,7 +270,7 @@ describe("with a brain", () => {
   it("a synthesis phase recorded tonight is left out, the facts backfill keeps its UTC day", async () => {
     await recordPhaseRun(storage.engine(), "patterns", "fail");
     const ranTonight = await phasesRunSince(storage.engine(), nightRunCutoff(new Date(), nightWindow()));
-    const phases = selectTickPhases({ inQuiet: true, pauseOff: true, synthEnabled: true, factsBackfillEnabled: true, skipPhases: new Set(), ranTonight, ranTodayUtc: new Set(["conversation-facts-backfill", "reflections"]) });
+    const phases = selectTickPhases({ inQuiet: true, pauseOff: true, synthPhases: cycleCore.SYNTHESIS_PHASES, factsBackfillEnabled: true, skipPhases: new Set(), ranTonight, ranTodayUtc: new Set(["conversation-facts-backfill", "reflections"]) });
     expect(phases).not.toContain("patterns");
     expect(phases).not.toContain("conversation-facts-backfill");
     expect(phases).toContain("reflections");

@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { Storage } from "../src/core/storage.ts";
 import { writeDocumentTransaction } from "../src/core/indexer-tx.ts";
 import { registerSource } from "../src/core/sources.ts";
+import { _resetCurationForTests } from "../src/core/search/curation.ts";
 import type { Engine, QueryResult } from "../src/core/engine/interface.ts";
 import {
   HNSW_MAX_SCAN_TUPLES,
@@ -20,6 +21,13 @@ import {
   vectorSearch,
 } from "../src/core/search/vector.ts";
 import { deterministicEmbed } from "./det-embed.ts";
+
+function setBoost(weights?: string): void {
+  if (weights === undefined) delete process.env["MEMRAIN_CURATION_BOOST"];
+  else process.env["MEMRAIN_CURATION_BOOST"] = weights;
+  _resetCurationForTests();
+}
+afterEach(() => setBoost());
 
 describe("vectorScanSettings", () => {
   const base = { kind: "postgres" as const, pgvector: "0.8.1", filtered: true, indexServed: true, limit: 20 };
@@ -245,6 +253,8 @@ describe("PGLite skip path", () => {
   // each sketch follows its embedding; fails_when=it scores every embedding again, drops the boost or the source
   // filter, or a changed, deleted or missing sketch changes what is found.
   it("a boosted search ranks a sketch pool like the exact scan", async () => {
+    // A weight that changes the order here: the built-in ones only settle near ties.
+    setBoost("originals/:1.5");
     const real = storage.engine();
     const seen: string[] = [];
     const spy: Engine = {

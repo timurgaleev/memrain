@@ -9,6 +9,7 @@
  * error). Extraction is gated OFF by default (see config.chronicleEnabled) — the
  * caller is responsible for that gate; this function always runs when invoked.
  */
+import { withoutOwnText } from "../own-text.ts";
 import { createHash } from "node:crypto";
 import type { Storage } from "../storage.ts";
 import { isSynthesizedPageSlug } from "../page-index.ts";
@@ -292,7 +293,7 @@ export function chronicleJudgeInputFor(page: {
     slug: page.slug,
     type: page.type,
     title: page.title ?? "",
-    body: page.markdown_body ?? "",
+    body: withoutOwnText(page.markdown_body ?? ""),
     effectiveDate: typeof edRaw === "string" && edRaw ? edRaw : null,
     attendees: collectAttendees(truth),
   };

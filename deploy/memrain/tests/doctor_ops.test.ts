@@ -5,6 +5,7 @@
  * storage.init().
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { acquireWorkerLock, DEFAULT_WORKER_LOCK_ID } from "../src/core/jobs/worker-lock.ts";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -83,6 +84,27 @@ describe("checkQueueHealth", () => {
     expect(r.ok).toBe(false); // j2 wedged past the 1h default threshold
     expect(r.status).toBe("fail");
     expect(r.detail).toContain("wedged");
+  });
+
+  it("fails when due jobs have waited over an hour and no worker is alive, and only then", async () => {
+    const engine = storage.engine();
+    // Put off on purpose (a daily cap, a backoff), and one that only just came due.
+    await engine.exec(
+      `INSERT INTO jobs (id, kind, status, next_attempt_at) VALUES
+         ('later', 'embed', 'pending', NOW() + INTERVAL '5 hours'), ('fresh', 'embed', 'pending', NOW() - INTERVAL '5 minutes')`,
+    );
+    expect((await checkQueueHealth(engine)).ok).toBe(true);
+
+    await engine.exec(`INSERT INTO jobs (id, kind, status, next_attempt_at) VALUES ('due', 'embed', 'pending', NOW() - INTERVAL '2 hours')`);
+    const nobody = await checkQueueHealth(engine);
+    expect(nobody).toMatchObject({ ok: false, status: "fail" });
+    expect(nobody.detail).toContain("1 due for over 3600s and no worker is running");
+
+    // A long queue with a live worker is a backfill, not a fault.
+    await acquireWorkerLock(engine, DEFAULT_WORKER_LOCK_ID, "host:1", 60);
+    expect((await checkQueueHealth(engine)).ok).toBe(true);
+    await engine.exec(`UPDATE worker_lock SET heartbeat_at = NOW() - INTERVAL '10 minutes'`);
+    expect((await checkQueueHealth(engine)).ok).toBe(false);
   });
 });
 
@@ -682,6 +704,13 @@ async function runRemediate(dir: string, breakVault: boolean): Promise<Remediate
 }
 
 describe("doctor --remediate envelope", () => {
+  it("refuses a cap that is not a number before any work, instead of running without one", async () => {
+    for (const cap of [["--max-usd", "five"], ["--max-usd=0,50"], ["--max-usd="], ["--max-jobs", "ten"], ["--max-jobs", "-1"]]) {
+      await expect(runDoctor({ configPath: join(tmp, "no-config.json"), argv: ["--remediate", "--execute", ...cap] }))
+        .rejects.toThrow(/--max-(usd|jobs) needs a number/);
+    }
+  });
+
   it("reports ok and exits zero on a healthy brain", async () => {
     const { emitted, exitCode } = await runRemediate(join(tmp, "healthy"), false);
     expect(emitted.mode).toBe("remediate");

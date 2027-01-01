@@ -342,18 +342,22 @@ describe("hybridSearch onMeta", () => {
     }
   });
 
-  it("a keyword_zero ranking is never cached, so no hit replays it as clean", async () => {
+  // Value: protects=a repeated question whose words match nothing is not embedded and ranked again;
+  // fails_when=an empty keyword arm beside a healthy vector arm blocks the cache write.
+  it("a keyword_zero ranking is cached: the vector arm answered, nothing is damaged", async () => {
     const q = "qqvx unmatched wording";
     const first = await searchWithMeta(q, { embedQuery: deterministicEmbedQuery });
     expect(first.hits.length).toBeGreaterThan(0);
     expect(first.meta.degraded).toEqual(["keyword_zero"]);
-    // Give the fire-and-forget write every chance to land before re-asking.
-    for (let i = 0; i < 10; i++) {
+    let hit: Awaited<ReturnType<typeof searchWithMeta>> | undefined;
+    for (let i = 0; i < 40 && !hit; i++) {
       await Bun.sleep(25);
       const again = await searchWithMeta(q, { embedQuery: deterministicEmbedQuery });
-      expect(again.meta.cache).toBe("miss");
-      expect(again.meta.degraded).toEqual(["keyword_zero"]);
+      if (again.meta.cache === "hit") hit = again;
     }
+    expect(hit).toBeDefined();
+    expect(hit!.hits.map((h) => h.chunkId)).toEqual(first.hits.map((h) => h.chunkId));
+    expect(hit!.meta.vectorEnabled).toBe(true);
   });
 
   it("a cache read that throws reports cache error, not a miss", async () => {

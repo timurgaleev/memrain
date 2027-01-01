@@ -94,6 +94,22 @@ describe("conversationFactsBackfillPhase", () => {
   });
 
   // Value: protects=an opted-out draft costs no paid call in the backfill; fails_when=the backfill ignores the frontmatter opt-out.
+  it("asks nothing when MEMRAIN_FACTS_BACKFILL_BUDGET_USD is 0", async () => {
+    const was = process.env.MEMRAIN_FACTS_BACKFILL_BUDGET_USD;
+    process.env.MEMRAIN_FACTS_BACKFILL_BUDGET_USD = "0";
+    await putPage(storage, { slug: "notes/alice-sync", type: "note", markdown_body: LONG_BODY });
+    let calls = 0;
+    const spy: SonnetFn = async (input) => { calls += 1; return fakeSonnet()(input); };
+    try {
+      // The first sort, which is paid too, included.
+      const r = await conversationFactsBackfillPhase(storage, { sonnetFn: spy, worthGate: true, worthLlmFn: async () => { calls += 1; return { text: "{}", modelId: "fake-haiku" }; } });
+      expect(calls).toBe(0);
+      expect(r.budgetExhausted).toBe(true);
+    } finally {
+      if (was === undefined) delete process.env.MEMRAIN_FACTS_BACKFILL_BUDGET_USD; else process.env.MEMRAIN_FACTS_BACKFILL_BUDGET_USD = was;
+    }
+  });
+
   it("parks an opted-out page without a call until the line is removed", async () => {
     let calls = 0;
     const counting: SonnetFn = async (input) => { calls += 1; return fakeSonnet()(input); };

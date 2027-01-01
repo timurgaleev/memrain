@@ -1,42 +1,43 @@
 /**
- * Auto-think phase — runs a configured set of `think` questions on a schedule
- * and persists each answer as a synthesis DRAFT page under `drafts/think/`, so
- * standing questions ("what's unresolved about X?") get re-answered as the brain
- * grows without a human re-asking them.
+ * The night's answers to saved questions (standing-questions.ts): the owner's
+ * and each member's. Every question keeps one page, synthesis/<question>, which
+ * is rewritten when something it reads changed; an unchanged one costs a search
+ * and asks no model (answer-evidence.ts).
  *
- * Reuses the existing think engine (runThink) verbatim — no second synthesis
- * path. Each question is ONE Sonnet call inside runThink (no minions). A single
- * brain-wide budget is enforced across the tick by handing each per-question
- * runThink a maxBudgetUsd of the REMAINING cap and summing actual spend.
+ * The answers of everyone share one limit and one number of questions a night;
+ * people take turns (dueQuestions). The owner's are answered from the brain's
+ * own sources, a member's under that member's access and from nothing else,
+ * and saved in the member's own source.
  *
- * Anti-loop: drafts are written with the ad-hoc page type "draft" (not in
- * EXTRACTION_ELIGIBLE_TYPES) under the `drafts/` prefix, so the paid facts
- * backfill and the reflections/patterns miners never re-ingest this phase's own
- * output — the same guarantee the reflections/patterns prefix exclusion gives.
+ * Uses the think engine (runThink) as it is: one model call per question, each
+ * handed what is left of the limit. Pages it writes are of a type and under a
+ * prefix the facts backfill, the takeaways and the themes never read.
  *
- * Cooldown: a DB-native check on the most recent draft's write time (no config
- * table needed). Default 0h (disabled); operator sets MEMRAIN_AUTO_THINK_COOLDOWN_HOURS.
- *
- * Paid Sonnet slice, default-OFF (MEMRAIN_AUTO_THINK). Injected `sonnetFn` bypasses
- * the flag for hermetic tests (no live Bedrock).
+ * Paid, off unless MEMRAIN_AUTO_THINK is on. An injected `sonnetFn` bypasses
+ * the switch in tests.
  */
-
 import type { Engine } from "./../engine/interface.ts";
 import type { Storage } from "../storage.ts";
 import type { SearchHit } from "../search/hybrid.ts";
-import { putPage } from "../pages.ts";
-import { runThink, type ThinkResult } from "./think.ts";
-import { keepsStandingPage, readsForPageIn, recordPageDerivation, renderAnswerWithGaps } from "./think-persist.ts";
-import { unverifiedQuotesFrontmatter } from "./quote-verify.ts";
+import { memberChatOwnerFor } from "../chat/chat-access.ts";
+import { runWithIsolation } from "../member-isolation.ts";
+import { answeredFrom, removedAnswers } from "./answer-evidence.ts";
+import { runThink, type ThinkOptions, type ThinkResult } from "./think.ts";
+import { ownerReadsForPageIn, readsForPageIn, standingSynthesisSlug } from "./think-persist.ts";
 import { resolveSonnetFn, resolveFactsModel, type SonnetFn } from "../llm/sonnet.ts";
 import { slugInSource } from "./over-sources.ts";
+import { reflectionsSourceId } from "./reflections.ts";
+import { adoptQuestionsSetting, dueQuestions, markAsked, saveStandingAnswer, StandingAnswerPinned, type DueQuestion } from "./standing-questions.ts";
 import { phaseFenceCheck } from "../cycle/phase-context.ts";
 
 export interface AutoThinkPhaseResult {
   ran: boolean;
   reason?: string;
+  /** Questions looked at, paid for or not. */
   questionsConsidered: number;
-  draftsWritten: number;
+  /** Of them, the ones whose saved answer still rests on the same notes: no model was asked. */
+  unchanged: number;
+  answersWritten: number;
   spentUsd: number;
   budgetExhausted: boolean;
   pagesHeld: number;
@@ -46,24 +47,25 @@ export interface AutoThinkPhaseResult {
 export interface AutoThinkPhaseOptions {
   sonnetFn?: SonnetFn;
   modelId?: string;
-  /** Single tenant to think within + write drafts under. Default "default". */
-  sourceId?: string;
-  /** Questions to run. Default parsed from MEMRAIN_AUTO_THINK_QUESTIONS (csv). */
+  /** Questions to answer instead of the saved ones, from `sourceId` alone and for its readers. */
   questions?: string[];
-  /** Max questions per tick (bounds spend). Default 5. */
+  /** Goes with `questions`. Default "default". */
+  sourceId?: string;
+  /** Most questions the model is asked in one run, everyone's together. Default 5. */
   maxQuestions?: number;
-  /** Brain-wide USD ceiling for the whole tick. Default 2.0. */
+  /** USD ceiling for the whole run. Default 2.0. */
   budgetUsd?: number;
-  /** Skip if a draft was written within this many hours. Default 0 (disabled). */
+  /** A question looked at within this many hours waits. Default 12. */
   cooldownHours?: number;
   /** Test seams forwarded into runThink. */
   pagesFn?: (question: string, k: number) => Promise<SearchHit[]>;
   embedFn?: ((text: string) => Promise<number[]>) | null;
 }
 
-const SLUG_SEG = /^[a-z0-9][a-z0-9-]*$/;
+/** Questions looked at per one the model may be asked: a look costs a search, so a quiet night still ends. */
+const LOOKS_PER_QUESTION = 10;
 
-function autoThinkEnabled(): boolean {
+export function autoThinkEnabled(): boolean {
   const v = (process.env.MEMRAIN_AUTO_THINK ?? "").trim().toLowerCase();
   return v === "1" || v === "true";
 }
@@ -81,9 +83,10 @@ function resolveIntConfig(v: number | undefined, envKey: string, def: number): n
   return Number.isFinite(n) && n > 0 ? n : def;
 }
 
-/** Default cooldown between paid runs per tenant. Non-zero by default so a
- *  cycle ticking every few minutes can't re-pay the same questions every tick;
- *  the operator lowers it (or 0) via MEMRAIN_AUTO_THINK_COOLDOWN_HOURS. */
+/** Most questions the model is asked in one night, everyone's together. */
+export const questionsPerNight = (given?: number): number => resolveIntConfig(given, "MEMRAIN_AUTO_THINK_MAX", 5);
+
+/** Several ticks in one night must not look at the same question twice. */
 const DEFAULT_COOLDOWN_HOURS = 12;
 function resolveCooldownHours(v: number | undefined): number {
   if (typeof v === "number" && v >= 0) return v;
@@ -93,74 +96,35 @@ function resolveCooldownHours(v: number | undefined): number {
   return Number.isFinite(n) && n >= 0 ? n : DEFAULT_COOLDOWN_HOURS;
 }
 
-function resolveQuestions(opt: string[] | undefined): string[] {
-  const clean = (arr: string[]): string[] =>
-    Array.from(new Set(arr.map((q) => q.trim()).filter((q) => q.length > 0)));
-  if (Array.isArray(opt) && opt.length > 0) {
-    const c = clean(opt.filter((q): q is string => typeof q === "string"));
-    if (c.length > 0) return c;
+interface Asked {
+  question: string;
+  slug: string;
+  /** Where the answer is saved. */
+  sourceId: string;
+  /** On somebody's list, so it takes turns: what it looked like when its turn came. */
+  revision?: string;
+  /** Runs under the access of the person who asks, with what they may read. */
+  as: <T>(fn: (reads: Reads) => Promise<T>) => Promise<T>;
+}
+type Reads = Pick<ThinkOptions, "sourceIds" | "fenceOwnerOnly" | "fenceDiary" | "takesHolders">;
+
+/** The saved question as its person may ask it, or null while that person may not read. */
+async function askedBy(engine: Engine, q: DueQuestion): Promise<Asked | null> {
+  const { slug, question, revision } = q;
+  if (q.member !== null) {
+    const who = await memberChatOwnerFor(engine, q.member);
+    if (who === null) return null;
+    const { isolation, folder, remote, readSources } = who.access;
+    // As their own chat reads (chat/chat-service.ts).
+    const reads: Reads = { sourceIds: readSources ?? [who.owner.sourceId], fenceDiary: true, fenceOwnerOnly: remote, ...(remote ? { takesHolders: ["world"] } : {}) };
+    return { slug, question, sourceId: who.owner.sourceId, revision, as: (fn) => runWithIsolation(isolation, folder, () => fn(reads)) };
   }
-  const raw = (process.env.MEMRAIN_AUTO_THINK_QUESTIONS ?? "").trim();
-  if (raw) return clean(raw.split(","));
-  return [];
+  const sourceId = reflectionsSourceId();
+  const reads = await ownerReadsForPageIn(engine, sourceId);
+  return { slug, question, sourceId, revision, as: (fn) => fn(reads) };
 }
 
-/** Deterministic SLUG_SEG-valid segment from an arbitrary question. */
-function questionSlug(question: string): string {
-  const seg = question
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    // Measured linear through questionSlug: 1.9 ms at 2 M chars of `-` plus a
-    // rejecting `x`, ratio 1.97 on a doubling. `-` is itself in `[^a-z0-9]`, so
-    // the collapse on the line above leaves every hyphen run exactly one char
-    // long — the run this quantifier needs to square on cannot reach it.
-    // eslint-disable-next-line regexp/no-super-linear-move
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 60)
-    // Same collapse, and this one only ever sees the 60-char slice above it.
-    // eslint-disable-next-line regexp/no-super-linear-move
-    .replace(/-+$/g, "");
-  if (SLUG_SEG.test(seg)) return seg;
-  // Fallback: hash-ish digest when the question has no usable ascii-alnum.
-  let h = 0;
-  for (let i = 0; i < question.length; i++) h = (h * 31 + question.charCodeAt(i)) >>> 0;
-  return `q-${h.toString(36)}`;
-}
-
-/** Newest draft write time for this tenant, or null when none written yet. */
-async function lastDraftAt(engine: Engine, sourceId: string): Promise<number | null> {
-  const { rows } = await engine.query<{ updated_at: string }>(
-    `SELECT updated_at
-       FROM pages
-      WHERE deleted_at IS NULL
-        AND source_id = $1
-        AND slug LIKE 'drafts/think/%'
-      ORDER BY updated_at DESC
-      LIMIT 1`,
-    [sourceId],
-  );
-  const first = rows[0];
-  if (!first) return null;
-  const t = Date.parse(first.updated_at);
-  return Number.isFinite(t) ? t : null;
-}
-
-function renderDraftBody(question: string, result: ThinkResult): string {
-  const s = result.synthesis;
-  const answer = s ? renderAnswerWithGaps(s.answer, s.gaps) : "";
-  return `${unverifiedQuotesFrontmatter(result.unverified_quotes)}> Auto-think draft — generated by the maintenance cycle, not human-authored.
-
-**Question:** ${question}
-
-## Answer
-${answer}
-`;
-}
-
-/**
- * Run the auto-think phase. Injected `sonnetFn` (tests) bypasses the flag gate
- * and is forwarded to runThink so no live Bedrock call is made.
- */
+/** Answers the questions whose turn it is. */
 export async function autoThinkPhase(
   storage: Storage,
   opts: AutoThinkPhaseOptions = {},
@@ -168,7 +132,8 @@ export async function autoThinkPhase(
   const base: AutoThinkPhaseResult = {
     ran: false,
     questionsConsidered: 0,
-    draftsWritten: 0,
+    unchanged: 0,
+    answersWritten: 0,
     spentUsd: 0,
     budgetExhausted: false,
     pagesHeld: 0,
@@ -179,21 +144,28 @@ export async function autoThinkPhase(
     return { ...base, reason: "MEMRAIN_AUTO_THINK disabled" };
   }
 
-  const questions = resolveQuestions(opts.questions);
-  if (questions.length === 0) {
-    return { ...base, reason: "no questions configured (MEMRAIN_AUTO_THINK_QUESTIONS)" };
-  }
-
   const engine = storage.engine();
-  const sourceId = opts.sourceId ?? "default";
-  const cooldownHours = resolveCooldownHours(opts.cooldownHours);
-  const maxQuestions = resolveIntConfig(opts.maxQuestions, "MEMRAIN_AUTO_THINK_MAX", 5);
-
-  if (cooldownHours > 0) {
-    const last = await lastDraftAt(engine, sourceId);
-    if (last !== null && Date.now() - last < cooldownHours * 3_600_000) {
-      return { ...base, reason: `cooldown active (${cooldownHours}h)` };
-    }
+  const maxQuestions = questionsPerNight(opts.maxQuestions);
+  const given = [...new Set((opts.questions ?? []).map((q) => q.trim()).filter((q) => q.length > 0))];
+  let questions: Array<() => Promise<Asked | null>>;
+  if (given.length > 0) {
+    const sourceId = opts.sourceId ?? "default";
+    const reads = { ...(await readsForPageIn(engine, sourceId)), sourceIds: [sourceId] };
+    questions = given.slice(0, maxQuestions).map((question) => async () =>
+      ({ question, slug: slugInSource(standingSynthesisSlug(question), sourceId), sourceId, as: (fn) => fn(reads) }));
+  } else {
+    const waiting = await adoptQuestionsSetting(engine);
+    if (waiting.length > 0) console.warn(`[auto-think] the list of saved questions is full; waiting for a free place: ${waiting.map((q) => `"${q}"`).join(", ")}`);
+    const due = await dueQuestions(engine, resolveCooldownHours(opts.cooldownHours), maxQuestions * LOOKS_PER_QUESTION);
+    const removed = await removedAnswers(engine, due.map((q) => q.slug));
+    questions = due.map((q) => async () => {
+      const asked = removed.has(q.slug) ? null : await askedBy(engine, q);
+      if (asked === null) await markAsked(engine, q.slug, q.revision);
+      return asked;
+    });
+  }
+  if (questions.length === 0) {
+    return { ...base, reason: "no saved question is due" };
   }
 
   const cap = opts.budgetUsd !== undefined && opts.budgetUsd >= 0 ? opts.budgetUsd : defaultBudget();
@@ -201,79 +173,64 @@ export async function autoThinkPhase(
   // Live mode hands runThink the real Sonnet fn so it is gated by MEMRAIN_AUTO_THINK,
   // not MEMRAIN_THINK; tests inject their fake through the same seam.
   const sonnetFn = resolveSonnetFn(opts.sonnetFn, { modelId: model });
-
-  const limit = Math.min(questions.length, maxQuestions);
-  const reads = await readsForPageIn(storage.engine(), sourceId);
   let spent = 0;
+  let asked = 0;
   base.ran = true;
 
-  for (const q of questions.slice(0, limit)) {
-    base.questionsConsidered += 1;
-
+  for (const next of questions) {
+    if (asked >= maxQuestions) break;
     const remaining = cap - spent;
     if (remaining <= 0) {
       base.budgetExhausted = true;
       break;
     }
+    await phaseFenceCheck();
+    const q = await next();
+    if (q === null) continue;
+    base.questionsConsidered += 1;
 
     let result: ThinkResult;
     try {
-      result = await runThink(storage, {
-        question: q,
+      result = await q.as((reads) => runThink(storage, {
+        question: q.question,
         sonnetFn,
         modelId: model,
         maxBudgetUsd: remaining,
         ...reads,
-        // Scope retrieval to THIS tenant: the answer is persisted as a page
-        // pinned to `sourceId`, so pages/takes from another tenant must never
-        // feed it (they would become durably attributed to this source).
-        sourceIds: [sourceId],
-        // No reader asked: pages that opt out of model reads stay out of the prompt.
+        // Nobody is asking now: pages that opt out of model reads stay out of the prompt.
         fenceModelOptOut: true,
+        sameEvidence: (hash) => answeredFrom(engine, q.slug, hash),
         ...(opts.pagesFn ? { pagesFn: opts.pagesFn } : {}),
         ...(opts.embedFn !== undefined ? { embedFn: opts.embedFn } : {}),
-      });
+      }));
     } catch (e) {
-      base.errors.push(`${q}: ${String(e instanceof Error ? e.message : e)}`);
+      asked += 1;
+      base.errors.push(`${q.slug}: ${String(e instanceof Error ? e.message : e)}`);
+      await phaseFenceCheck();
+      if (q.revision !== undefined) await markAsked(engine, q.slug, q.revision);
       continue;
     }
 
+    await phaseFenceCheck();
+    if (q.revision !== undefined && !(result.budgetExhausted && !result.synthesis)) await markAsked(engine, q.slug, q.revision);
+    if (result.unchanged) {
+      base.unchanged += 1;
+      continue;
+    }
+    asked += 1;
     spent += result.spentUsd;
     base.spentUsd = Number(spent.toFixed(6));
     if (result.budgetExhausted) base.budgetExhausted = true;
 
-    // An empty synthesis (no answer / malformed output) is never persisted — the
-    // same silent-success guard the CLI/MCP think paths enforce.
-    if (!result.synthesis || result.synthesis.answer.trim().length === 0) {
-      if (result.budgetExhausted) break;
-      continue;
-    }
-
-    const slug = slugInSource(`drafts/think/${questionSlug(q)}`, sourceId);
-    await phaseFenceCheck();
-    try {
-      if (await keepsStandingPage(engine, slug, sourceId, result)) {
-        if (result.budgetExhausted) break;
-        continue;
+    // An empty answer (malformed output, a failed call) is never saved.
+    if (result.synthesis && result.synthesis.answer.trim().length > 0) {
+      try {
+        const page = await saveStandingAnswer(storage, { question: q.question, slug: q.slug, sourceId: q.sourceId, result, ...(q.revision !== undefined ? { revision: q.revision } : {}) });
+        if (page.held) base.pagesHeld += 1;
+        else if (page.saved) base.answersWritten += 1;
+      } catch (e) {
+        if (!(e instanceof StandingAnswerPinned)) base.errors.push(`${q.slug}: ${String(e instanceof Error ? e.message : e)}`);
       }
-      const pageWrite = await putPage(storage, {
-        slug,
-        type: "draft",
-        title: `Auto-think: ${q}`.slice(0, 200),
-        markdown_body: renderDraftBody(q, result),
-        source_id: sourceId,
-        written_by: "auto-think",
-        written_by_principal: "operator",
-        onlyOverwriteWriter: "auto-think",
-        allowAdHocType: true,
-        withinWrite: async (tx, written) => {
-          if (!written.held) await recordPageDerivation(tx, slug, sourceId, result.evidence);
-        },
-      });
-      if (pageWrite.held) base.pagesHeld += 1;
-      else base.draftsWritten += 1;
-    } catch (e) {
-      base.errors.push(`${slug}: ${String(e instanceof Error ? e.message : e)}`);
     }
     if (result.budgetExhausted) break;
   }

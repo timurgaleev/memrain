@@ -129,8 +129,8 @@ export interface AdminSession {
 }
 
 export interface SessionApi {
-  /** Mint a session, append its Set-Cookie headers, return its id. */
-  create(req: Request, headers: Headers, kind: SessionKind, ttlMs: number, cred?: SessionCred): string;
+  /** Mint a session and append its Set-Cookie headers; false when it cannot be kept, and then nobody is signed in. */
+  create(req: Request, headers: Headers, kind: SessionKind, ttlMs: number, cred?: SessionCred): Promise<boolean>;
   /** The session the request carries, resolved exactly as requireAdmin does. */
   sessionOf(req: Request): { id: string; session: AdminSession } | null;
   markReauth(sessionId: string, untilMs: number): void;
@@ -705,7 +705,8 @@ export function createPasskeyRoutes(deps: PasskeyRouteDeps): PasskeyRoutes {
         grants.delete(preauth);
         challenges.delete(`p:${preauth}`);
         headers.append("Set-Cookie", preauthCookie(ctx.rp, null));
-        deps.sessionApi.create(ctx.req, headers, "passkey", passkeySessionTtlMs(), {
+        // Not kept: the passkey is saved all the same and its recovery codes are shown once, now. The person signs in with it.
+        await deps.sessionApi.create(ctx.req, headers, "passkey", passkeySessionTtlMs(), {
           id: row.id,
           createdVia: via,
           initial: result.initial,
@@ -836,12 +837,13 @@ export function createPasskeyRoutes(deps: PasskeyRouteDeps): PasskeyRoutes {
         challenges.delete(`p:${preauth}`);
       }
       headers.append("Set-Cookie", preauthCookie(ctx.rp, null));
-      deps.sessionApi.create(ctx.req, headers, "passkey", passkeySessionTtlMs(), {
+      const kept = await deps.sessionApi.create(ctx.req, headers, "passkey", passkeySessionTtlMs(), {
         id: row.id,
         createdVia: row.createdVia,
         initial: row.initial,
         createdAt: row.createdAt,
       });
+      if (!kept) return err(503, "sign_in_not_saved");
       await audit(ctx, { event: "passkey.login", outcome: "ok", credential: cred });
       const notices = (await pendingNotices(e)).length;
       return Response.json({ ok: true, notices }, { headers });

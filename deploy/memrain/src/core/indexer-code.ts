@@ -20,6 +20,7 @@ import {
   type CodeChunked,
 } from "./chunkers/code.ts";
 import { chunkPlainText } from "./chunkers/recursive.ts";
+import { isGeneratedCode, isGeneratedName } from "./connectors/generated-code.ts";
 import {
   GrammarLoadError,
   ParseTimeoutError,
@@ -90,6 +91,9 @@ export interface IndexCodeInput {
   beforeCommit?: (tx: Engine) => Promise<void>;
   requireCompleteParse?: boolean;
 }
+
+/** The file itself cannot be indexed: it is gone, or larger than what is read. Another try ends the same way. */
+export class CodeFileRefusedError extends Error {}
 
 /** `requireCompleteParse` met a file that does not parse; the stored document is untouched. */
 export class IncompleteParseError extends Error {
@@ -283,15 +287,14 @@ export async function indexCodeDocument(
   // zero-chunk (unretrievable) document.
   // chunkPlainText (NOT chunkMarkdown): a markdown parse would eat a leading
   // `--- … ---` block as YAML frontmatter — those are valid SQL comment
-  // separators. Line stamps for the fallback: startLine 1,
-  // endLine = the window's own line count (window offsets aren't tracked).
+  // separators.
   // File-level imports, when present, attach to the first fallback chunk.
   const windows = fallbackWindows(parsed, text);
+  const lines = windowLines(text, windows);
   for (let i = 0; i < windows.length; i++) {
     chunkWrites.push({
       text: windows[i]!,
-      startLine: 1,
-      endLine: windows[i]!.split(/\r?\n/).length,
+      ...lines[i]!,
       embedding: null,
       language, // not a symbol, but still this language
       entities: i === 0 ? fileImportRefs : [],
@@ -352,6 +355,27 @@ export async function indexCodeDocument(
 /** Plain text windows for a file whose parse yielded no symbol (see indexCodeDocument). */
 function fallbackWindows(parsed: CodeChunked, text: string): string[] {
   return parsed.symbols.length === 0 && text.trim().length > 0 ? chunkPlainText(text) : [];
+}
+
+/**
+ * The source lines each window holds. The splitter joins and trims blank space
+ * and keeps every other character in order, so counting those finds a window's
+ * place without changing its text, which its stored vector depends on.
+ */
+function windowLines(text: string, windows: readonly string[]): { startLine: number; endLine: number }[] {
+  let at = 0;
+  let line = 1;
+  const next = (): number => {
+    while (at < text.length && /\s/.test(text[at]!)) if (text[at++] === "\n") line++;
+    at++;
+    return line;
+  };
+  return windows.map((window) => {
+    const startLine = next();
+    let endLine = startLine;
+    for (let left = window.replace(/\s+/g, "").length - 1; left > 0; left--) endLine = next();
+    return { startLine, endLine };
+  });
 }
 
 /**
@@ -503,19 +527,31 @@ async function priorCodeVectors(
 // monolithic minified bundle. 5 MiB matches the markdown indexer cap.
 const MAX_INDEX_CODE_FILE_BYTES = 5 * 1024 * 1024;
 
+/** Whether a JavaScript file is a tool's output (a bundle, a minified script). The sweep leaves it out: nobody wrote its symbols. */
+export function isGeneratedScript(filePath: string): boolean {
+  if (languageForFile(filePath) !== "javascript") return false;
+  const name = basename(filePath);
+  if (isGeneratedName(name)) return true;
+  try {
+    return statSync(filePath).size > MAX_INDEX_CODE_FILE_BYTES || isGeneratedCode(name, "", readFileSync(filePath, "utf8"));
+  } catch {
+    return false; // Gone or unreadable: the indexer reports it.
+  }
+}
+
 export async function indexCodeFile(
   storage: Storage,
   filePath: string,
-  opts: { rereadGuard?: RereadGuard; embedCap?: EmbedSpendCap } = {},
+  opts: { rereadGuard?: RereadGuard; embedCap?: EmbedSpendCap; embedFn?: EmbedFn; beforeCommit?: (tx: Engine) => Promise<void> } = {},
 ): Promise<IndexCodeResult> {
   let stat;
   try {
     stat = statSync(filePath);
   } catch {
-    throw new Error(`indexCodeFile: file not found: ${filePath}`);
+    throw new CodeFileRefusedError(`indexCodeFile: file not found: ${filePath}`);
   }
   if (stat.size > MAX_INDEX_CODE_FILE_BYTES) {
-    throw new Error(
+    throw new CodeFileRefusedError(
       `indexCodeFile: ${filePath} is ${stat.size} bytes — exceeds ` +
         `${MAX_INDEX_CODE_FILE_BYTES} byte cap (likely a vendored bundle)`,
     );
@@ -533,5 +569,6 @@ export async function indexCodeFile(
     text,
     mtimeMs: Math.floor(stat.mtimeMs),
     expectOwner,
-  }, opts.embedCap ? { embedCap: opts.embedCap } : {});
+    ...(opts.beforeCommit ? { beforeCommit: opts.beforeCommit } : {}),
+  }, { ...(opts.embedCap ? { embedCap: opts.embedCap } : {}), ...(opts.embedFn ? { embedFn: opts.embedFn } : {}) });
 }

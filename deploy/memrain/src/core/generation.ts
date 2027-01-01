@@ -1,24 +1,15 @@
 /**
- * Generation clock — cache-invalidation substrate (migration 022).
+ * Generation counters — cache-invalidation substrate.
  *
  * memrain uses no DB triggers; callers bump the counters inside their own
- * write transaction. `bumpPageGeneration` is called whenever a page's
- * content changes; `bumpClock` covers writes with no single owning slug
- * (none today — kept for symmetry). `currentClock` is the cheap read the
- * future query cache checks for global staleness.
+ * write transaction: `bumpPageGeneration` when a page's content changes,
+ * `bumpDocumentClock` when what search reads changes. The single-row page clock
+ * of migration 022 is no longer written: nothing read it, and every page save
+ * waited for its row.
  */
 import type { Engine } from "./engine/interface.ts";
 
-/**
- * Bump a single page's generation AND the global clock, within `tx`.
- *
- * The per-page UPDATE matches 0 rows if `slug` no longer exists (e.g. a
- * hypothetical concurrent hard-purge between the page write and this call).
- * That is acceptable: there is no hard-delete path today (deletes are
- * soft), callers always run this in the same txn as the write that created
- * the row, and the global clock still advances so cache invalidation stays
- * correct even in that edge case.
- */
+/** Bump one page's generation within `tx`. Matches no row once the page is gone. */
 export async function bumpPageGeneration(
   tx: Engine,
   slug: string,
@@ -27,22 +18,6 @@ export async function bumpPageGeneration(
     `UPDATE pages SET generation = generation + 1 WHERE slug = $1`,
     [slug],
   );
-  await bumpClock(tx);
-}
-
-/** Bump only the global clock, within `tx`. */
-export async function bumpClock(tx: Engine): Promise<void> {
-  await tx.query(
-    `UPDATE page_generation_clock SET value = value + 1 WHERE id = 1`,
-  );
-}
-
-/** Current global page clock value (0 if unset). */
-export async function currentClock(engine: Engine): Promise<number> {
-  const r = await engine.query<{ value: number }>(
-    `SELECT value FROM page_generation_clock WHERE id = 1`,
-  );
-  return Number(r.rows[0]?.value ?? 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -51,7 +26,10 @@ export async function currentClock(engine: Engine): Promise<number> {
 // every document write from the indexer transaction.
 // ---------------------------------------------------------------------------
 
-/** Bump the live-model (documents) generation clock, within `tx`. */
+/**
+ * Bump the live-model (documents) generation clock, within `tx`. Call it as the
+ * last write: the row stays locked until the commit, and every writer needs it.
+ */
 export async function bumpDocumentClock(tx: Engine): Promise<void> {
   await tx.query(
     `UPDATE document_generation_clock SET value = value + 1 WHERE id = 1`,

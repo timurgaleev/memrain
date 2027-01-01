@@ -193,6 +193,11 @@ export interface AutomationState {
   /** What is wrong with the one that is stored. */
   peopleProblem?: string;
   links?: { enabled: boolean; links: Array<Record<string, unknown>> };
+  questions?: { on?: boolean; waiting?: string[]; questions: Array<Record<string, unknown> & { question: string }> };
+  /** What was written overnight; `refuse` holds ids whose undo is refused. */
+  night?: { items: Array<Record<string, unknown> & { id: number }>; total?: number; refuse?: number[] };
+  /** Two statements that disagree. */
+  statements?: Array<Record<string, unknown> & { id: number }>;
 }
 
 export const OWNER = "owner@example.test";
@@ -479,6 +484,9 @@ export async function automationRoute(request: Request): Promise<Response | null
       return Response.json({ enabled: st.people?.enabled ?? false, blocked: st.people?.blocked ?? null, people: found.slice(start, end), next_cursor: end < found.length ? `${count}.${end}` : null });
     }
     if (path === "/admin/api/review/people/sources") return Response.json({ sources: st.peopleSources ?? ["me-mail"], problem: st.peopleProblem ?? null });
+    if (path === "/admin/api/review/questions") return Response.json({ on: st.questions?.on ?? true, can_add: true, per_night: 5, max: 20, questions: st.questions?.questions ?? [], ...(st.questions?.waiting ? { waiting: st.questions.waiting } : {}) });
+    if (path === "/admin/api/review/night") return Response.json({ items: st.night?.items ?? [], total: st.night?.total ?? st.night?.items.length ?? 0 });
+    if (path === "/admin/api/review/conflicts") return Response.json({ conflicts: st.statements ?? [], total: st.statements?.length ?? 0 });
     if (path === "/admin/api/review/links") return Response.json(st.links ?? { enabled: false, links: [] });
     if (path === "/admin/api/trust/proposals") {
       automation.proposalAsks.push(url.search);
@@ -501,6 +509,23 @@ export async function automationRoute(request: Request): Promise<Response | null
     if (st.people) st.people.people = st.people.people.filter((c) => c.slug !== body.slug);
     if (!waits) return Response.json({ status: "already_decided" }, { status: 409 });
     return Response.json(body.decision === "approve" ? { status: "approved", blocked: st.people?.blocked ?? null } : { status: "rejected" });
+  }
+  if (path === "/admin/api/review/questions") {
+    const list = (st.questions ??= { questions: [] }).questions;
+    if (body.action === "add") list.push({ slug: `synthesis/q-${list.length}`, question: body.question as string, pinned: false, answered: false, removed: false, answered_at: null, quiet: false });
+    else if (body.action === "remove") st.questions.questions = list.filter((q) => q.question !== body.question);
+    else for (const q of list) if (q.question === body.question) q.pinned = body.action === "keep" || (body.action !== "release" && q.pinned === true);
+    return Response.json({ ok: true });
+  }
+  if (path === "/admin/api/review/night") {
+    if (body.action === "undo" && st.night?.refuse?.includes(body.id as number)) return Response.json({ ok: true, results: [{ id: body.id, outcome: "refused", detail: "the page was edited" }] });
+    if (st.night) st.night.items = st.night.items.filter((i) => i.id !== body.id);
+    return Response.json({ ok: true, results: [{ id: body.id, outcome: body.action === "keep" ? "kept" : "undone" }] });
+  }
+  if (path.startsWith("/admin/api/review/conflicts/")) {
+    const waits = st.statements?.some((c) => path.endsWith(`/${c.id}/dismiss`)) === true;
+    st.statements = st.statements?.filter((c) => !path.endsWith(`/${c.id}/dismiss`));
+    return waits ? Response.json({ status: "dismissed" }) : Response.json({ status: "not_found" }, { status: 404 });
   }
   if (path.startsWith("/admin/api/review/links/")) {
     if (!st.links?.links.length) return Response.json({ status: "not_found" }, { status: 404 });

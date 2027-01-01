@@ -7,6 +7,9 @@ import { extractMeetingTimelinePhase } from "../src/core/timeline-meetings.ts";
 import { addLink } from "../src/core/links.ts";
 import { findExperts } from "../src/core/insights.ts";
 import { dispatchTool } from "../src/mcp/dispatch.ts";
+import { junkPatternsOn } from "./helpers/junk-patterns.ts";
+
+junkPatternsOn();
 
 for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) describe(`meeting/expert visibility ${engine.name}`, () => {
   let db: Awaited<ReturnType<typeof engine.open>>;

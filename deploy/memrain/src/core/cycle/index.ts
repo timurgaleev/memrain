@@ -48,6 +48,8 @@ import {
 } from "./mirror-pages.ts";
 import { purgePhase, type PurgeResult } from "./purge.ts";
 import { accentRefoldPhase, type AccentRefoldResult } from "./accent-refold.ts";
+import { recordTypedConflicts } from "../typed-conflicts.ts";
+import { learnedNotePhase, type LearnedNoteResult } from "./learned-note.ts";
 import { lintPhase, type LintPhaseResult } from "./lint.ts";
 import {
   resolveSymbolEdgesPhase,
@@ -95,7 +97,6 @@ import {
   type EnrichThinPhaseResult,
 } from "../synthesis/enrich-thin.ts";
 import {
-  defaultBudget as autoThinkBudget,
   autoThinkPhase,
   type AutoThinkPhaseResult,
 } from "../synthesis/auto-think.ts";
@@ -141,6 +142,8 @@ export type PhaseName =
   | "snapshot"
   | "purge"
   | "accent-refold"
+  | "claim-conflicts"
+  | "learned-note"
   // Synthesis phases (Wave 5) — opt-in, LLM-backed, default-OFF (NOT in
   // ALL_PHASES). Run only when explicitly requested via options.phases.
   | "extract-atoms"
@@ -189,6 +192,9 @@ export const ALL_PHASES: readonly PhaseName[] = [
   "snapshot",
   "purge",
   "accent-refold",
+  // Arithmetic over facts that carry a figure; before the note, which points at what it finds.
+  "claim-conflicts",
+  "learned-note",
 ];
 
 /**
@@ -218,6 +224,37 @@ export const SYNTHESIS_PHASES: readonly PhaseName[] = [
   "auto-think",
   "drift",
 ];
+
+/**
+ * The overnight steps with a switch of their own. Each runs when that switch is
+ * on; the other synthesis phases (topics and opinions) run together with
+ * MEMRAIN_DREAM_SYNTHESIS.
+ */
+const STEP_SWITCH: Partial<Record<PhaseName, string>> = {
+  "probe-contradictions": "MEMRAIN_PROBE_CONTRADICTIONS",
+  "edge-contradictions": "MEMRAIN_EDGE_CONTRADICTIONS",
+  "synthesize-people": "MEMRAIN_PEOPLE_SYNTH",
+  reflections: "MEMRAIN_REFLECTIONS",
+  patterns: "MEMRAIN_PATTERNS",
+  "enrich-thin": "MEMRAIN_ENRICH_THIN",
+  "auto-think": "MEMRAIN_AUTO_THINK",
+  drift: "MEMRAIN_DRIFT",
+};
+
+/** Steps the panel shows as features of their own: the night's main switch leaves them alone. */
+const OWN_FEATURE: readonly PhaseName[] = ["edge-contradictions", "synthesize-people"];
+
+/** The main switch over the overnight steps: MEMRAIN_OVERNIGHT=0 stops them all, each keeping its own choice. It starts none. */
+const nightAllowed = (env: NodeJS.ProcessEnv): boolean => !["0", "false"].includes((env.MEMRAIN_OVERNIGHT ?? "").trim().toLowerCase());
+
+/** The overnight steps this environment switched on, in the order they run. */
+export function enabledSynthesisPhases(env: NodeJS.ProcessEnv = process.env): PhaseName[] {
+  const on = (key: string) => ["1", "true"].includes((env[key] ?? "").trim().toLowerCase());
+  return SYNTHESIS_PHASES.filter((p) => (nightAllowed(env) || OWN_FEATURE.includes(p)) && on(STEP_SWITCH[p] ?? "MEMRAIN_DREAM_SYNTHESIS"));
+}
+
+/** Whether the nightly summaries of the main topics run (recipes/cycle.ts). */
+export const deepSynthEnabled = (env: NodeJS.ProcessEnv = process.env): boolean => nightAllowed(env) && env.MEMRAIN_DEEP_SYNTH === "1";
 
 /**
  * Opt-in facts-maintenance phases. Like SYNTHESIS_PHASES, deliberately NOT in
@@ -271,6 +308,8 @@ export interface PhaseResult {
     | MirrorPagesResult
     | PurgeResult
     | AccentRefoldResult
+    | LearnedNoteResult
+    | { found: number }
     | LintPhaseResult
     | ResolveSymbolEdgesResult
     | SnapshotResult
@@ -1022,6 +1061,12 @@ async function runPhases(
       case "accent-refold":
         r = await runFenced(engine, p, () => accentRefoldPhase(engine), progress, signal);
         break;
+      case "claim-conflicts":
+        r = await runFenced(engine, p, async () => ({ found: await recordTypedConflicts(engine) }), progress, signal);
+        break;
+      case "learned-note":
+        r = await runFenced(engine, p, () => learnedNotePhase(engine), progress, signal);
+        break;
       // Synthesis phases (Wave 5) — LLM-backed, opt-in. Order matters:
       // atoms -> concepts -> takes -> grade -> calibration.
       case "extract-atoms":
@@ -1201,21 +1246,21 @@ async function runPhases(
         break;
       }
       case "auto-think": {
-        // Paid Sonnet, default-OFF (MEMRAIN_AUTO_THINK). Writes drafts/think/ pages.
+        // Paid Sonnet, default-OFF (MEMRAIN_AUTO_THINK). Rewrites the page of each saved question whose evidence changed.
         const storage = options.storage;
         r = await runFenced(
           engine,
           p,
           () =>
             storage
-              ? overSources(nightSources(engine), autoThinkBudget(), (sourceId, usd) =>
-                  autoThinkPhase(storage, { sourceId, budgetUsd: usd }))
+              ? autoThinkPhase(storage)
               : Promise.resolve<AutoThinkPhaseResult>({
                   pagesHeld: 0,
                   ran: false,
                   reason: "no storage handle",
                   questionsConsidered: 0,
-                  draftsWritten: 0,
+                  unchanged: 0,
+                  answersWritten: 0,
                   spentUsd: 0,
                   budgetExhausted: false,
                   errors: [],

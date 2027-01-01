@@ -11,6 +11,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Storage } from "../src/core/storage.ts";
+import { findDuplicateGroups, scanEntityNeighborhood } from "../src/core/entity-duplicates.ts";
 import { addFact } from "../src/core/facts.ts";
 import { putPage } from "../src/core/pages.ts";
 import { dispatchTool } from "../src/mcp/dispatch.ts";
@@ -183,6 +184,79 @@ describe("MCP learned", () => {
     expect((await call({ action: "undo", ids: [dup!.id] })).body.results[0].outcome).toBe("answered");
     const rej = await storage.engine().query<{ n: number }>(`SELECT count(*)::int AS n FROM entity_dedupe_rejections WHERE b_slug = 'people/eve-example-2' OR a_slug = 'people/eve-example-2'`);
     expect(rej.rows[0]!.n).toBe(1);
+  });
+
+  it("a take the owner answered elsewhere keeps that answer, whatever is done with the old item", async () => {
+    const e = storage.engine();
+    await e.query(`INSERT INTO synth_takes (take_key, source_ref, source_hash, prompt_version, claim_text, model_id) VALUES ('take-no', 'doc-1', 'h', 'v1', 'Oil will rise', 'm'), ('take-yes', 'doc-1', 'h', 'v1', 'Oil will fall', 'm')`);
+    const items = (await call({ limit: 100, kinds: ["take_proposed"] })).body.items as Array<Record<string, any>>;
+    const [no, yes] = ["take-no", "take-yes"].map((k) => itemOf(items, "take_proposed", (i) => i.target.take_key === k)!.id as number);
+    await e.query(`UPDATE synth_takes SET status = CASE take_key WHEN 'take-no' THEN 'rejected' ELSE 'accepted' END WHERE take_key IN ('take-no', 'take-yes')`);
+    expect(((await call({ action: "keep", all: true, kinds: ["take_proposed"] })).body.results as Array<{ id: number }>).map((r) => r.id)).not.toContain(no);
+    expect((await call({ action: "keep", ids: [no] })).body.results[0]).toMatchObject({ outcome: "refused", detail: expect.stringContaining("already answered") });
+    expect((await call({ action: "undo", ids: [yes] })).body.results[0].outcome).toBe("refused");
+    expect((await e.query<{ s: string }>(`SELECT status AS s FROM synth_takes WHERE take_key IN ('take-no', 'take-yes') ORDER BY take_key`)).rows.map((r) => r.s)).toEqual(["rejected", "accepted"]);
+  });
+
+  it("an answer and what it changes are saved together, and the same answer twice at once acts once", async () => {
+    const e = storage.engine();
+    await e.query(`INSERT INTO synth_contradictions (pair_key, a_kind, a_ref, a_text, b_kind, b_ref, b_text, prompt_version, model_id, source_id)
+      VALUES ('pk-one', 'page', 'notes/a', 'one side of it', 'page', 'notes/b', 'other side', 'v1', 'm', 'default')`);
+    const fact = Number((await addFact(storage, { entity_slug: "people/kim-example", fact: "Kim-example moved to Porto-example", written_by: "facts-extract" })).id);
+    const items = (await call({ limit: 100 })).body.items as Array<Record<string, any>>;
+    const conflict = items.find((i) => String(i.summary).includes("one side of it"))!.id as number;
+    const added = itemOf(items, "fact_added", (i) => i.target.fact_id === fact)!.id as number;
+    const twice = await Promise.all([call({ action: "keep", ids: [conflict] }), call({ action: "keep", ids: [conflict] })]);
+    expect(twice.map((t) => t.body.results[0].outcome as string).sort()).toEqual([expect.stringContaining("already"), "answered"]);
+    await call({ action: "undo", ids: [added] });
+    // One transaction wrote both rows: a stop in between leaves neither.
+    const same = async (sql: string, id: number) => (await e.query<{ same: boolean }>(sql, [id])).rows[0]!.same;
+    expect(await same(`SELECT li.xmin = c.xmin AS same FROM learned_items li JOIN synth_contradictions c ON c.id::text = li.target_key WHERE li.id = $1`, conflict)).toBe(true);
+    expect(await same(`SELECT li.xmin = f.xmin AS same FROM learned_items li JOIN entity_facts f ON f.id::text = li.target_key WHERE li.id = $1`, added)).toBe(true);
+  });
+
+  it("keep all says how many are left when there are more than it keeps in one call", async () => {
+    const e = storage.engine();
+    await call({ action: "keep", all: true });
+    await e.query(`WITH f AS (INSERT INTO entity_facts (entity_slug, source_id, fact, written_by, written_at)
+        SELECT 'people/many-example', 'default', 'Fact number ' || n, 'test-bulk', now() FROM generate_series(1, 120) n RETURNING id)
+      INSERT INTO learned_items (source_id, kind, target_key, subject_slug, happened_at, shown_at) SELECT 'default', 'fact_added', id::text, 'people/many-example', now(), now() FROM f`);
+    const first = (await call({ action: "keep", all: true })).body;
+    expect([first.results.length, first.remaining]).toEqual([100, 20]);
+    const second = (await call({ action: "keep", all: true })).body;
+    expect([second.results.length, second.remaining]).toEqual([20, undefined]);
+  });
+
+  it("the look for duplicates goes on where it stopped, and comes back to a contact that changed", async () => {
+    const e = storage.engine();
+    const people = (from: number, to: number, mail: string, age: string) => e.query(
+      `INSERT INTO pages (slug, type, title, markdown_body, compiled_truth, content_hash, source_id, created_at, updated_at)
+       SELECT 'people/crowd-' || lpad(n::text, 3, '0'), 'person', 'Crowd Example', 'x', jsonb_build_object('email', ${mail}), md5(n::text), 'default', now() - $3::interval, now() - $3::interval + n * interval '1 second'
+         FROM generate_series($1::int, $2::int) n`, [from, to, age]);
+    const pairs = async () => ((await call({ limit: 100, kinds: ["duplicate_to_confirm"] })).body.items as Array<Record<string, any>>).map((i) => (i.target.members as string[]).join("+")).filter((m) => m.includes("crowd"));
+    // Two that share an address, behind more contacts than one read takes.
+    await people(1, 250, "'crowd' || n || '@example.com'", "1 day");
+    await people(251, 252, "'twin@example.com'", "1 day");
+    await pairs(); await pairs();
+    expect(await pairs()).toEqual(["people/crowd-251+people/crowd-252"]);
+    // Nothing changed since, so nothing is looked at again.
+    await e.query(`DELETE FROM learned_items WHERE kind = 'duplicate_to_confirm' AND detail::text LIKE '%crowd%'`);
+    expect(await pairs()).toEqual([]);
+    // A contact from long ago that now gets a new one's address, by any edit.
+    await people(300, 300, "'old@example.com'", "90 days");
+    await putPage(storage, { slug: "people/crowd-300", type: "person", title: "Crowd Example", compiled_truth: { email: "crowd7@example.com" }, markdown_body: "x", written_by: "test" });
+    expect(await pairs()).toEqual(["people/crowd-007+people/crowd-300"]);
+  });
+
+  it("a contact that shares a number with very many others is still compared by what few share", async () => {
+    const add = (from: number, to: number, slug: string, mail: string) => storage.engine().query(
+      `INSERT INTO pages (slug, type, title, markdown_body, compiled_truth, content_hash, source_id)
+       SELECT ${slug}, 'person', 'Desk Example', 'x', jsonb_build_object('phone', '+49 30 5550001', 'email', ${mail}), md5(n::text), 'default' FROM generate_series($1::int, $2::int) n`, [from, to]);
+    await add(1, 40, "'people/desk-' || lpad(n::text, 2, '0')", "'desk' || n || '@example.com'");
+    await add(98, 99, "'people/desk-' || n", "'late@example.com'");
+    const scan = await scanEntityNeighborhood(storage.engine(), "default", ["people/desk-99"], 20);
+    expect(scan.pages.length).toBeLessThanOrEqual(20);
+    expect(findDuplicateGroups(scan, []).groups.map((g) => g.members)).toEqual([["people/desk-98", "people/desk-99"]]);
   });
 
   it("a source-bound owner credential never sees a finding with no source; the operator does", async () => {

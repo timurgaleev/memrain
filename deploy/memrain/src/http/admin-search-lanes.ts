@@ -19,6 +19,7 @@ import type { Engine } from "../core/engine/interface.ts";
 import { settingViews } from "../core/settings-effective.ts";
 import { probeRerank, rerankCostPer1000, type ProbeOptions, type RerankChoice } from "../core/search/rerank-probe.ts";
 import { bedrockRerankModel, bedrockRerankRegion, rerankProvider } from "../core/search/bedrock-rerank.ts";
+import { activeModeBundle, resolveKnob } from "../core/search/mode.ts";
 import { resolveModel } from "../core/llm/resolve-model.ts";
 import { awsRegion } from "../core/llm/gateway.ts";
 import { BATCH_RATE, brainDailyCapUsd, configuredCycleDailyCapUsd, maxCostUsd, priceFor, spendPathCapKey } from "../core/budget.ts";
@@ -53,11 +54,9 @@ export function isAdminSearchLanesPath(p: string): boolean {
   return p === "/admin/api/rerank" || p === "/admin/api/rerank/test" || p === "/admin/api/batch-lane" || p === "/admin/api/batch-lane/resend";
 }
 
-const flagOn = (v: string | undefined) => ["1", "true", "on", "yes"].includes((v ?? "").trim().toLowerCase());
-
 async function rerankOverview(engine: Engine): Promise<Response> {
   const { views, database } = await settingViews(engine, ["MEMRAIN_RERANK", "MEMRAIN_RERANK_PROVIDER"]);
-  const on = flagOn(process.env.MEMRAIN_RERANK);
+  const on = resolveKnob(undefined, process.env.MEMRAIN_RERANK, activeModeBundle().rerank);
   return json({
     settings: { rerank: views.get("MEMRAIN_RERANK") ?? null, provider: views.get("MEMRAIN_RERANK_PROVIDER") ?? null },
     database,

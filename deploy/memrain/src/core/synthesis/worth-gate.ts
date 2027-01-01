@@ -7,14 +7,17 @@
  * let worthwhile transcripts through to the Sonnet spend. The cache sits
  * BEFORE the spend: a re-run never re-pays the judge for unchanged content.
  *
- * Default-OFF (MEMRAIN_WORTH_GATE=1): with the gate off, callers behave exactly
- * as before (everything passes). The gate itself is fail-open — a judge error
+ * MEMRAIN_WORTH_GATE: unset, it runs in front of Takeaways (reflections) only;
+ * 1 adds the facts backfill, 0 turns it off everywhere. Off, everything
+ * passes. The gate itself is fail-open — a judge error
  * keeps the transcript (the gate exists to save money, and a broken gate must
  * never silently starve the pipeline).
  */
 import { createHash } from "node:crypto";
 import type { Engine } from "../engine/interface.ts";
 import { resolveLlmFn, type LlmFn } from "../llm/haiku.ts";
+import { resolveModel } from "../llm/resolve-model.ts";
+import type { BudgetTracker } from "../budget.ts";
 import { sanitizeForPrompt } from "../llm/sanitize.ts";
 import { parseModelJson } from "../llm/json-output.ts";
 
@@ -23,6 +26,11 @@ export function worthGateEnabled(
 ): boolean {
   const v = (raw ?? "").trim().toLowerCase();
   return v === "1" || v === "true";
+}
+
+/** In front of Takeaways it is on unless switched off. */
+export function sortsBeforeTakeaways(raw: string | undefined = process.env.MEMRAIN_WORTH_GATE): boolean {
+  return (raw ?? "").trim() === "" || worthGateEnabled(raw);
 }
 
 /** 16-char content hash — matches the synth layer's source-change signal. */
@@ -147,9 +155,11 @@ export interface WorthGateOutcome {
 export async function filterWorthwhile(
   engine: Engine,
   items: readonly WorthGateItem[],
-  opts: { llmFn?: LlmFn; modelId?: string } = {},
+  /** `budget`: the caller's own limit pays for the verdicts; with no room left for one, its item passes unjudged. */
+  opts: { llmFn?: LlmFn; modelId?: string; budget?: BudgetTracker } = {},
 ): Promise<WorthGateOutcome> {
   const llm = resolveLlmFn(opts.llmFn, opts.modelId ? { modelId: opts.modelId } : {});
+  const model = resolveModel("utility", opts.modelId);
   const out: WorthGateOutcome = {
     kept: new Set<string>(),
     judged: 0,
@@ -168,17 +178,26 @@ export async function filterWorthwhile(
     }
     let verdict: WorthVerdict | null = null;
     let modelId = "unknown";
+    const input = {
+      system: JUDGE_SYSTEM_PROMPT,
+      user: `Transcript ${item.ref}:\n\n${sanitizeForPrompt(excerptForJudge(item.content)).text}`,
+      maxTokens: 200,
+    };
+    const hold = opts.budget?.reserve(model, { inputTokens: Math.ceil((input.system.length + input.user.length) / 3), outputTokens: input.maxTokens });
+    if (hold === null) {
+      out.kept.add(item.ref);
+      continue;
+    }
     try {
-      const resp = await llm({
-        system: JUDGE_SYSTEM_PROMPT,
-        user: `Transcript ${item.ref}:\n\n${sanitizeForPrompt(excerptForJudge(item.content)).text}`,
-        maxTokens: 200,
-      });
+      const resp = hold ? await opts.budget!.track(hold, () => llm(input)) : await llm(input);
+      if (hold && resp.usage) opts.budget!.settle(hold, resp.modelId, resp.usage);
       modelId = resp.modelId;
       verdict = parseWorthVerdict(resp.text);
       out.judged += 1;
     } catch (e) {
       out.errors.push(`${item.ref}: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      if (hold) opts.budget!.release(hold);
     }
     if (!verdict) {
       // Fail-open: an unjudgeable transcript passes (old behaviour) and is NOT

@@ -43,7 +43,7 @@ describe("postgres-js options without a pooler", () => {
       ssl: "require",
       idle_timeout: 30,
       connect_timeout: 10,
-      connection: { statement_timeout: 30_000, idle_in_transaction_session_timeout: 60_000 },
+      connection: { statement_timeout: 30_000, idle_in_transaction_session_timeout: 15_000, jit: "off" },
       onnotice: "fn",
     });
     expect(plain(buildPostgresOptions({
@@ -59,7 +59,8 @@ describe("postgres-js options without a pooler", () => {
       connect_timeout: 10,
       connection: {
         statement_timeout: 5_000,
-        idle_in_transaction_session_timeout: 60_000,
+        idle_in_transaction_session_timeout: 15_000,
+        jit: "off",
         application_name: "memrain:acme:serve",
         role: "tenant_acme_owner",
       },

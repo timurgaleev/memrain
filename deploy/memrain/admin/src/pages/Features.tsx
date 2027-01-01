@@ -63,7 +63,8 @@ export function FeaturesPage({ param }: { param: string | null }) {
 function FeatureCard({ f, st }: { f: Feature; st: FeatureState }) {
   const facts = featureFacts(f, st);
   if (facts === null) return null;
-  const { main, rest, price, paid, accounts, waiting } = facts;
+  const { main, rest, price, paid, accounts, waiting, stopped } = facts;
+  const failed = main && (st.failures[main.s.key] ?? (f.starts && st.failures[f.starts]));
   const switches = rest.filter((r) => !r.item.kind).map((r) => r.s);
   return (
     // The name's link is the way in by keyboard; a click anywhere else on the card, except on a control, does the same.
@@ -81,13 +82,13 @@ function FeatureCard({ f, st }: { f: Feature; st: FeatureState }) {
         <span className={`feature-cost${paid ? " is-paid" : ""}`}>{price}</span>
         {rest.length > 0 && (
           <span>
-            {switches.length > 0 && `${countOn(switches)} ${f.id === "promises" ? "kinds of content" : "on"} · `}
+            {switches.length > 0 && `${countOn(switches)} ${f.id === "promises" ? "kinds of content" : stopped ? "chosen" : "on"} · `}
             <a href={featureHref(f.id)} aria-label={`Settings of ${f.name}`}>Settings</a>
           </span>
         )}
         <Needs facts={facts} st={st} />
       </div>
-      {main && st.failures[main.s.key] && <p className="setting-error" role="alert">{st.failures[main.s.key]}</p>}
+      {failed && <p className="setting-error" role="alert">{failed}</p>}
     </li>
   );
 }

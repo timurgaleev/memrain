@@ -209,8 +209,12 @@ describe("a repeated question after a write", () => {
   });
 
   it("embeds again for other text, another model, and after the age limit", async () => {
+    // The stored answers would spare the later calls their vector, so each call starts without them.
+    const forget = () => storage.engine().query("DELETE FROM query_cache");
     await ask("wombat diet");
+    await forget();
     await ask("Wombat diet");
+    await forget();
     await ask("wombat diet", "other-model");
     expect(sent).toHaveLength(3);
     await write("doc_b", "edited once");

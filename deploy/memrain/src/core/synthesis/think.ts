@@ -42,11 +42,12 @@ import { extractCandidateEntities } from "./entity-extract.ts";
 import { makeSlugResolver } from "../slug-canonicalize.ts";
 import { findTrajectory, type TrajectoryPoint } from "../insights.ts";
 import { getCalibrationProfile } from "./reads.ts";
+import { evidenceFingerprint } from "./answer-evidence.ts";
 import { traverseGraph } from "../links.ts";
 import { PAGE_MIRROR_PATH_SQL, pageSourcePath } from "../page-index.ts";
 import { resolveDateBoundary } from "../search/filters.ts";
 import { isDiarySourcePath } from "../pages.ts";
-import { pageContentDate, questionDateWindow, resolveThinkTemporalContext } from "./think-temporal.ts";
+import { asksAboutNow, pageContentDate, questionDateWindow, resolveThinkTemporalContext } from "./think-temporal.ts";
 import { thinkQuoteVerifyEnabled, verifyQuotes, type QuoteCheck } from "./quote-verify.ts";
 import { quarantineFilterFragment } from "../quarantine.ts";
 import { dropOptedOutHits, takeSourceOptOutSql } from "../model-read-opt-out.ts";
@@ -234,6 +235,11 @@ export interface ThinkOptions {
    * date throws ReferenceDateError before any retrieval or spend.
    */
   referenceDate?: string;
+  /**
+   * Asked with a fingerprint of what was gathered, before any paid answer
+   * (answer-evidence.ts). True ends the run there, with `unchanged`.
+   */
+  sameEvidence?: (evidenceHash: string) => Promise<boolean>;
   /** Called at each step of the run. A throwing listener is ignored. */
   onTrace?: (event: ThinkTraceEvent) => void;
 }
@@ -276,6 +282,10 @@ export interface ThinkResult {
    * not: what an answer may restate. Present when a model ran.
    */
   evidence?: { pages: string[]; takes: string[]; facts: number[]; events: number[] };
+  /** Set when `sameEvidence` was given: the fingerprint of the first round's evidence. */
+  evidenceHash?: string;
+  /** `sameEvidence` said so: no model was asked. */
+  unchanged?: true;
 }
 
 const THINK_SYSTEM_PROMPT = `You are memrain's synthesis engine. You answer a question by reasoning across a personal knowledge brain. Your inputs are wrapped in structural tags:
@@ -1426,7 +1436,7 @@ function liveEnabled(): boolean {
 function defaultBudget(): number {
   const raw = (process.env["MEMRAIN_THINK_BUDGET_USD"] ?? "").trim();
   const n = Number(raw);
-  return Number.isFinite(n) && n > 0 ? n : DEFAULT_BUDGET_USD;
+  return raw !== "" && Number.isFinite(n) && n >= 0 ? n : DEFAULT_BUDGET_USD;
 }
 
 /** Every page of a default gather: a citation can rest on any of them. */
@@ -1641,6 +1651,22 @@ async function runThinkSteps(
       intent,
       temporal: temporalOut,
       ...windowFields,
+    };
+  }
+  const shownDates = opts.sameEvidence && await loadPageDates(engine, pages, temporal.timeZone);
+  const evidenceHash = opts.sameEvidence && evidenceFingerprint({
+    writer: `${modelId} ${THINK_PROMPT_VERSION}`,
+    question,
+    day: asksAboutNow(question) ? temporal.referenceDate : "",
+    pages: pages.map((p) => ({ sourcePath: p.sourcePath, shown: renderPagesBlock([p], PAGE_EXCERPT_CHARS, question, shownDates) })),
+    takes: takes.map((t) => renderTakesBlock([t])),
+    history: `${trajectoryBlock}\n${calibrationBlock}`,
+  });
+  // A search that lost a part of the evidence proves no sameness, and its fingerprint is not kept.
+  if (evidenceHash !== undefined && !searchIncomplete(lost) && await opts.sameEvidence!(evidenceHash)) {
+    return {
+      ...blankResult("nothing it reads changed since the last answer"),
+      ran: true, unchanged: true, evidenceHash, pagesGathered: pages.length, takesGathered: takes.length, intent, temporal: temporalOut, ...windowFields,
     };
   }
   for (let round = 1; round <= rounds; round++) {
@@ -1859,6 +1885,7 @@ async function runThinkSteps(
       facts: [...new Set(shownPoints.filter((p) => p.source === "fact").map((p) => p.id))],
       events: [...new Set(shownPoints.filter((p) => p.source === "event").map((p) => p.id))],
     },
+    ...(evidenceHash !== undefined && !searchIncomplete(lost) ? { evidenceHash } : {}),
   }, question, pages);
 }
 

@@ -29,8 +29,8 @@ import {
   assessContentSanity,
   stampSanityMarkers,
   resolveOperatorLiterals,
-  resolveDisabledPatterns,
   resolveSanityThresholds,
+  skippedPatterns,
 } from "../core/content-sanity.ts";
 import {
   QUARANTINE_OVERRIDE_KEY,
@@ -144,7 +144,7 @@ function assessDoc(doc: DocRow, body: string) {
     title,
     page_kind: fm["kind"] === "code" ? "code" : undefined,
     extra_literals: resolveOperatorLiterals(),
-    disabled_patterns: resolveDisabledPatterns(),
+    disabled_patterns: skippedPatterns(),
     ...resolveSanityThresholds(),
   });
   return withQuarantineOverride(sanity, { title, body, frontmatter: fm });

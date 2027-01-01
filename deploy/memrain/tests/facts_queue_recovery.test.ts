@@ -15,7 +15,7 @@ describe("fact recovery scheduling", () => {
     expect(backfillEnabled("1", "0")).toBe(true);
   });
   it("runs bounded recovery once per day outside quiet hours and honors skips", () => {
-    const opts = { inQuiet: false, synthEnabled: false, factsBackfillEnabled: true, skipPhases: new Set<string>() };
+    const opts = { inQuiet: false, synthPhases: [], factsBackfillEnabled: true, skipPhases: new Set<string>() };
     expect(selectTickPhases(opts)).toContain("conversation-facts-backfill");
     expect(selectTickPhases({ ...opts, ranTodayUtc: new Set(["conversation-facts-backfill"]) })).not.toContain("conversation-facts-backfill");
     expect(selectTickPhases({ ...opts, inQuiet: true })).not.toContain("conversation-facts-backfill");

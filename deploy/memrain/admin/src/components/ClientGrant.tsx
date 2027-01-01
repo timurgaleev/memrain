@@ -21,6 +21,7 @@ export interface ClientGrant {
   tenant_mode: string;
   scopes: string[];
   tool_surface: string;
+  tool_list: string;
   budget_usd_per_day: number | null;
   min_trust: string | null;
 }
@@ -40,6 +41,7 @@ interface GrantDraft {
   prefixes: string;
   scopes: string[];
   surface: string;
+  list: string;
   budget: string;
   floor: string;
 }
@@ -48,9 +50,10 @@ interface GrantDraft {
 const SCOPES = [
   { id: "read", name: "Read", about: "answers from your notes" },
   { id: "write", name: "Save", about: "adds to your notes" },
-  { id: "admin", name: "Change settings", about: "only for an app you fully trust" },
+  { id: "admin", name: "Change settings and read server health", about: "only for an app you fully trust" },
 ];
 const SURFACES: Record<string, string> = { full: "All tools", starter: "Everyday tools", verbs: "Fewest tools" };
+const TOOL_LISTS: Record<string, string> = { standard: "Most of them", everyday: "The everyday tools", short: "A short list" };
 const WRITERS: Record<string, string> = {
   "": "Anyone",
   owner: "Only you",
@@ -71,6 +74,7 @@ function grantDraft(g: ClientGrant): GrantDraft {
     prefixes: (g.bound_slug_prefixes ?? []).join("\n"),
     scopes: g.scopes,
     surface: g.tool_surface,
+    list: g.tool_list,
     budget: g.budget_usd_per_day === null ? "unlimited" : String(g.budget_usd_per_day),
     floor: g.min_trust ?? "",
   };
@@ -92,6 +96,7 @@ export function grantChange(g: ClientGrant, d: GrantDraft): Record<string, unkno
     change.scopes = d.scopes;
   }
   if (d.surface !== g.tool_surface) change.tool_surface = d.surface;
+  if (d.list !== g.tool_list) change.tool_list = d.list;
   const budgetText = d.budget.trim().toLowerCase();
   const budget = budgetText === "" || budgetText === "unlimited" ? null : Number(budgetText);
   if (budget !== null && (!Number.isFinite(budget) || budget < 0)) return "The daily limit is an amount such as 2.50, or unlimited.";
@@ -108,12 +113,14 @@ const LABELS: [keyof ClientGrant, string][] = [
   ["tenant_mode", "How people sign in"],
   ["scopes", "What it may do"],
   ["tool_surface", "Tool set"],
+  ["tool_list", "Shown at the start"],
   ["budget_usd_per_day", "Daily limit (USD)"],
   ["min_trust", "Reads text written by"],
 ];
 
 function show(key: keyof ClientGrant, value: unknown): string {
   if (key === "tool_surface") return toolSetWords(value as string | null) ?? "";
+  if (key === "tool_list") return TOOL_LISTS[value as string] ?? String(value);
   if (key === "min_trust") return writerWords(value as string | null) ?? "";
   if (key === "scopes") return (value as string[]).map(scopeWords).join(", ") || "Nothing";
   if (key === "budget_usd_per_day" && value !== null && Number(value) === 0) return "0 (paid calls off)";
@@ -139,6 +146,9 @@ function implications(p: GrantPreview): string[] {
   }
   if (p.changed.some((f) => f === "tool_surface" || f === "min_trust")) {
     out.push("The tool set and whose text it reads apply from its next call.");
+  }
+  if (p.changed.includes("tool_list")) {
+    out.push("The app is shown the new list when it next connects. What it may use stays the same.");
   }
   if (p.changed.includes("budget_usd_per_day")) {
     out.push(p.after.tenant_mode === "enrollment"
@@ -314,6 +324,15 @@ export function ClientGrantEditor({ clientId, title, onClose, onSaved }: { clien
               </span>
               <select id="grant-surface" disabled={locked} value={draft.surface} onChange={(e) => edit({ ...draft, surface: e.target.value })}>
                 {Object.entries(SURFACES).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+              </select>
+            </div>
+            <div className="mb-3">
+              <span className="label-row">
+                <label htmlFor="grant-list">Shown at the start</label>
+                <InfoTip label="what it is shown at the start">How many tools of its set the app sees when a conversation begins. A shorter list leaves more room for the conversation, and the app asks for another tool when it needs one. Codex, ChatGPT, Cursor and the Claude app read the list only once, so the everyday tools suit them better than the short list.</InfoTip>
+              </span>
+              <select id="grant-list" disabled={locked} value={draft.list} onChange={(e) => edit({ ...draft, list: e.target.value })}>
+                {Object.entries(TOOL_LISTS).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
               </select>
             </div>
             <div className="mb-3">

@@ -228,8 +228,15 @@ describe("context_pack over the two-tenant brain", () => {
     }
   });
 
+  it("takes names as one comma-separated text, as the array", async () => {
+    const list = await call({ slugs: ["projects/wombat", "projects/quokka"] });
+    const text = await call({ slugs: " projects/wombat, projects/quokka ," });
+    expect(text.cards.map((c) => c.slug)).toEqual(["projects/wombat", "projects/quokka"]);
+    expect(text.cards).toEqual(list.cards);
+  });
+
   it("rejects a non-array `slugs`", async () => {
-    const r = await dispatchTool(storage, { name: "context_pack", arguments: { slugs: "projects/quokka" } }, {});
+    const r = await dispatchTool(storage, { name: "context_pack", arguments: { slugs: { a: "projects/quokka" } } }, {});
     expect(r.isError).toBe(true);
   });
 });

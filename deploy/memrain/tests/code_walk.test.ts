@@ -105,7 +105,7 @@ describe("runRecursiveWalk — callers (code_blast)", () => {
     expect(r).toEqual({
       result: "not_found",
       did_you_mean: [],
-      readiness: { state: "not_built", code_documents: 0, symbols: 0 },
+      readiness: { state: "not_built", ready: false, code_documents: 0, symbols: 0, hint: expect.any(String) },
     });
   });
   it("attaches readiness to an empty ok from a qualified start", async () => {
@@ -134,7 +134,7 @@ describe("runRecursiveWalk — callers (code_blast)", () => {
       });
       expect(r.result).toBe("ok");
       if (r.result !== "ok") return;
-      expect(r.readiness).toEqual({ state: "not_built", code_documents: 0, symbols: 0 });
+      expect(r.readiness).toMatchObject({ state: "not_built", ready: false, code_documents: 0, symbols: 0 });
     }
   });
   it("attaches readiness when a resolved def has no edges", async () => {

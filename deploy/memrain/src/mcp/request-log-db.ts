@@ -21,6 +21,8 @@
  * raw param values, never an unknown caller-controlled name.
  */
 import type { Engine } from "../core/engine/interface.ts";
+import { isOverlayProjected } from "../core/runtime-config.ts";
+import { type Caller, CALLERS_KEY, currentCaller, lastCaller } from "../http/request-caller.ts";
 import { summarizeMcpParams, isKnownTool } from "./param-redaction.ts";
 
 /** Whether the DB request-log sink is enabled for every ingress class. */
@@ -67,23 +69,56 @@ export function logToolCallToDb(engine: Engine, e: RequestLogEntry): void {
   if (!requestLogDbEnabled() && e.force !== true) return;
   const operation =
     isKnownTool(e.tool) || INTERNAL_OPERATIONS.has(e.tool) ? e.tool : "unknown";
-  const summary = summarizeMcpParams(e.tool, e.params);
-  void engine
-    .query(
-      `INSERT INTO mcp_request_log (token_name, agent_name, operation, latency_ms, status, error_message, params)
-       VALUES ($1, $2, $3, $4, $5, $6, $7::text::jsonb)`,
+  writeRequestLog(engine, {
+    tokenName: e.tokenName ?? null,
+    agentName: e.agentName,
+    operation,
+    latencyMs: Math.round(e.latencyMs),
+    ok: e.ok,
+    // Cap defensively — the admin reader truncates at 300 chars anyway.
+    errorMessage: e.errorMessage != null ? e.errorMessage.slice(0, 500) : null,
+    params: summarizeMcpParams(e.tool, e.params),
+  });
+}
+
+export interface RequestLogRow {
+  tokenName: string | null;
+  agentName: string;
+  operation: string;
+  latencyMs: number;
+  ok: boolean;
+  errorMessage?: string | null;
+  /** Already safe to keep: no raw values. */
+  params: unknown;
+  /** The member the call was for, where the request itself could not say. */
+  memberId?: string | null;
+}
+
+/**
+ * The one writer of `mcp_request_log`. Returns at once; what fails is dropped.
+ *
+ * Where the call came from goes in only if the stored setting is on as the row is written, whatever this process was
+ * told. FOR SHARE makes turning it off wait for the rows being written, so the cleanup after it sees them all, from every
+ * process. Nothing is asked when there is nothing to keep, or when the server's environment decides the setting.
+ */
+export function writeRequestLog(engine: Engine, row: RequestLogRow): void {
+  const insert = (caller: Caller | null): Promise<unknown> =>
+    engine.query(
+      `WITH stored_on AS (SELECT 1 FROM runtime_config WHERE $12::boolean AND key = '${CALLERS_KEY}' AND value = '1' FOR SHARE)
+       INSERT INTO mcp_request_log (token_name, agent_name, operation, latency_ms, status, error_message, params,
+                                    client_address, client_address_kind, client_app, member_id)
+       SELECT $1, $2, $3, $4::int, $5, $6, $7::text::jsonb, c.address, c.kind, c.app, c.member
+         FROM (SELECT) one
+         LEFT JOIN (SELECT $8::text AS address, $9::text AS kind, $10::text AS app, $11::text AS member
+                     WHERE NOT $12::boolean OR EXISTS (SELECT 1 FROM stored_on)) c ON TRUE`,
       [
-        e.tokenName ?? null,
-        e.agentName,
-        operation,
-        Math.round(e.latencyMs),
-        e.ok ? "success" : "error",
-        // Cap defensively — the admin reader truncates at 300 chars anyway.
-        e.errorMessage != null ? e.errorMessage.slice(0, 500) : null,
-        JSON.stringify(summary),
+        row.tokenName, row.agentName, row.operation, row.latencyMs, row.ok ? "success" : "error", row.errorMessage ?? null, JSON.stringify(row.params),
+        caller?.address ?? null, caller?.kind ?? null, caller?.app ?? null, caller === null ? null : row.memberId ?? caller.memberId,
+        caller !== null && isOverlayProjected(CALLERS_KEY),
       ],
-    )
-    .catch(() => {
-      /* best-effort — never break request handling */
-    });
+    );
+  const call = currentCaller();
+  void (call === undefined ? insert(null) : lastCaller(call).then(insert)).catch(() => {
+    /* best-effort — never break request handling */
+  });
 }

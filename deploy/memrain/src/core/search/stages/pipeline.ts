@@ -27,7 +27,9 @@ import { isCanonicalQuery } from "../recency-gate.ts";
 import { dedupByDocument, dedupByTextSimilarity, enforceTypeDiversity, getMaxTypeRatio, getNearDupThreshold } from "../dedup.ts";
 import { rerank } from "../two-pass.ts";
 import { isBudgetRefusal } from "../../budget.ts";
-import { bedrockRerank, rerankProvider } from "../bedrock-rerank.ts";
+import { bedrockRerank, bedrockRerankModel, bedrockRerankRegion, rerankProvider } from "../bedrock-rerank.ts";
+import { cachedRerank } from "../rerank-cache.ts";
+import { resolveModel } from "../../llm/resolve-model.ts";
 import { hitPageKey, holdAddressPage, pinRelationalRows, relationalPinMax } from "../relational-pin.ts";
 import { rerankConfident, rerankGateMode } from "../confidence-grade.ts";
 import { promoteExactLookup } from "../exact-lookup.ts";
@@ -60,7 +62,7 @@ export function compiledTruthBoost(resolvedDetail: SearchOptions["detail"]): num
 // cutoff; the actual return size (k) trims afterward. Clamped to >= k and to the
 // available candidate count at the call site.
 const DEFAULT_RERANK_WINDOW = 30;
-function resolveRerankWindow(): number {
+export function resolveRerankWindow(): number {
   const n = Number.parseInt(process.env.MEMRAIN_RERANK_WINDOW ?? "", 10);
   return Number.isFinite(n) && n > 0 ? n : DEFAULT_RERANK_WINDOW;
 }
@@ -158,9 +160,11 @@ const recencySalience: RankStage = {
     const titleBoost = getTitleBoost();
     const titleBoostActive = Number.isFinite(titleBoost) && titleBoost > 1.0;
     const recencyBoostMap = recencyBoostMode === "off" ? null : getRecencyBoostMap();
+    // Freshness stays when the question asks for it.
+    const noDecay = canonical || (ctx.meaningOnly === true && recencyBoostMode === "off");
     return hits.map((s) => {
       const contentDate = s.payload?.effective_date ?? s.payload?.updated_at ?? null;
-      const decayF = canonical
+      const decayF = noDecay
         ? 1
         : recencyMultiplierForPath(
             // Decay on the content date (effective_date, already COALESCE'd with
@@ -182,7 +186,7 @@ const recencySalience: RankStage = {
           )
         : 1;
       const recencyF = decayF * boostF;
-      const salienceF = canonical ? 1 : salienceMultiplier(s.payload?.frontmatter);
+      const salienceF = canonical || ctx.meaningOnly ? 1 : salienceMultiplier(s.payload?.frontmatter);
       // Curation tiers act ONLY inside the arm SQL (the prefix factor shapes
       // per-arm LIMIT survival; there is no curation stage here). Multiplying
       // the fused score again would double-apply the tier map and over-tilt
@@ -246,7 +250,7 @@ const mattering: RankStage = {
 const graphSignals: RankStage = {
   name: "graph-signals",
   costClass: "free",
-  enabled: (ctx) => ctx.graphSignalsOn,
+  enabled: (ctx) => ctx.graphSignalsOn && !ctx.meaningOnly,
   apply: async (hits, ctx) => {
     const floorThreshold = floorFor(hits, ctx);
     return attributed(hits, ctx, "graph", () => applyGraphSignals(hits, ctx.engine, {
@@ -267,7 +271,7 @@ const graphSignals: RankStage = {
 const backlink: RankStage = {
   name: "backlink",
   costClass: "free",
-  enabled: (ctx) => ctx.backlinkBoostOn,
+  enabled: (ctx) => ctx.backlinkBoostOn && !ctx.meaningOnly,
   apply: async (hits, ctx) => {
     const floorThreshold = floorFor(hits, ctx);
     return attributed(hits, ctx, "backlink", () => applyBacklinkBoost(hits, ctx.engine, {
@@ -306,7 +310,7 @@ const exactMatch: RankStage = {
 const aliasResolved: RankStage = {
   name: "alias-resolved",
   costClass: "free",
-  enabled: () => true,
+  enabled: (ctx) => !ctx.meaningOnly,
   apply: async (hits, ctx) => {
     try {
       const touched = await applyAliasResolvedBoost(hits, ctx.engine);
@@ -422,7 +426,9 @@ export async function rerankWindow(
   hits: Hit[],
   ctx: StageContext,
   rerankFn: (query: string, window: Hit[], onFailure: (error?: unknown) => void) => Promise<Hit[]> = (q, w, onFailure) =>
-    rerankProvider() === "bedrock" ? bedrockRerank(q, w, { onFailure }) : rerank(q, w, { onFailure }),
+    rerankProvider() === "bedrock"
+      ? cachedRerank(`${bedrockRerankRegion()}/${bedrockRerankModel()}`, q, w, (fail) => bedrockRerank(q, w, { onFailure: fail }), onFailure)
+      : cachedRerank(resolveModel("utility", undefined, "rerank"), q, w, (fail) => rerank(q, w, { onFailure: fail }), onFailure),
 ): Promise<Hit[]> {
   const gate = ctx.rerankGate;
   const top = hits[0];

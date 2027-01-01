@@ -96,6 +96,28 @@ export function personDecisionMessage(status: PersonDecisionStatus, blocked: Peo
 
 /** Two links of one page that can hardly both hold (GET /admin/api/review/links). */
 export interface LinkConflict { id: number; subject_slug: string; link_type: string; a_slug: string; b_slug: string; confidence: number; created_at: string }
+/** Two statements that disagree (GET /admin/api/review/conflicts). */
+export interface StatementSide { kind: "fact" | "take" | "page"; ref: string; text: string; about: string | null; page: string | null; from: string | null }
+export interface StatementConflict { id: number; source_id: string; axis: string; created_at: string; a: StatementSide; b: StatementSide }
+export interface StatementsReview { conflicts: StatementConflict[]; total: number }
+/** What the background runs wrote in the last week (GET …/review/night). */
+export interface NightItem {
+  id: number;
+  kind: "fact_added" | "take_proposed" | "page_filled" | "night_page" | "promise_found";
+  source_id: string;
+  happened_at: string;
+  subject: string | null;
+  summary: string;
+  opens: number;
+  /** `version`: the one shown, sent back with Undo. */
+  target: { part?: string; version?: number };
+}
+export interface NightList { items: NightItem[]; total: number }
+export interface NightAnswer { outcome: string; detail?: string }
+export type AnswerNight = (id: number, action: "keep" | "undo", version?: number) => Promise<{ results: NightAnswer[] }>;
+export interface SavedQuestion { slug: string; question: string; pinned: boolean; answered: boolean; removed: boolean; answered_at: string | null; quiet: boolean }
+export interface SavedQuestionList { on: boolean; can_add: boolean; per_night: number; max: number; questions: SavedQuestion[]; waiting?: string[] }
+export type QuestionAction = "add" | "remove" | "refresh" | "keep" | "release";
 export interface LinksReview { enabled: boolean; links: LinkConflict[] }
 
 /** A lower-tier write that would have replaced or forgotten a more trusted fact or value. */

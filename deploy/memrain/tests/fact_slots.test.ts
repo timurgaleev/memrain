@@ -7,7 +7,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import { addFact, entityRecall, listFacts } from "../src/core/facts.ts";
-import { deriveSlotEnds, normalizeSlot, type SlotRow } from "../src/core/fact-slots.ts";
+import { CHANGE_CUE, deriveSlotEnds, normalizeSlot, TYPED_CHANGE_CUE, type SlotRow } from "../src/core/fact-slots.ts";
 import { matchQueryFacts } from "../src/core/facts-query-match.ts";
 import { putPage } from "../src/core/pages.ts";
 import { getBrainHotMemoryMeta, invalidateHotMemoryMeta } from "../src/core/hot-memory-meta.ts";
@@ -68,6 +68,68 @@ describe("deriveSlotEnds", () => {
     const ends = (fact: string) => deriveSlotEnds([row(1, "acme", "2024-01-01", "notes/a"), row(2, "beta", "2025-06-01", "notes/b", fact)]).size > 0;
     expect(changed.filter(f => !ends(f))).toEqual([]);
     expect(plain.filter(ends)).toEqual([]);
+  });
+
+  // One slot each: an earlier value on another page, then a sentence that carries a new one.
+  const endsSlot = (dimension: string, value: string, fact: string, cue?: RegExp) => deriveSlotEnds([
+    { ...row(1, "old value", "2024-01-01", "notes/a"), dimension }, { ...row(2, value, "2025-06-01", "notes/b", fact), dimension, value },
+  ], cue).size > 0;
+  // Value: protects=a trip, a meeting or a habit never hides somebody's current job or city; fails_when=a change word counts whatever the words around it.
+  const OTHER_MEANINGS: ReadonlyArray<[string, string, string[]]> = [
+    ["location", "Porto", [
+      "Anna left Monday for Porto.", "Anna left for Porto last night.", "Anna left early on Friday to catch a flight to Porto.", "Anna left her laptop in Porto.",
+      "Anna has two days left in Porto.", "Anna joined the call from Porto.", "Anna joined us in Porto.", "Anna moved the meeting to Porto.",
+      "Anna ist jetzt im Urlaub in Porto.", "Anna ist jetzt für zwei Wochen in Porto.", "Anna ist jetzt in Porto für drei Tage.", "Anna verließ am Montag Köln und ist in Porto zu Besuch.",
+      "Anna hat sich in Porto für das Abendessen umgezogen.", "Anna wurde zur Hochzeit nach Porto eingeladen.",
+      "Анна ушла в отпуск и отдыхает в Порту.", "Анна теперь в командировке в Порту.", "Анна теперь на две недели в Порту.", "Анна присоединилась к созвону из Порту.", "Встреча переехала в Порту.",
+    ]],
+    ["employer", "Beta", [
+      "Anna of Beta left Monday for Porto.", "Anna from Beta left the meeting early.", "Anna of Beta left a comment on the draft.", "Anna of Beta joined the kickoff call.",
+      "Anna of Beta joined Carol for dinner.", "Anna of Beta quit smoking.", "Anna of Beta switched to decaf.", "Anna of Beta became a mother.", "Anna of Beta retired the old server.",
+      "Anna of Beta transferred the money.", "Anna of Beta took over the bill.", "Anna of Beta no longer eats meat.", "Anna of Beta is used to long days.", "Anna of Beta moved the deadline.",
+      "Anna von Beta verließ das Meeting.", "Anna von Beta hat das Passwort gewechselt.", "Anna von Beta hat ihr Abo gekündigt.", "Anna von Beta hat sich auf die Zahlen verlassen.",
+      "Anna von Beta wurde zur Mitarbeiterin des Monats ernannt.", "Anna von Beta ist jetzt krank.", "Anna von Beta raucht nicht mehr.", "Anna von Beta übernahm die Rechnung.",
+      "Anna von Beta trat vom Kauf zurück.", "Anna von Beta hat sich auf den Vertrag berufen.",
+      "Anna of Beta left Monday to attend a Beta conference.", "Anna left Monday for a Beta conference.", "Anna left Monday for Beta sales conference.", "Anna left Monday for Beta's big spring sales meeting.", "Anna left yesterday for the Beta meeting.", "Anna left yesterday to visit Beta.",
+      "Anna left Monday for Beta Labs.", "Anna left Monday for a meeting at Beta.", "Анна из Бета ушла вчера на встречу в Бета Холл.", "Anna von Beta verließ am Montag das Büro für ein Treffen bei Beta.",
+      "Anna left early today from Beta.", "Anna verließ am Montag mit Carol von Beta die Stadt.", "Анна ушла вчера из Бета рано.",
+      "Анна из Бета ушла на обед.", "Анна из Бета покинула чат.", "Анна из Бета сменила пароль.", "Анна из Бета стала мамой.", "Анна из Бета стала чаще писать.",
+      "Анна из Бета больше не курит.", "В Бета повысили цены.", "В Бета назначили встречу.", "Анна из Бета перешла на английский.", "Анна из Бета теперь замужем.",
+    ]],
+  ];
+  const REAL_CHANGES: ReadonlyArray<[string, string, string[]]> = [
+    ["location", "Porto", [
+      "Anna left Berlin for Porto.", "Anna left for Porto for good.", "Anna left on Monday to live in Porto.", "Anna moved to Porto.", "Anna moved her family to Porto.", "Anna now lives in Porto.",
+      "Anna left the meeting early and moved to Porto.", "Anna ist jetzt in Porto.", "Anna ist nach Porto umgezogen.", "Anna hat sich entschieden und ist nach Porto umgezogen.", "Анна переехала в Порту.", "Анна теперь в Порту.", "Анна стала жить в Порту.",
+    ]],
+    ["employer", "Beta", [
+      "Anna left Acme.", "Anna left on Monday to join Beta.", "Anna left Monday for Beta.", "Anna joined Beta.", "Anna joined Beta in Berlin.", "Anna joined Beta as CTO.", "Anna quit Acme.",
+      "Anna was promoted at Beta.", "Anna no longer works at Acme.", "Anna used to work at Acme.", "Anna started at Beta.", "Anna became head of sales at Beta.", "Anna transferred to Beta.",
+      "Anna joined the call and said she joined Beta.",
+      "Anna left Monday.com.", "Anna left Monday.com for Beta.", "Anna left yesterday from Acme to Beta.", "Anna left yesterday from Beta Labs to Beta.", "Anna left Monday for Beta GmbH.", "Anna left Monday for a job at Beta.", "Анна ушла вчера из Beta Labs в Beta.", "Anna verließ am Montag Acme und arbeitet bei Beta.", "Иван ушёл вчера из Акме в Beta.",
+      "Anna verließ Acme am Montag.", "Anna hat ihren Arbeitsvertrag gekündigt.", "Anna wechselte zur Beta Bank.", "Anna wurde zur Leiterin ernannt.", "Anna ist jetzt bei Beta.", "Anna übernahm die Leitung.",
+      "Анна ушла из Акме.", "Анна перешла в Бета.", "Анна покинула Акме.", "Анна стала работать в Бета.", "Анна сменила работу.", "Анну назначили директором Бета.", "Анна присоединилась к Бета.",
+    ]],
+  ];
+
+  it("a change word in another meaning ends nothing, in English, German and Russian", () => {
+    for (const [dimension, value, facts] of OTHER_MEANINGS) {
+      expect(facts.filter(f => endsSlot(dimension, value, f, CHANGE_CUE))).toEqual([]);
+      expect(facts.filter(f => endsSlot(dimension, value, f, TYPED_CHANGE_CUE))).toEqual([]);
+    }
+  });
+
+  it("the same words still end a value when they state the change", () => {
+    for (const [dimension, value, facts] of REAL_CHANGES) {
+      expect(facts.filter(f => !endsSlot(dimension, value, f, CHANGE_CUE))).toEqual([]);
+      expect(facts.filter(f => !endsSlot(dimension, value, f, TYPED_CHANGE_CUE))).toEqual([]);
+    }
+  });
+
+  it("reads hostile text in time", () => {
+    const started = performance.now();
+    for (const unit of ["left Monday for ", "joined a ", "sich auf a ", "теперь а ", "ist jetzt a ", "x".repeat(29) + " ", "Встреча ", "left\u00A0\t"]) endsSlot("employer", "Beta", `left ${unit.repeat(4000)}`, CHANGE_CUE);
+    expect(performance.now() - started).toBeLessThan(2_000);
   });
 
   it("a restatement continues the stint and every row of it ends together", () => {

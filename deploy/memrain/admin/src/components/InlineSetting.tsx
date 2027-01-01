@@ -41,7 +41,7 @@ export function useInlineSettings(): InlineSettings {
       setMessage(null);
       const out = await saveSetting(s, value);
       setBusy(false);
-      setMessage(out.ok ? { ok: true, text: said } : { ok: false, text: out.text });
+      setMessage(!out.ok ? { ok: false, text: out.text } : out.warning ? { ok: false, text: out.warning } : { ok: true, text: said });
       if (out.ok) setSaves((n) => n + 1);
       // After a refusal too: a conflict is fixed by the fresh revision.
       reload();

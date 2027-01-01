@@ -71,7 +71,7 @@ describe("selecting a quiet tick's phases", () => {
 
   it("drops a synthesis phase that already ran tonight and keeps the rest", () => {
     const ran = new Set(["reflections", "lint"]);
-    const phases = selectTickPhases({ inQuiet: true, synthEnabled: true, skipPhases: none, ranTonight: ran });
+    const phases = selectTickPhases({ inQuiet: true, synthPhases: SYNTHESIS_PHASES, skipPhases: none, ranTonight: ran });
     expect(phases).not.toContain("reflections");
     expect(phases).toContain("patterns");
     // The free maintenance phases are not held to once a day.

@@ -55,11 +55,12 @@ describe("outputRedaction policy", () => {
 
   it("no mutating tool is tagged unless its response echoes stored text", () => {
     // page_edit quotes stored lines; timeline retries return the original row;
-    // loops_update returns the closed loop's summary; think quotes gathered pages.
+    // loops_update returns the closed loop's summary; think quotes gathered pages;
+    // page_kinds_change names the pages that move.
     const tagged = OPERATIONS.filter((op) => !operationAnnotations(op).readOnlyHint && op.outputRedaction).map(
       (op) => op.name,
     );
-    expect(tagged).toEqual(["page_edit", "add_timeline_event", "loops_update", "learned", "takes_add", "takes_update", "takes_resolve", "think"]);
+    expect(tagged).toEqual(["page_edit", "add_timeline_event", "loops_update", "learned", "takes_add", "takes_update", "takes_supersede", "takes_resolve", "think", "page_kinds_change"]);
   });
 });
 

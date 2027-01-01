@@ -33,7 +33,7 @@ const audited = {
   "core/generation.ts": { pages: 1, reason: "Derived generation counter only" },
   "core/last-retrieved.ts": { pages: 1, reason: "Retrieval metadata only" },
   "core/links.ts": { pages: 2, reason: "Inbound link count only" },
-  "core/ontology-facts.ts": { entity_facts: 7, reason: "Validated dimensional writes and supersession; a less trusted value is stored quarantined beside the current one, and a more trusted writer's same value replaces that waiting row" },
+  "core/ontology-facts.ts": { entity_facts: 9, reason: "Validated dimensional writes and supersession; a newer value ends every older open one it is trusted to end, a value that is over is stored with its end, an older-dated one waits quarantined; a less trusted value is stored quarantined beside the current one, and a more trusted writer's same value replaces that waiting row" },
   "core/page-facts.ts": { entity_facts: 3, reason: "Marks a deleted page's fence facts, lifts the marks on restore and deletes the marked rows at the purge, each inside the page change's own transaction and locks" },
   "core/page-retype.ts": { pages: 1, reason: "Explicit type change" },
   "core/page-version-prune.ts": { page_versions: 2, reason: "Owner-run prune of the versions an approved preview named, after a verified export; restore re-inserts them exactly from that export" },

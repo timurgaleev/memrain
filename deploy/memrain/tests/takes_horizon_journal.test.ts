@@ -32,7 +32,7 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
   it("counts active unresolved deadlines after the normal source filter without rewriting text", async () => {
     const before = await db.storage.engine().query("SELECT take_key, until_date, resolved_quality FROM synth_takes ORDER BY take_key");
     const card = await getTakesScorecard(db.storage.engine(), { sourceIds: ["horizon-a"] });
-    expect(card.total_takes).toBe(9);
+    expect(card.total_takes).toBe(8); // the retired one does not count
     expect(card.journal).toEqual({ active: 8, resolved: 1, unresolved: 7, overdue: 2, upcoming: 1, undated: 1, unparseable_horizon: 3 });
     expect((await getTakesScorecard(db.storage.engine(), { sourceIds: ["horizon-b"] })).journal.overdue).toBe(1);
     expect((await getTakesScorecard(db.storage.engine(), { sourceIds: [] })).journal.active).toBe(0);

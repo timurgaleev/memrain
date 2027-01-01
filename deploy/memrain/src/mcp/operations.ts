@@ -311,94 +311,85 @@ export const MAX_REQUEST_ID_LEN = 128;
 const expectedVersionParam = int({
   minimum: 0,
   description:
-    "page_get version or page_versions version_n; 0 requires absence (deleted pages keep versions: use current_version from a failed 0). Mismatch writes nothing, returns current_version. Omit: unconditional, subject to precondition policy.",
+    "`version` from page_get; 0: the page must not exist yet. If it changed meanwhile nothing is written.",
 });
 const forceParam = bool({
   description:
-    "Deliberate unconditional overwrite; not with expected_version.",
+    "Overwrite whatever is there.",
 });
 const refuseLoweringParam = bool({
-  description: "Refuse with trust_lowering_refused, writing nothing, if this write would lower the page's trust tier.",
+  description: "Refuse if this would lower the page's trust.",
 });
 const requestIdParam = str({
   description:
-    `Optional retry id (1-${MAX_REQUEST_ID_LEN} chars), retained 7 days. Same id+args replays the first result (replayed:true) without writing; changed args refused.`,
+    "Your id for this call; a retry with the same id does not write twice.",
 });
 
 export const OPERATIONS: readonly Operation[] = [
   {
     name: "search_exact",
     outputRedaction: "retrieval",
-    description: "Find literal substrings in live page bodies and compiled truth, without ranking or embeddings. Returns slug, title, source_id and one snippet per matching page. complete:true means every match was returned; false means limit or a 2-second timeout. scanned counts eligible pages examined (null on timeout). Scoped to your sources; excludes hidden pages. Internal-only.",
+    description: "Find pages that contain an exact phrase: a name, number, code or quote that search by meaning may miss. One snippet per page. complete:false means the limit or a 2-second timeout was reached.",
     params: {
-      phrase: str({ ...req, description: "Literal phrase, 1 to 500 characters. %, _ and backslash have no special meaning." }),
+      phrase: str({ ...req, description: "1 to 500 characters, taken literally." }),
       case_sensitive: bool(),
       slug_prefix: str(),
       type: str(),
-      limit: int({ minimum: 1, maximum: 200, description: "Maximum matching pages; default 100." }),
+      limit: int({ minimum: 1, maximum: 200, description: "Most pages returned (default 100)." }),
     },
   },
   {
     name: "search",
     outputRedaction: "retrieval",
     description:
-      "Ranked vector+keyword chunks, paths and titles. Language/symbol/date/type/slug-prefix filters precede limits and bypass cache. Broad concept/set questions can use query expand:true (paid, default-off); search has no expand. Hits are not exhaustive. meta exposes vectorEnabled/degraded; intent/mode/cache/counts are operator-only. missing_from_results lists query words no hit holds (operator: missing_term_pages counts pages holding each); filter_hint suggests since/until. source_url links a hit to its original where you may have it. Empty results include a recovery hint.",
+      "Find pages by meaning and words. Use it first for a question about the user's people, projects, mail or past work. Each hit has the passages that match ([…] marks text left out) and its date. Hits are not exhaustive: raise k or use offset for a whole set. If `more` is there, call again with more.next.arguments. missing_from_results: query words no hit holds. source_url opens the original.",
     argAliases: { query: "q", limit: "k" },
     params: {
-      source_ids: arr({ items: { type: "string" }, description: "≤100 exact source IDs within your grant (omitted: whole grant). [] reads nothing; a forbidden ID refuses." }),
-      types: arr({ items: { type: "string" }, description: "≤20 lower-case page types; matches live pages and their mirrors/file twins, never non-page documents. Empty: no filter." }),
-      kind: str({ enum: [...PAGE_KINDS], description: "meeting: every meeting, whatever recorded it (VoiceNotes, Teams, Fireflies, by hand); other: the rest." }),
-      slug_prefix: str({ description: "Literal canonical slug prefix (e.g. projects/x/), no wildcards; applied before limits." }),
-      q: str({ ...req, description: "Natural-language query. -word or -\"a phrase\" drops rows whose title or text holds it." }),
-      k: int({ minimum: 1, maximum: 100, description: "Number of hits to return. Default 20." }),
-      min_trust: str({ enum: [...TRUST_TIERS], description: "Lowest tier kept: owner>member>agent>external. Hits report trust_tier." }),
+      source_ids: arr({ items: { type: "string" }, description: "Exact source ids, at most 100. Omit: all you may read; [] reads nothing." }),
+      types: arr({ items: { type: "string" }, description: "Page types, lower case, at most 20." }),
+      kind: str({ enum: [...PAGE_KINDS], description: "meeting: every meeting, whatever recorded it; other: the rest." }),
+      slug_prefix: str({ description: "Pages under this address, e.g. projects/x/." }),
+      q: str({ ...req, description: "The question in plain words. -word or -\"a phrase\" drops hits with it." }),
+      k: int({ minimum: 1, maximum: 100, description: "Hits to return (default 20)." }),
+      min_trust: str({ enum: [...TRUST_TIERS], description: "Lowest writer kept: owner > member > agent > external." }),
       token_budget: int({
         minimum: 1,
         maximum: 200000,
-        description:
-          "Cap returned title + content (~chars/4 tokens), including trust frames. Keep whole hits in rank order; stop before the first that overflows. Omitted: mode default.",
+        description: "Most text to return, in tokens; whole hits only.",
       }),
       lang: str({
         maxLength: MAX_LANG_CHARS,
-        description:
-          "Code chunks of this language only (e.g. 'typescript').",
+        description: "Code in this language, e.g. typescript.",
       }),
       symbol_kind: str({
-        description:
-          "Chunks of this symbol kind (e.g. 'function', 'class').",
+        description: "Code symbols of this kind, e.g. function.",
       }),
       since: str({
-        description:
-          "Keep hits whose content date (effective, else updated) is >= this: ISO-8601 date/datetime or a duration back from now (7d/2w/6m/1y).",
+        description: "Dated on or after: ISO date, or 7d/2w/6m/1y back.",
       }),
       until: str({
-        description:
-          "Upper bound on the content date: ISO date/time (YYYY-MM-DD includes the whole day), or duration back from now: 7d/2w/6m/1y.",
+        description: "Dated on or before; same forms.",
       }),
       near_symbol: str({
-        description:
-          "Anchor retrieval at this qualified symbol (e.g. 'BrainEngine::searchKeyword'); its chunks join the candidates and seed the code-graph walk. Code corpora only.",
+        description: "Code: start near this qualified symbol.",
       }),
       walk_depth: int({
         minimum: 0,
         maximum: 2,
-        description:
-          "Code-graph walk depth (default 0 = off); score decays per hop. Code corpora only; bypasses the query cache.",
+        description: "Code: steps along the call graph (default 0).",
       }),
       explain: bool({
-        description:
-          "Stamp each hit with per-signal ranking attribution (base, boosts, rerank delta). Bypasses the query cache.",
+        description: "Show why each hit ranks where it does.",
       }),
       offset: int({
         minimum: 0,
         maximum: 1000,
-        description:
-          "Skip the first N ranked hits (pagination), after ranking.",
+        description: "Skip the first N hits.",
       }),
+      cursor: str({ description: "From `more.next`: the hits that did not fit." }),
       mode: str({
         enum: ["conservative", "balanced", "tokenmax"],
-        description:
-          "Per-call search mode bundle. Operator only; a tenant token's mode is silently ignored.",
+        description: "Owner only; ignored for others.",
       }),
     },
   },
@@ -417,9 +408,9 @@ export const OPERATIONS: readonly Operation[] = [
     name: "backlinks",
     outputRedaction: "retrieval",
     description:
-      "Find what links to a target. Default type `wikilink`: `name` (a page name or slug, any script) is resolved to its canonical page slug, redirects and declared aliases included, and the pages linking to it are returned (`sourcePath` is the page's `page://` path, `surfaceForm` the target slug). Type `tag` / `date`: documents whose chunks mention that tag or date.",
+      "Pages that link to a page (type wikilink, the default), or documents that mention a tag or a date.",
     params: {
-      name: str(req),
+      name: str({ ...req, description: "Page name or slug, tag, or date." }),
       type: str({ enum: ["wikilink", "tag", "date"] }),
       limit: int({ minimum: 1, maximum: 1000 }),
     },
@@ -427,19 +418,19 @@ export const OPERATIONS: readonly Operation[] = [
   {
     name: "stats",
     description:
-      "Counts of indexed documents / chunks / embeddings. Cheap; no Bedrock calls.",
+      "How much is indexed: documents, pieces of text, embeddings.",
     params: {},
   },
   {
     name: "source_health",
     description:
-      "Source-scoped document/chunk counts, embeddable coverage (excluding code), and staleness lag. Only local/unscoped callers see the NULL-source (unclassified) bucket and whole-brain health roll-up. Read-only, cheap, no Bedrock.",
+      "How much of each source is indexed and how far it is behind. Only the owner sees text that belongs to no source, and the total for the whole brain.",
     params: {},
   },
   {
     name: "log_friction",
     description:
-      "Record a friction event: retrieval missed, an answer felt wrong, a tool errored, OR a recall was unexpectedly good (`delight`). From a skill, include extra.skill = '<skill-slug>' so `memrain friction propose-fix` groups it with that skill. Set severity on negative kinds for triage.",
+      "Report a problem with the memory: a search miss, a wrong answer, a tool error. Use delight for a surprisingly good result.",
     // Appends a friction_events row that has no source axis, so a read-scoped
     // token must not reach it — the op is a mutation and is tagged as one.
     scope: "write",
@@ -460,8 +451,8 @@ export const OPERATIONS: readonly Operation[] = [
       query: str(),
       reason: str(),
       sourcePath: str(),
-      severity: str({ enum: ["confused", "error", "blocker", "nit"] }),
-      extra: obj(),
+      severity: str({ enum: ["confused", "error", "blocker", "nit"], description: "For problems." }),
+      extra: obj({ description: "From a skill, pass {skill: \"<slug>\"}." }),
     },
   },
   {
@@ -469,40 +460,33 @@ export const OPERATIONS: readonly Operation[] = [
     callShape: "{slug, markdown_body, expected_version?}",
     scope: "write",
     description:
-      "Create/replace a DB-canonical page; identical content is a no-op, changes append history. Prefer page_edit for partial changes. Mirrors normally return search_indexed; queued ones return search_pending + search_job_id; wait_for_index waits. MEMRAIN_REQUIRE_WRITE_PRECONDITION makes missing expected_version/force warn or refuse with precondition_required + current_version. Public writes need MEMRAIN_PUBLIC_WRITE=1.",
+      "Save a whole page: create it, or replace its full body. Use it for a text worth keeping: notes, a decision, a summary. For one claim use add_fact; for a small change page_edit; to add at the end page_append. Saving the same content again changes nothing. search_pending: search finds it in a few seconds.",
     params: {
-      reason: str({ description: "Optional one-line reason, ≤500 code points, trimmed and secret-scanned; stored only with a new version." }),
+      reason: str({ description: "Why, in one line (at most 500 characters)." }),
       slug: str({
         ...req,
-        description:
-          "kebab-case identifier with optional `/` namespaces (e.g. people/alice, journal/2026/05/2026-05-18). New slugs cannot have repeated or trailing hyphens in any segment; existing slugs remain writable.",
+        description: "Address in kebab-case, e.g. people/alice or projects/x/plan.",
       }),
       type: str({
-        description:
-          "Optional: concept/person/company/meeting/idea/journal/note/email/event/decision/task/source. Inferred from slug prefix (people/→person), else note. Other types require allowAdHocType:true.",
+        description: "concept, person, company, meeting, idea, journal, note, email, event, decision, task, source or one from page_kinds. Omit: taken from the slug. Others need allowAdHocType.",
       }),
       title: str(),
       compiled_truth: obj({
-        description:
-          "Editable jsonb header (tags, related slugs, tier, enriched_at, …).",
+        description: "Page fields as an object: tags, email, status, …",
       }),
-      markdown_body: str(),
+      markdown_body: str({ description: "The whole body. Omit: the body stays." }),
       written_by: str({
-        description:
-          "Optional caller id for the audit trail (skill slug, recipe, …).",
+        description: "Typed by you or a skill: who wrote it, for the history.",
       }),
       allowAdHocType: bool(),
       allow_empty_body: bool({
-        description:
-          "Clear the page's body on purpose. Without it an empty markdown_body over a page that has one is refused; an OMITTED markdown_body keeps the current body.",
+        description: "Needed to clear a body on purpose.",
       }),
       allow_shrink: bool({
-        description:
-          "Needed to replace a page over 256 KiB with any shorter body, one over 128 KiB with a piece of itself, or, under the write-precondition policy, one over 32 KiB with less than half. For a partial change use page_edit or page_append.",
+        description: "Needed to replace a very large page with a much shorter text.",
       }),
       wait_for_index: bool({
-        description:
-          "Index before returning even when mirrors are queued, so the page is searchable on return. Slower.",
+        description: "Wait until search can find it. Slower.",
       }),
       expected_version: expectedVersionParam,
       force: forceParam,
@@ -511,18 +495,32 @@ export const OPERATIONS: readonly Operation[] = [
     },
   },
   {
+    name: "page_put_many",
+    callShape: "{pages: [{slug, markdown_body, expected_version?}]}",
+    scope: "write",
+    description:
+      "Save up to 50 whole pages in one call, each as page_put would. The answer says for every page whether it was saved, or why not; a refused page does not stop the others.",
+    params: {
+      pages: arr({
+        ...req,
+        items: { type: "object", properties: { slug: { type: "string" }, title: { type: "string" }, markdown_body: { type: "string" }, expected_version: { type: "integer" } }, required: ["slug"] },
+        description: "Each as page_put takes it, all its fields allowed.",
+      }),
+      request_id: str({ description: "Your id for this call; sent again with the same id, a saved page is not written twice." }),
+    },
+  },
+  {
     name: "page_append",
     scope: "write",
     description:
-      "Append to an existing page body and add a version; use page_put to create. Search readiness returns search_indexed, or search_pending + search_job_id for queued mirrors (normally seconds). wait_for_index:true waits for search readiness. Public writes require MEMRAIN_PUBLIC_WRITE=1.",
+      "Add text to the end of an existing page. page_put creates a page.",
     argAliases: { markdown: "content" },
     params: {
       slug: str(req),
       content: str(req),
       written_by: str(),
       wait_for_index: bool({
-        description:
-          "Index before returning even when mirrors are queued, so the page is searchable on return. Slower.",
+        description: "Wait until search can find it. Slower.",
       }),
       refuse_lowering: refuseLoweringParam,
       request_id: requestIdParam,
@@ -535,38 +533,35 @@ export const OPERATIONS: readonly Operation[] = [
     // The diff quotes the stored lines around the edit.
     outputRedaction: "retrieval",
     description:
-      "Atomically apply 1..50 ordered exact-text or heading-section body replacements, keeping title/frontmatter. Copy unique old_text from page_get; misses/duplicates give edit_no_match/edit_ambiguous_match. Facts/takes fences are protected (edit_protected_span). Requires expected_version; a conflict returns current_version. Returns version and a diff capped at 8 KB (diff_truncated). Indexing as page_put; wait_for_index waits. Public writes need MEMRAIN_PUBLIC_WRITE=1.",
+      "Change parts of an existing page: replace exact text, or the section under a heading. All edits apply or none. Copy old_text from page_get. Fact and take tables are protected. Returns the new version and a diff.",
     params: {
-      reason: str({ description: "Optional one-line reason, ≤500 code points, trimmed and secret-scanned; stored only with a new version." }),
-      slug: str({ ...req, description: "The page to edit; it must exist." }),
+      reason: str({ description: "Why, in one line (at most 500 characters)." }),
+      slug: str({ ...req }),
       expected_version: int({
         ...req,
         minimum: 1,
-        description:
-          "The page's current version (`version` from page_get). On a mismatch nothing is written and the error names the current version.",
+        description: "`version` from page_get.",
       }),
       edits: arr({
         ...req,
         items: {
           type: "object",
           properties: {
-            old_text: { type: "string", minLength: 1, description: "Exact text to replace; must occur exactly once." },
-            heading: { type: "string", minLength: 1, description: "Instead of old_text: replace this section's body (to the next same-or-higher heading)." },
-            expect_matches: { type: "integer", minimum: 1, maximum: 50, description: "With heading: sections it must match (default 1)." },
-            new_text: { type: "string", description: "Replacement text; empty deletes old_text." },
+            old_text: { type: "string", minLength: 1, description: "Exact text, found once in the page." },
+            heading: { type: "string", minLength: 1, description: "Or: replace the text under this heading." },
+            expect_matches: { type: "integer", minimum: 1, maximum: 50, description: "Sections the heading matches (default 1)." },
+            new_text: { type: "string", description: "New text; empty deletes." },
           },
           required: ["new_text"],
           additionalProperties: false,
         },
-        description: "1 to 50 replacements, applied in order, all or nothing.",
+        description: "1 to 50 edits, in order.",
       }),
       written_by: str({
-        description:
-          "Optional caller id for the audit trail (skill slug, recipe, …).",
+        description: "Typed by you or a skill: who wrote it, for the history.",
       }),
       wait_for_index: bool({
-        description:
-          "Index before returning even when mirrors are queued, so the change is searchable on return. Slower.",
+        description: "Wait until search can find it. Slower.",
       }),
       refuse_lowering: refuseLoweringParam,
       request_id: requestIdParam,
@@ -576,7 +571,7 @@ export const OPERATIONS: readonly Operation[] = [
     name: "page_rename",
     scope: "write",
     description:
-      "Rename a page, carrying its history, facts, links and timeline and redirecting the old slug. Requires expected_version from page_get. Refuses imported pages; rename them upstream. Old search mirrors are removed immediately; the next cycle indexes the new slug. Both slugs must be within your write grant. Static public bearer: forbidden.",
+      "Move a page to a new address. History, facts and links move with it and the old address redirects. Imported pages are renamed where they come from.",
     params: {
       from: str(req),
       to: str(req),
@@ -587,9 +582,9 @@ export const OPERATIONS: readonly Operation[] = [
     name: "page_delete",
     scope: "write",
     description:
-      "Idempotent soft-delete: sets deleted_at, retains page and version history. Requires source-scoped write or internal token; static public bearer forbidden.",
+      "Delete a page. page_restore brings it back.",
     params: {
-      reason: str({ description: "Optional one-line reason, ≤500 code points, trimmed and secret-scanned; stored only with a new version." }),
+      reason: str({ description: "Why, in one line (at most 500 characters)." }),
       slug: str(req),
       written_by: str(),
       expected_version: expectedVersionParam,
@@ -600,7 +595,7 @@ export const OPERATIONS: readonly Operation[] = [
     name: "page_restore",
     scope: "write",
     description:
-      "Undelete a soft-deleted page (clears deleted_at). The inverse of page_delete; no-op if the page is missing or already live. Requires source-scoped write or internal token; static public bearer forbidden.",
+      "Bring back a deleted page.",
     params: {
       slug: str(req),
       written_by: str(),
@@ -610,11 +605,11 @@ export const OPERATIONS: readonly Operation[] = [
     name: "page_revert",
     scope: "write",
     description:
-      "Restore a prior body snapshot as a NEW version, retaining history. version names the target version_n from page_versions. Requires source-scoped write or internal token; static public bearer forbidden. Refused where a folder rule in that source is closed to you.",
+      "Put an older body back as a new version. Facts and events saved since stay (listed in saved_since). Refused where a folder is closed to you.",
     params: {
-      reason: str({ description: "Optional one-line reason, ≤500 code points, trimmed and secret-scanned; stored only with a new version." }),
+      reason: str({ description: "Why, in one line (at most 500 characters)." }),
       slug: str(req),
-      version: int({ ...req, minimum: 1 }),
+      version: int({ ...req, minimum: 1, description: "version_n from page_versions." }),
       written_by: str(),
       expected_version: expectedVersionParam,
       force: forceParam,
@@ -624,91 +619,98 @@ export const OPERATIONS: readonly Operation[] = [
     name: "page_get",
     outputRedaction: "retrieval",
     description:
-      "Read a page or error on absence. fuzzy:true resolves a unique fuzzy miss; multiple candidates return ambiguous_slug + candidates. include_deleted:true exposes soft-deleted pages with deleted_at for restoration. Pass returned version as expected_version on later writes to guard races. source_url links to the original (mail, event, chat, file, pull request) where you may have it.",
+      "Read one page in full, or a part of it. Use it after search, before you quote or change a page. Keep `version`: writes ask for it as expected_version. source_url opens the original.",
     params: {
-      slug: str(req),
-      source_id: str({ description: "Owning source from a search result; narrows the caller's read grant, never expands it." }),
-      version: int({ minimum: 1, maximum: 2147483647, description: "Read stored body/truth/hash plus written_at; version differs from current_version. Identity/title stay current. Missing snapshot: version_not_found. Only for the owner, or a page in a source you hold or write with no folder closed to you." }),
-      offset: int({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "UTF-8 byte offset for a body window; use the returned next_offset to continue." }),
-      max_bytes: int({ minimum: 4, maximum: 262144, description: "Body window size in UTF-8 bytes (default 256 KiB). Windows return body_window instead of markdown_body; use page_edit or page_append to change a page." }),
-      lines: str({ description: 'Body lines "N-M" (1-based, "N-" to the end); returns numbered body_lines and total_lines instead of the body.' }),
-      grep: str({ description: 'Only body lines containing this text (case-insensitive substring, not a regex; "a|b" matches either), numbered, with total_matches.' }),
-      context: int({ minimum: 0, maximum: 5, description: "Lines either side of each grep match (default 0)." }),
-      section: str({ description: "Only the sections under this heading (to the next same-or-higher heading)." }),
-      known_as_of: str({ description: "ISO time: the page as stored then (latest version written by that time)." }),
-      fuzzy: bool({ description: "Fuzzy slug resolution on a miss (default false)." }),
-      include_deleted: bool({ description: "Surface soft-deleted pages (default false)." }),
+      slug: str({ description: "One page; or give slugs." }),
+      slugs: arr({ items: { type: "string" }, description: "Several pages, or a folder as projects/x/*, in one answer; `more` reads on." }),
+      source_id: str({ description: "Source from the search hit, when a slug exists in several." }),
+      version: int({ minimum: 1, maximum: 2147483647, description: "Read this older version instead (own pages only)." }),
+      offset: int({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "Byte to start at: next_offset from the last part." }),
+      max_bytes: int({ minimum: 4, maximum: 262144, description: "Size of one part in bytes. Returns body_window." }),
+      lines: str({ description: "Lines \"N-M\" or \"N-\"." }),
+      grep: str({ description: "Only lines with this text; \"a|b\" matches either." }),
+      context: int({ minimum: 0, maximum: 5, description: "Lines around each grep match." }),
+      section: str({ description: "Only the text under this heading." }),
+      known_as_of: str({ description: "ISO time: the page as it was then." }),
+      fuzzy: bool({ description: "Accept a near-miss slug." }),
+      include_deleted: bool({ description: "Also deleted pages." }),
       include_quarantined: bool({
-        description:
-          "Admin-only quarantined body access. Others receive metadata, quarantined and notice:page_quarantined, without body.",
+        description: "Admin only.",
       }),
+    },
+  },
+  {
+    name: "fetch",
+    outputRedaction: "retrieval",
+    description:
+      "For apps that read with a search and fetch pair, such as ChatGPT: the text of one search hit as {id, title, text, url, metadata}. metadata.next_id reads a long page on. Other apps: page_get.",
+    params: {
+      id: str({ ...req, description: "The hit's slug." }),
     },
   },
   {
     name: "page_list",
     outputRedaction: "retrieval",
     description:
-      "List pages; sort defaults to updated_desc (newest first). tag is normalized; since is an ISO timestamp; limit default 50. include_deleted:true adds soft-deleted pages with deleted_at.",
+      "List pages by type, date, tag or folder, newest first. Use it for \"all my…\" and \"latest…\"; use search for a topic. next_cursor continues.",
     argAliases: {
       prefix: "slug_prefix",
     },
     params: {
-      source_ids: arr({ items: { type: "string" }, description: "≤100 exact source IDs within your grant (omitted: whole grant). [] reads nothing; a forbidden ID refuses." }),
+      source_ids: arr({ items: { type: "string" }, description: "Exact source ids, at most 100. Omit: all you may read; [] reads nothing." }),
       type: str(),
-      kind: str({ enum: [...PAGE_KINDS], description: "meeting: every meeting, whatever recorded it, newest meeting first, with held_at and recorded_by; other: the rest." }),
-      group: str({ enum: [...PAGE_GROUPS], description: "Every page of a group, whatever its type; notes: all in no other group. Meetings: use kind." }),
-      recorded_by: str({ enum: [...MEETING_RECORDERS], description: "Only meetings this service recorded; hand: written by a person." }),
-      since: str(),
-      tag: str({ description: "Filter to pages carrying this tag." }),
+      kind: str({ enum: [...PAGE_KINDS], description: "meeting: every meeting, newest first; other: the rest." }),
+      group: str({ enum: [...PAGE_GROUPS], description: "All files, emails, calendar entries, chats or notes." }),
+      recorded_by: str({ enum: [...MEETING_RECORDERS], description: "Meetings this service recorded; hand: written by a person." }),
+      since: str({ description: "ISO time of the last change." }),
+      tag: str(),
       sort: str({ enum: ["updated_desc", "updated_asc", "created_desc", "slug"] }),
-      include_deleted: bool({ description: "Include soft-deleted pages (default false)." }),
-      include_body: bool({ description: "Include markdown_body and compiled_truth (default true). Set false for metadata-only listing." }),
-      slug_prefix: str({ description: "Literal slug prefix, e.g. projects/x/ for a subtree. No wildcards or relative paths." }),
-      cursor: str({ description: "Opaque next_cursor from a previous page with the same filters, sort and source access. Limit and include_body may change. complete:true means no more rows at read time." }),
+      include_deleted: bool({ description: "Also deleted pages." }),
+      include_body: bool({ description: "Default true; false is much shorter." }),
+      slug_prefix: str({ description: "Pages under this address, e.g. projects/x/." }),
+      name: str({ description: "Part of the title or address, or a pattern: people/*berg." }),
+      where: obj({ description: "By page fields: {status: \"active\"}; a list matches any." }),
+      cursor: str({ description: "next_cursor, with the same filters." }),
       // Clamp: list_pages caps at 100 (default 50) — a 1000-row
       // window is a needless enumeration amplifier for scoped tokens.
-      limit: int({ minimum: 1, maximum: 100 }),
+      limit: int({ minimum: 1, maximum: 100, description: "Default 50." }),
     },
   },
   {
     name: "page_versions",
     outputRedaction: "retrieval",
     description:
-      "Version history, newest first. Metadata by default; include_body:true adds body/truth snapshots, for the owner or a page in a source you hold or write with no folder closed to you. Operator/admin callers also receive written_by_principal (null for legacy/internal versions).",
+      "History of a page, newest first.",
     params: {
       slug: str(req),
       limit: int({ minimum: 1, maximum: 200 }),
-      include_body: bool({ description: "Include body_snapshot and compiled_truth_snapshot (default false). Quarantine and public redaction still apply." }),
+      include_body: bool({ description: "With the text of each version (own pages only)." }),
     },
   },
   {
     name: "link",
     scope: "write",
     description:
-      "Assert a typed source→target link; repeating (source,target,type) updates confidence/chunk_id. Confidence defaults 1. works_at/located_at hold one value at a time: a new dated value closes the open one; an overlap, or no valid_from once dated, is refused (link_interval_conflict). Public writes require MEMRAIN_PUBLIC_WRITE=1.",
+      "Connect two pages with a typed link, e.g. a person works_at a company. Saving it again updates it. works_at and located_at hold one value at a time: give valid_from, and the old one ends.",
     params: {
-      valid_from: str({ description: "Optional inclusive start YYYY-MM-DD. Omission preserves the stored bound; an existing bound cannot change." }),
-      valid_until: str({ description: "Optional exclusive end YYYY-MM-DD. Must follow valid_from; an existing bound cannot change." }),
+      valid_from: str({ description: "First day, YYYY-MM-DD." }),
+      valid_until: str({ description: "Day after the last, YYYY-MM-DD." }),
       source_slug: str({
         ...req,
-        description:
-          "The source page slug. Must reference an existing page (FK constraint).",
+        description: "An existing page.",
       }),
       target_slug: str({
         ...req,
-        description:
-          "The target slug (soft reference; the page may or may not yet exist). Loose names like `Alice Smith` are normalised to `alice-smith`.",
+        description: "The other page; it need not exist yet.",
       }),
       type: str({
         ...req,
-        description:
-          "One of: wikilink, mentions, works_at, attended, founded, advises, invested_in, knows, met, located_at, related_to, supersedes, contradicts. Pass allowAdHocType=true to accept other types.",
+        description: "wikilink, mentions, works_at, attended, founded, advises, invested_in, knows, met, located_at, related_to, supersedes or contradicts. Others need allowAdHocType.",
       }),
       confidence: num({
         minimum: 0,
         maximum: 1,
-        description:
-          "Default 1.0 for agent-asserted edges. Use <1.0 only for deterministic-extractor outputs whose surface form was ambiguous.",
+        description: "Default 1.",
       }),
       source_chunk_id: str(),
       allowAdHocType: bool(),
@@ -718,7 +720,7 @@ export const OPERATIONS: readonly Operation[] = [
     name: "unlink",
     scope: "write",
     description:
-      "Remove a manually created typed link. Returns removed and derived_from_text for edges still supplied by markdown/frontmatter/mentions; edit the source page with page_edit to remove those. Idempotent. Requires source-scoped write or internal token; static public bearer forbidden.",
+      "Remove a typed link. A link that comes from the page's text stays (derived_from_text): change the text.",
     params: {
       source_slug: str(req),
       target_slug: str(req),
@@ -776,40 +778,36 @@ export const OPERATIONS: readonly Operation[] = [
     callShape: "{entity_slug, fact} or {entity_slug, items:[{fact}]}",
     scope: "write",
     description:
-      "Record an entity claim; corrections create new facts. An identical entity/source/writer claim refreshes (inserted:false). A withdrawn claim stays withdrawn across case/whitespace (withdrawn:true,id:null). private (default) is operator-only; tenants use world to recall writes. Provenance: source_slug/source_chunk_id/written_by, else caller; public cannot set written_by. replaces supersedes a live fact. Batch ≤20 items inherits top-level defaults; all validate first. Returns saved/failed/outcomes; all-failed is a tool error, mixed is status:partial. Public: no items/replaces; writes need MEMRAIN_PUBLIC_WRITE=1.",
+      "Save one claim about a person, company or project, in one sentence: a preference, date, role, promise. Use it when the user says \"remember that…\". To correct a fact pass replaces. items saves up to 20 at once. The same claim again is not doubled; withdrawn:true means it was removed before and stays out.",
     argAliases: { facts: "items", memories: "items", text: "fact", content: "fact", claim: "fact", entity: "entity_slug", subject: "entity_slug" },
     params: {
-      valid_from: str({ description: "Date the claim became true (YYYY-MM-DD or ISO timestamp, stored as its UTC date)." }),
+      valid_from: str({ description: "Since when it is true (YYYY-MM-DD)." }),
       kind: str({ enum: ["event", "preference", "commitment", "belief", "fact"] }),
       notability: str({ enum: ["high", "medium", "low"] }),
-      claim_metric: str({ description: "Metric name; normalized to lower-case snake_case." }),
-      claim_value: num({ description: "Finite numeric value; put the unit in claim_unit." }),
+      claim_metric: str({ description: "For a number: its name, e.g. revenue." }),
+      claim_value: num({ description: "The number; unit in claim_unit." }),
       claim_unit: str(),
       claim_period: str(),
       entity_slug: str({
-        description:
-          "Entity (e.g. people/alice); required unless every batch item names one. A bare name resolves uniquely within your write source (entity_resolved_from), else stays unchanged with entity_unresolved and ≤5 candidates. Qualified slugs need not exist.",
+        description: "Whom it is about, e.g. people/alice, or a name. Needed unless each item has one.",
       }),
-      fact: str({ description: "Short claim, one sentence. Required unless `items` is given." }),
+      fact: str({ description: "One short sentence." }),
       confidence: num({ minimum: 0, maximum: 1 }),
-      source_slug: str({ description: "Page the fact was extracted from." }),
+      source_slug: str({ description: "Page it comes from." }),
       source_chunk_id: str(),
       written_by: str(),
       visibility: str({
         enum: ["private", "world"],
-        description:
-          "Who may read it back: private (default) is operator-only; world also tenant-scoped and public callers. Public ingress always writes private.",
+        description: "private (default): only the owner of this memory can read it back; world: everyone with access here. Not the owner? Use world.",
       }),
       request_id: requestIdParam,
-      facet: str({ description: "Save a profile fact about yourself: size.<item>, brand, diet, allergy, style, constraint, schedule, household, instruction or other. Sets claim_metric; entity_slug defaults to your profile." }),
+      facet: str({ description: "A fact about the user: size.<item>, brand, diet, allergy, style, constraint, schedule, household, instruction or other." }),
       replaces: int({
         minimum: 1,
-        description:
-          "Id of a live fact in your own source that this fact replaces. Not combinable with `items` (put it on the item instead).",
+        description: "Id of the fact this one corrects.",
       }),
       items: arr({
-        description:
-          "Batch 1..20 {fact,entity_slug?,confidence?,visibility?,replaces?}, instead of fact. Items override top-level valid_from/kind/notability/claim_metric/value/unit/period defaults.",
+        description: "1 to 20 {fact, entity_slug?, confidence?, visibility?, replaces?}; other fields are shared.",
       }),
     },
   },
@@ -819,18 +817,16 @@ export const OPERATIONS: readonly Operation[] = [
     callShape: "{slug, occurred_at, event}",
     scope: "write",
     description:
-      "Append a timeline event to an existing page. Returns the stored row (the original on a duplicate), read-redacted. Correct a mistake with a new event describing the correction; the original remains. Idempotent on (slug, occurred_at, source_chunk_id) when source_chunk_id is given. Refused on public ingress unless MEMRAIN_PUBLIC_WRITE=1.",
+      "Add a dated event to an existing page: a meeting held, a move, a release. Correct a mistake with a new event.",
     argAliases: { date: "occurred_at", summary: "event" },
     params: {
       slug: str({
         ...req,
-        description:
-          "The page the event is attached to. Must reference an existing page (FK CASCADE).",
+        description: "An existing page.",
       }),
       occurred_at: str({
         ...req,
-        description:
-          "When the event happened (ISO-8601). Not when it was recorded.",
+        description: "When it happened (ISO).",
       }),
       event: str(req),
       source_chunk_id: str(),
@@ -841,19 +837,19 @@ export const OPERATIONS: readonly Operation[] = [
     name: "entity_facts",
     outputRedaction: "retrieval",
     description:
-      "Entity facts by confidence (default) or recency; omit entity_slug for cross-entity recall. Filters: since (written_at), source_slug, session, grep, visibility. include_forgotten adds tombstones (internal only). A newer location/employer/role value ends the older one (`slot`).",
+      "List facts, most certain first. Give entity_slug for one person or project; omit it to look across all.",
     params: {
-      entity_slug: str({ description: "Entity to scope to. Omit for a cross-entity recall." }),
-      query: str({ description: "Semantic focus: one Titan embedding of first 512 characters, cosine ≥0.35; also facts_groups without entity_slug. Public ignores it; unavailable embedding returns normal order + hint." }),
-      since: str(),
+      entity_slug: str(),
+      query: str({ description: "Rank by closeness to this text." }),
+      since: str({ description: "Saved on or after (ISO)." }),
       source_slug: str(),
       order: str({ enum: ["confidence", "recency"] }),
-      session: str({ description: "Capture session id." }),
-      grep: str({ description: "Case-insensitive substring of the fact." }),
+      session: str(),
+      grep: str({ description: "Only facts with this text." }),
       visibility: str({ enum: ["private", "world"] }),
-      include_forgotten: bool(),
-      include_ended: bool({ description: "Keep ended slot values, marked." }),
-      known_as_of: str({ description: "ISO time: what the brain knew then." }),
+      include_forgotten: bool({ description: "Also withdrawn facts." }),
+      include_ended: bool({ description: "Also values that have ended." }),
+      known_as_of: str({ description: "ISO time: what was known then." }),
       limit: int({ minimum: 1, maximum: 1000 }),
     },
   },
@@ -861,10 +857,10 @@ export const OPERATIONS: readonly Operation[] = [
     name: "fact_supersessions",
     outputRedaction: "retrieval",
     description:
-      "Supersession audit log: facts retired WITH a replacement pointer (forgotten_at + superseded_by both set), newest retirement first. Each row is the RETIRED fact; superseded_by points at its replacement. limit default 50. Tenant-scoped. Read-only; no LLM.",
+      "Facts that were replaced, newest first, each with the id of its replacement.",
     params: {
-      entity_slug: str({ description: "Confine to one entity's ledger." }),
-      since: str({ description: "ISO lower bound on forgotten_at." }),
+      entity_slug: str(),
+      since: str({ description: "Replaced on or after (ISO)." }),
       limit: int({ minimum: 1, maximum: 1000 }),
     },
   },
@@ -872,11 +868,11 @@ export const OPERATIONS: readonly Operation[] = [
     name: "entity_timeline",
     outputRedaction: "retrieval",
     description:
-      "Chronological event log for a page. Newest-first. Optional `since` / `until` date bounds.",
+      "Dated events on a page, newest first.",
     params: {
       slug: str(req),
-      since: str(),
-      until: str(),
+      since: str({ description: "ISO date." }),
+      until: str({ description: "ISO date." }),
       limit: int({ minimum: 1, maximum: 1000 }),
     },
   },
@@ -884,35 +880,31 @@ export const OPERATIONS: readonly Operation[] = [
     name: "entity_recall",
     outputRedaction: "retrieval",
     description:
-      "One-shot 'what do I know about X?': the entity's page (compiled_truth + body), top-confidence facts and the latest timeline events in one call. The page is null when the entity is only a soft-stub (facts and timeline, page not yet promoted). A fact conflicting with another visible typed claim lists the peer ids in contested_with.",
+      "Everything known about one person, company or project in one call: page, top facts, latest events. Use it for \"what do I know about X?\". page:null: no page yet, or it did not fit (see budget). contested_with lists facts that disagree.",
     argAliases: { entity: "slug" },
     params: {
       slug: str(req),
       query: str({
-        description:
-          "Optional semantic fact focus (e.g. funding history), replacing confidence order; falls back to confidence when embedding is unavailable.",
+        description: "Put facts on this subject first.",
       }),
       fact_limit: int({ minimum: 1, maximum: 200 }),
       timeline_limit: int({ minimum: 1, maximum: 200 }),
       redact_body: bool({
-        description:
-          "Strip markdown_body from the page row. Forced on for the public bearer; default false otherwise.",
+        description: "Leave out the page text.",
       }),
       token_budget: int({
         minimum: 1,
-        description:
-          "Approximate whole-response token cap over serialized visible rows after redaction; unused page/facts/timeline shares are reallocated and the body truncated. budget reports facts_dropped, timeline_dropped, page_truncated, page_dropped; page:null with page_dropped means it did not fit, not absence.",
+        description: "Most text to return, in tokens; budget says what was left out.",
       }),
       include_pending: bool({
-        description:
-          "Add `pending_consolidation_count` (live facts not yet folded into a consolidated take); omitted when false.",
+        description: "Count facts not yet summed up.",
       }),
     },
   },
   {
     name: "jobs_submit",
     description:
-      "Submit a durable job; `kind` must be a registered handler kind. Idempotent when `idempotency_key` is provided (re-submit returns the existing row). Optional `parent_job_id` records a fan-out edge so the parent can detect fan-in via the child-done inbox. WRITE — refused on public ingress.",
+      "Queue a background job; `kind` is one the server knows. The same idempotency_key returns the job already there. parent_job_id ties it to a parent, which is told when it ends.",
     params: {
       kind: str(req),
       payload: obj(),
@@ -927,7 +919,7 @@ export const OPERATIONS: readonly Operation[] = [
   {
     name: "jobs_cancel",
     description:
-      "Cancel a pending or running job; a running one stops at its next lease renewal. By default cascades to all pending descendants. WRITE — refused on public ingress.",
+      "Cancel a waiting or running job, and by default every waiting job under it. A running one stops at its next check-in.",
     params: {
       id: str(req),
       cascade: bool(),
@@ -964,17 +956,19 @@ export const OPERATIONS: readonly Operation[] = [
   {
     name: "daemons_status",
     outputRedaction: "retrieval",
-    description: "Daemons: schedule, pauses, last run, failure streak, next window, scheduler leader. Operator only.",
+    description: "Daemons: schedule, pauses, last run, failure streak, next window, scheduler leader. Owner only.",
     params: {},
   },
   {
     name: "loops_list",
     outputRedaction: "retrieval",
     description:
-      "Open loops in your mail, chats, meetings, calendar, notes and documents: replies owed or awaited, your promises, unanswered invites. No LLM. Summaries are outside text; stale=true: no sync in 24h.",
+      "To-dos found in mail, chats, meetings, calendar and documents: replies owed or awaited, promises, unanswered invites. Use it for \"what do I owe?\" and \"who owes me?\". Summaries quote other people's text. stale:true: not synced for 24 hours.",
     params: {
-      status: str({ enum: ["open", "done", "dropped", "stale", "all"] }),
+      status: str({ enum: ["open", "done", "dropped", "stale", "all"], description: "Default open." }),
       type: str({ enum: LOOP_TYPES }),
+      person: str({ description: "Only with this person: page, name or e-mail." }),
+      id: int({ minimum: 1, description: "One to-do, whatever its status." }),
       limit: int({ minimum: 1, maximum: 200 }),
     },
   },
@@ -983,12 +977,12 @@ export const OPERATIONS: readonly Operation[] = [
     scope: "write",
     outputRedaction: "retrieval",
     description:
-      "Change a loop from loops_list in your write source. done/dropped closes it. reopen puts back a loop the reply judge closed (closed_by not_reply_needed) or the owner closed (owner_not_needed, owner_done), or postponed, and keeps the judge off it until a newer message. later hides an open loop from the digest until the start of day until; keep leaves it on the list. mute_* stops new loops for that sender/thread and closes its open reply-owed loops (closed); unmute_* re-judges those from stored replies: reopened, answered, stayed_muted, unverifiable. dry_run previews. Unknown or closed id: not_found.",
+      "Change a to-do from loops_list: done or dropped closes it, later hides it until a day, reopen brings it back. mute_* stops to-dos from that sender or thread.",
     params: {
       id: int({ ...req, minimum: 1 }),
       action: str({ ...req, enum: ["done", "dropped", "later", "keep", "reopen", "mute_sender", "mute_thread", "unmute_sender", "unmute_thread"] }),
-      until: str({ description: "later: YYYY-MM-DD, at most a year ahead." }),
-      dry_run: bool(),
+      until: str({ description: "With later: YYYY-MM-DD." }),
+      dry_run: bool({ description: "Show, change nothing." }),
     },
   },
   {
@@ -1013,22 +1007,22 @@ export const OPERATIONS: readonly Operation[] = [
     name: "get_chunks",
     outputRedaction: "retrieval",
     description:
-      "Return a page's (or document's) content chunks in order. Pass `slug` (resolved through the page's page://<slug> search mirror) or `source_path` (a raw document). At least one is required. Returns at most limit chunks (default 200), ordered by chunk_index with an id tie-break; truncated:true means more remain. Continue with from_index increased by the number returned.",
+      "The indexed pieces of a page or document, in order. To read a page use page_get. truncated:true: raise from_index by the number returned.",
     params: {
-      slug: str(),
+      slug: str({ description: "Page, or give source_path." }),
       source_path: str(),
-      from_index: int({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "Zero-based position in the ordered, source-filtered result (default 0)." }),
-      limit: int({ minimum: 1, maximum: 200 }),
+      from_index: int({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "First piece to return." }),
+      limit: int({ minimum: 1, maximum: 200, description: "Default 200." }),
     },
   },
   {
     name: "resolve_slugs",
     description:
-      "Resolve names to live slugs: exact slug, then fuzzy title/slug. exact:true matches only slug/title/basename/declared alias/email (compiled_truth.email or identity.email; email needs body access). Reports ambiguity even at limit:1. Hits: slug,title,score,referenced_by_count (distinct visible referring pages in scope).",
+      "Find the page address for a name, e-mail or phone number. Several close matches: ask the user which one.",
     argAliases: { slugs: "query" },
     params: {
       query: str(req),
-      exact: bool(),
+      exact: bool({ description: "Only the exact slug, title, alias, e-mail or phone." }),
       limit: int({ minimum: 1, maximum: 100 }),
     },
   },
@@ -1036,7 +1030,7 @@ export const OPERATIONS: readonly Operation[] = [
     name: "add_tag",
     scope: "write",
     description:
-      "Add a tag to a page (normalized: trim + lowercase). Idempotent. The page must exist. WRITE — refused on public ingress unless the operator sets MEMRAIN_PUBLIC_WRITE=1.",
+      "Add a tag to a page.",
     params: {
       slug: str(req),
       tag: str(req),
@@ -1046,7 +1040,7 @@ export const OPERATIONS: readonly Operation[] = [
     name: "remove_tag",
     scope: "write",
     description:
-      "Remove a tag from a page. Idempotent (removing an absent tag is a no-op). Requires source-scoped write or internal token; static public bearer forbidden.",
+      "Remove a tag from a page.",
     params: {
       slug: str(req),
       tag: str(req),
@@ -1056,7 +1050,7 @@ export const OPERATIONS: readonly Operation[] = [
     name: "get_tags",
     outputRedaction: "retrieval",
     description:
-      "List a page's tags in lexical order. Empty list for an unknown or untagged page.",
+      "List a page's tags.",
     params: { slug: str(req) },
   },
   {
@@ -1074,12 +1068,12 @@ export const OPERATIONS: readonly Operation[] = [
     name: "get_links",
     outputRedaction: "retrieval",
     description:
-      "Edges touching slug, grouped by type and outbound/inbound direction (source/target respectively). Groups sort by type, outbound first; edges newest first. limit caps each direction; default 1000.",
+      "Links to and from a page, by type and direction.",
     params: {
-      status: str({ enum: ["all", "active", "expired", "future"], description: "Manual link validity; default all; end date exclusive." }),
-      as_of: str({ description: "YYYY-MM-DD for a status other than all; default today UTC." }),
+      status: str({ enum: ["all", "active", "expired", "future"], description: "By dates on the link (default all)." }),
+      as_of: str({ description: "With status: YYYY-MM-DD (default today)." }),
       slug: str(req),
-      limit: int({ minimum: 1, maximum: 1000 }),
+      limit: int({ minimum: 1, maximum: 1000, description: "Per direction (default 1000)." }),
     },
   },
   {
@@ -1092,7 +1086,7 @@ export const OPERATIONS: readonly Operation[] = [
     name: "find_orphans",
     outputRedaction: "retrieval",
     description:
-      "Pages with zero inbound links — nothing in the graph references them. The natural enrichment targets (a page nobody links to is new or forgotten). Newest-first; limit default 50. Deterministic, no LLM.",
+      "Pages no other page links to, newest first (default 50): new or forgotten ones worth connecting.",
     params: {
       type: str({ description: "Restrict to a single page type (e.g. person)." }),
       limit: int({ minimum: 1, maximum: 1000 }),
@@ -1104,7 +1098,7 @@ export const OPERATIONS: readonly Operation[] = [
     name: "wanted_pages",
     outputRedaction: "retrieval",
     description:
-      "Unresolved targets linked by live visible pages in your sources, most-referenced first. Returns target_slug,referenced_by,sample_from (≤3 slugs),surface,first_seen. Hidden pages never count. Limit default 50. Deterministic, no LLM.",
+      "Pages that are linked to but do not exist yet, most wanted first (default 50), each with up to 3 pages that name it.",
     params: {
       limit: int({ minimum: 1, maximum: 200 }),
     },
@@ -1113,7 +1107,7 @@ export const OPERATIONS: readonly Operation[] = [
     name: "find_experts",
     outputRedaction: "retrieval",
     description:
-      "With topic: person/company expertise from hybrid search × relationship recency (6-month half-life) × salience. Without topic: graph hubs by distinct live in/out neighbours, excluding unresolved stubs. type overrides topic candidates or filters hubs. Limit default 5; deterministic, no LLM.",
+      "Who knows about a topic: people and companies, by how much you have on them and how recent the contact is. Without topic: the best connected pages.",
     params: {
       topic: str({
         description:
@@ -1131,14 +1125,14 @@ export const OPERATIONS: readonly Operation[] = [
     name: "find_contradictions",
     outputRedaction: "retrieval",
     description:
-      "Read conflicts without an LLM call. Default returns explicit contradicts page edges and cached opt-in probe findings (severity/axis/confidence/resolution_command; empty before probing). slug filters either edge endpoint; limit default 20. mode:typed finds overlapping numeric disagreements; use entity_slug, not slug/severity.",
+      "Statements in this memory that disagree; costs nothing. With entity_slug: all of one person, company or project, newest first, with the facts that say so; read it before you state a disputed fact. Without: pages marked as contradicting each other, and what the last check found. mode typed: numbers that differ for the same time.",
     params: {
-      mode: str({ enum: ["typed"], description: "typed: deterministic overlapping numeric conflicts in the same unit/period/month/source. Omit for asserted/probed findings." }),
-      entity_slug: str({ description: "Exact entity filter for typed mode only." }),
-      slug: str({ description: "Substring filter; matches either side of the pair (case-insensitive)." }),
+      mode: str({ enum: ["typed"], description: "typed: only numbers of the same unit, period and month." }),
+      entity_slug: str({ description: "One person, company or project: everything kept about it that disagrees." }),
+      slug: str({ description: "Pairs with this in either address." }),
       severity: str({
         enum: ["low", "medium", "high"],
-        description: "Filter the probed findings by severity (edges have no severity axis).",
+        description: "Only findings of the last check this serious.",
       }),
       limit: int({ minimum: 1, maximum: 200 }),
     },
@@ -1147,7 +1141,7 @@ export const OPERATIONS: readonly Operation[] = [
     name: "find_trajectory",
     outputRedaction: "retrieval",
     description:
-      "Chronological 'how did this entity change?' log for one slug — the merged, oldest-first view of its entity_facts ledger and its timeline_events. Each fact anchors at its valid_from (else written_at); each event at occurred_at. since/until bound that anchor; limit default 100. Deterministic, no LLM.",
+      "How a person, company or project changed over time: its facts and events in one list, oldest first (default 100).",
     params: {
       entity_slug: str({ ...req, description: "The entity to chart (e.g. companies/acme, people/alice)." }),
       metric: str({
@@ -1168,7 +1162,7 @@ export const OPERATIONS: readonly Operation[] = [
     name: "get_recent_salience",
     outputRedaction: "retrieval",
     description:
-      "Live pages ranked by the deterministic `salience` score (high-emotion tags + graph link-degree, recomputed each cycle) — the 'what matters' read. No LLM, no Bedrock. Surfaces page slugs/titles — hidden from public ingress.",
+      "The pages that matter most now, by strong feelings in them and by how many pages link to them.",
     params: {
       type: str({ description: "Filter to a single page type (exact match), e.g. person." }),
       days: int({ minimum: 1, description: "Only pages updated within the last N days. Omit for all-time." }),
@@ -1185,7 +1179,7 @@ export const OPERATIONS: readonly Operation[] = [
     name: "find_anomalies",
     outputRedaction: "retrieval",
     description:
-      "Live-graph outliers: degree_outlier (degree ≥ mean + sigma·stddev) and stale_salient (high salience, updated_at older than staleDays). Uses structural signals, not retrieval/access counters. No LLM; public forbidden (page slugs/titles).",
+      "Pages that stand out: linked far more than the rest (degree_outlier), or important but not touched for staleDays (stale_salient).",
     params: {
       sigma: num({ minimum: 0, description: "Std-devs above the mean degree to flag a hub (default 2)." }),
       staleDays: int({ minimum: 1, description: "Days an updated_at must lag to count a salient page stale (default 90)." }),
@@ -1197,20 +1191,20 @@ export const OPERATIONS: readonly Operation[] = [
     name: "recall",
     outputRedaction: "retrieval",
     description:
-      "Read ONE known numeric fact id: claim, confidence, source and metadata. Unknown/forgotten ids error. For discovery use entity_facts (entity facts), entity_recall (entity context) or search (corpus); this is neither search nor listing.",
+      "Read one fact by its id, with its source. To look for facts use entity_facts.",
     params: {
-      id: int({ ...req, minimum: 1, description: "Fact id (entity_facts.id)." }),
+      id: int({ ...req, minimum: 1, description: "Fact id." }),
     },
   },
   {
     name: "forget_fact",
     scope: "write",
     description:
-      "Durably withdraw by id within entity/source/visibility, retiring identical live copies (withdrawn_duplicates). Re-add/extraction/import cannot revive it; no undo, audit kept. Repeats no-op; unknown id: found:false. Optional reason. Returns ≤5 similar_active rewordings to confirm separately. Needs owning-source write; static public forbidden.",
+      "Withdraw a wrong or unwanted fact for good: it is not learned again. To correct it, use add_fact with replaces. similar_active lists close rewordings; ask the user about those.",
     params: {
-      id: int({ minimum: 1, description: "Fact id to forget (entity_facts.id); id or fact_id is required." }),
-      fact_id: int({ minimum: 1, description: "Alias of id: the fact_id other tools return." }),
-      reason: str({ description: "Optional audit note stored on the forgotten row." }),
+      id: int({ minimum: 1, description: "Fact id; or give fact_id." }),
+      fact_id: int({ minimum: 1, description: "Same as id." }),
+      reason: str({ description: "Why, for the history." }),
     },
   },
   {
@@ -1218,30 +1212,32 @@ export const OPERATIONS: readonly Operation[] = [
     callShape: "{rule, fact_id?, corrected_fact?, entity?} or {rule_id, decision?}",
     scope: "write",
     description:
-      "Only when the user states a standing rule (rule, their words): saves rules/me/<name> and replaces (corrected_fact) or withdraws fact_id in one call. The brain owner's rule is active at once; anyone else's stays proposed, fact unchanged, until the owner approves (next says so). A fact fix with no rule: add_fact with replaces. {rule_id} reads a rule; the owner passes decision approve/reject/retire. dry_run previews. No LLM.",
+      "Save a standing rule the user states (\"never…\", \"always…\") and, in the same call, replace or withdraw the fact it makes wrong. A fact fix without a rule: add_fact with replaces. The owner's rule works at once; anyone else's waits for the owner (see next).",
     params: {
-      rule: str({ description: "The standing rule in the user's words, at most 300 characters." }),
-      fact_id: int({ minimum: 1, description: "The wrong fact (entity_facts id)." }),
+      rule: str({ description: "The rule in the user's words, at most 300 characters." }),
+      fact_id: int({ minimum: 1, description: "The wrong fact." }),
       corrected_fact: str({ description: "The right fact; omit to withdraw fact_id." }),
-      entity: str({ description: "The page the fact is about; defaults to the fact's own." }),
-      rule_id: str({ description: "rules/me/<name>: read that rule, or decide it." }),
+      entity: str({ description: "Page the fact is about." }),
+      rule_id: str({ description: "rules/me/<name>: read or decide this rule." }),
       decision: str({ enum: ["approve", "reject", "retire"], description: "With rule_id, owner only." }),
-      dry_run: bool({ description: "Preview the rule and the fact change; writes nothing." }),
+      dry_run: bool({ description: "Show, change nothing." }),
     },
   },
   {
     name: "learned",
     outputRedaction: "retrieval",
-    callShape: "{} or {action: keep|undo, ids: [..]}",
+    callShape: "{} or {action: keep|undo, ids: [..], versions: {..}} or {action: keep, all: true}",
     scope: "write",
     description:
-      "Brain owner only: what the background runs learned since `since` (default the last 24 h): facts extractors saved, conflicting claims, proposed takes, pages the enrichment pass filled, possible duplicate people. Each item has a stable id; questions first. keep marks items (a take is accepted); undo goes through the owning path: fact withdrawn, take rejected, page reverted (refused if edited since), newer conflicting fact withdrawn, duplicate pair recorded as different. dry_run previews undo. No LLM.",
+      "Brain owner only: what the background runs learned since `since`: facts saved, conflicting claims, proposed takes, pages filled in or written overnight, promises found, possible duplicate people; questions first. Each has a stable id; new: true until a list showed it. keep marks items; keep with all only on the user's word, and never for a question. undo takes the change back (a page edited since is refused). days counts per day.",
     params: {
-      action: str({ enum: ["list", "keep", "undo"], description: "list (default), keep or undo." }),
+      action: str({ enum: ["list", "keep", "undo", "days"], description: "list (default), keep, undo, or days (counts per day, default 30 days)." }),
       ids: arr({ items: { type: "integer" }, description: "Item ids from list, at most 100 (keep/undo)." }),
-      since: str({ description: "ISO date or timestamp, within 30 days; default 24 hours ago." }),
+      versions: obj({ description: "With undo of a night_page: {id: target.version as listed}; without it the undo is refused." }),
+      all: bool({ description: "With keep, instead of ids: every change already listed." }),
+      since: str({ description: "ISO date or timestamp, within 30 days; default 7 days ago." }),
       limit: int({ minimum: 1, maximum: 100, description: "Most items listed (default 15)." }),
-      kinds: arr({ items: { type: "string", enum: ["fact_added", "conflict_found", "take_proposed", "page_filled", "duplicate_to_confirm"] }, description: "Only these kinds." }),
+      kinds: arr({ items: { type: "string", enum: ["fact_added", "conflict_found", "take_proposed", "page_filled", "duplicate_to_confirm", "night_page", "promise_found"] }, description: "Only these kinds." }),
       reason: str({ description: "Why it was wrong; recorded on the undo." }),
       dry_run: bool({ description: "With undo: what each undo would do; changes nothing." }),
     },
@@ -1251,7 +1247,7 @@ export const OPERATIONS: readonly Operation[] = [
     outputRedaction: "retrieval",
     callShape: "{text}",
     description:
-      "Check the numbers in a draft before stating them, against allowed-claims pages you can read (frontmatter claims: allowed; dated lines like `- 2026-03-01: ARR is $2.1M`). Per sentence: supported (with the cited line), conflicts (lines with another number) or not_found, which means no allowed claim covers it, not that it is false. Pages written by an agent or from outside text are skipped. No LLM.",
+      "Check the numbers in a draft BEFORE you state them, against pages marked claims: allowed. Per sentence: supported (with the line), conflicts (another number) or not_found: no allowed claim covers it, which does not make it false.",
     params: {
       text: str({ ...req, description: "The draft, at most 20,000 characters." }),
     },
@@ -1261,7 +1257,7 @@ export const OPERATIONS: readonly Operation[] = [
     callShape: "{} or {action: accept|decline, signal, offer}",
     scope: "write",
     description:
-      "Brain owner only: up to three jobs your agent could take on, from open loops already in the brain (no LLM): things waiting on the owner, replies owed, replies to chase. Each has a rank, count, page slugs, a sentence (counts only), an estimate with its arithmetic (an assumption; never add across jobs), the skill that does it and an offer id. Offer one job at a time and ask before acting; accept or decline records the user's answer (accept needs the offer id and refuses a job that changed since). Declined jobs are not offered again.",
+      "Brain owner only: up to three jobs you could take on, from the open to-dos: waiting on the owner, replies owed, replies to chase. Offer one at a time and ask before acting; the time saved is an assumption, never add it up. accept or decline records the user's answer; a declined job is not offered again.",
     params: {
       action: str({ enum: ["list", "accept", "decline"], description: "list (default), accept or decline." }),
       signal: str({ enum: ["waiting_on_you", "owe_reply", "chase_replies"], description: "The job's signal (accept/decline)." }),
@@ -1282,10 +1278,10 @@ export const OPERATIONS: readonly Operation[] = [
     name: "policy_check",
     outputRedaction: "retrieval",
     description:
-      "Before an outside action for the user (send, spend, publish, delete, sign up, book...), ask whether the owner's agent policy allows it: allow, ask, deny or none (no rule: ask). Ask the user first whenever requires_approval is true. Without verb: the rules that apply to you. To hold money before a spend, call policy_reserve. No LLM.",
+      "BEFORE you send, spend, publish, delete, sign up or book something for the user, ask here whether the owner's rules allow it: allow, ask, deny or none. Ask the user first whenever requires_approval is true; with none, your app's own approvals decide. Without verb: the rules that apply to you. To hold money, call policy_reserve.",
     params: {
-      verb: str({ enum: ["send", "publish", "spend", "delete", "sign_up", "call", "book", "cancel", "submit", "renew", "other"], description: "The outside action; omit to list the rules." }),
-      amount: num({ minimum: 0, description: "Money involved." }),
+      verb: str({ enum: ["send", "publish", "spend", "delete", "sign_up", "call", "book", "cancel", "dispute", "submit", "return", "use", "renew", "remind", "other"], description: "The outside action; omit to list the rules." }),
+      amount: num({ minimum: 0, description: "Money involved; a rule with a limit asks without it. 0 if it costs nothing." }),
       currency: str({ description: "Three-letter code for amount, e.g. USD." }),
       merchant: str({ description: "Merchant or service, when a rule may name it." }),
       to: str({ enum: ["self", "household", "known", "new"], description: "Who it reaches." }),
@@ -1298,7 +1294,7 @@ export const OPERATIONS: readonly Operation[] = [
     description:
       "Before a spend: check the policy and its day/week/month budgets and hold the amount for 24 h in one locked step, so two agents never both take the last of a budget. Returns the policy answer, the budgets left and the hold; deny holds nothing; a spent budget turns the answer into ask, or refuses when the owner enforces it. Settle with log_action {action_id, status: done, spent}. Reuse request_id only to replay.",
     params: {
-      verb: str({ enum: ["send", "publish", "spend", "delete", "sign_up", "call", "book", "cancel", "submit", "renew", "other"], description: "The outside action." }),
+      verb: str({ enum: ["send", "publish", "spend", "delete", "sign_up", "call", "book", "cancel", "dispute", "submit", "return", "use", "renew", "remind", "other"], description: "The outside action." }),
       amount: num({ minimum: 0, description: "The amount to hold." }),
       currency: str({ description: "Three-letter code, e.g. USD." }),
       summary: str({ description: "What you are about to do, at most 200 characters." }),
@@ -1313,11 +1309,11 @@ export const OPERATIONS: readonly Operation[] = [
     callShape: "{verb: \"cancel\", summary: \"...\", saved: 12, currency: \"USD\", saved_period: \"monthly\", evidence: [\"inbox/x\"]}",
     scope: "write",
     description:
-      "Record an outside action you took for the user, or settle a policy_reserve hold (action_id). An amount needs evidence (a page slug you can read) or estimated: true; saved goes with saved_period, never annualized. minutes_saved is an estimate until the owner confirms it. Reuse request_id only to replay.",
+      "Record an outside action you took for the user, or settle a policy_reserve hold (action_id). An amount needs evidence (a page slug you can read) or estimated: true; saved goes with saved_period, never annualized. minutes_saved is an estimate until the owner confirms it. Refunded or undone in full: action_id with status reversed; to correct an action, log the right one with supersedes. Reuse request_id only to replay.",
     params: {
-      verb: str({ enum: ["send", "publish", "spend", "delete", "sign_up", "call", "book", "cancel", "submit", "renew", "other"], description: "The outside action." }),
+      verb: str({ enum: ["send", "publish", "spend", "delete", "sign_up", "call", "book", "cancel", "dispute", "submit", "return", "use", "renew", "remind", "other"], description: "The outside action." }),
       summary: str({ description: "What was done, at most 200 characters (required when new)." }),
-      status: str({ enum: ["proposed", "done", "failed", "cancelled"], description: "Default done." }),
+      status: str({ enum: ["proposed", "done", "failed", "cancelled", "reversed"], description: "Default done; reversed undoes a done action_id." }),
       counterparty: str({ description: "Merchant, service or person." }),
       harness: str({ description: "The agent or harness that acted." }),
       currency: str({ description: "Three-letter code for spent/saved." }),
@@ -1325,23 +1321,26 @@ export const OPERATIONS: readonly Operation[] = [
       saved: num({ minimum: 0, description: "Money saved, with saved_period." }),
       saved_period: str({ enum: ["once", "monthly", "yearly"], description: "Period of saved." }),
       estimated: bool({ description: "The amount is an estimate." }),
-      minutes_saved: int({ minimum: 0, maximum: 100000, description: "Minutes saved." }),
+      minutes_saved: int({ minimum: 0, maximum: 480, description: "Minutes saved." }),
       evidence: arr({ items: { type: "string" }, description: "Page slugs backing the amount, at most 10." }),
-      action_id: str({ description: "The hold or proposed action to settle." }),
-      request_id: str({ description: "A UUID; reuse it only to replay." }),
+      action_id: str({ description: "The hold or proposed action to settle, or the done one to reverse." }),
+      supersedes: str({ description: "The action_id this new action corrects." }),
+      request_id: str({ description: "A UUID for a new action, not with action_id; reuse it only to replay." }),
     },
   },
   {
     name: "ledger",
     outputRedaction: "retrieval",
     description:
-      "The outside actions you can read: totals for a window (minutes saved confirmed vs estimated; spent and saved per currency split by claim basis; live holds; never added into one figure), or with entries: true the actions newest first, or one action by action_id or request_id (after a lost response, read it instead of acting again). No LLM.",
+      "The outside actions on record. Totals for a window, minutes confirmed and estimated apart, money per currency; never add them into one figure. entries: true lists the actions, newest first; action_id or request_id reads one. After a lost response read it here instead of acting again.",
     params: {
       since: str({ description: "<n>d (default 30d) or an ISO date." }),
       entries: bool({ description: "List the actions instead of totals." }),
-      verb: str({ enum: ["send", "publish", "spend", "delete", "sign_up", "call", "book", "cancel", "submit", "renew", "other"], description: "Only this verb (entries)." }),
-      status: str({ enum: ["reserved", "proposed", "done", "failed", "cancelled"], description: "Only this status (entries)." }),
+      verb: str({ enum: ["send", "publish", "spend", "delete", "sign_up", "call", "book", "cancel", "dispute", "submit", "return", "use", "renew", "remind", "other"], description: "Only this verb (entries)." }),
+      status: str({ enum: ["reserved", "proposed", "done", "failed", "cancelled", "reversed"], description: "Only this status (entries)." }),
+      counterparty: str({ description: "Only this merchant, service or person." }),
       limit: int({ minimum: 1, maximum: 200, description: "Most entries (default 50)." }),
+      before: str({ description: "next_before of the last page, for older entries." }),
       action_id: str({ description: "Read one action." }),
       request_id: str({ description: "Read the action you sent with this request_id." }),
     },
@@ -1351,7 +1350,7 @@ export const OPERATIONS: readonly Operation[] = [
     callShape: "{action: draft|check|rollback|retire|diff|list, name, body?, version?}",
     scope: "write",
     description:
-      "Skills you write for recurring work, kept in the brain: draft (SKILL.md text with frontmatter) -> check (pack lint: tools and commands exist; no shadowing a shipped skill or trigger; no secrets; no text steering the agent past its user; private names listed). Show the user the report: the owner puts a checked, unchanged version live on the brain host with memrain skills enable; you cannot. Then it is served by list_skills/get_skill, labelled agent-written. rollback (to a version that was live before), retire, diff, list. Yours or the owner's only. No LLM.",
+      "Skills you write for recurring work, kept in the brain. draft (SKILL.md text) -> check -> show the user the report. Only the owner puts a checked version live, on the brain host with memrain skills enable; you cannot. Then list_skills and get_skill serve it, marked as written by an agent. rollback goes back to a version that was live; also retire, diff, list. Yours or the owner's only.",
     params: {
       action: str({ enum: ["list", "draft", "check", "rollback", "retire", "diff"], description: "What to do." }),
       name: str({ description: "Skill name: 2-63 of a-z, 0-9, -." }),
@@ -1362,32 +1361,32 @@ export const OPERATIONS: readonly Operation[] = [
   {
     name: "get_brain_identity",
     description:
-      "Brain identity + counters for a thin-client banner. Returns the running version, the storage engine kind, and corpus counts (documents / chunks / embeddings / pages / sources) plus the brain's earliest created_at. Counts only — no slugs, titles, or bodies. Cheap; no Bedrock.",
+      "Version and counts of this memory: pages, documents, sources.",
     params: {},
   },
   {
     name: "whoami",
     description:
-      "Show the calling identity and grant: client_id, scopes, write_source, read_sources, is_public, operator, bound_slug_prefixes, takes_holders, budget_usd_per_day, spent_today_usd, spend_id, callable_tools and tool_packs. Unscoped read_sources is null; absent grant fields are null. callable_tools is every tool you may call, listed or in an unloaded pack. explain names tools: each comes back callable or not, with reason and fix. Reveals only the caller's auth context, no corpus or Bedrock call.",
+      "Who you are here and what you may do: scopes, sources, daily budget, callable_tools. Use explain when a tool is refused.",
     params: {
-      explain: arr({ items: { type: "string" }, description: "Tool names (at most 20) to explain: callable, reason, fix." }),
+      explain: arr({ items: { type: "string" }, description: "Up to 20 tool names: may you call each, why not, and how to fix it." }),
     },
   },
   {
     name: "request_tools",
     description:
-      "Load more tools. tools/list shows the core tools; the rest are in packs. {} lists each pack and the tools in it you may call; {pack} adds a pack to your tools/list and returns its schemas; {tools} returns schemas by name. Never adds a tool your grant refuses, and a granted tool is callable whether listed or not. A host that does not reload tools/list mid-session lists the pack from its next session. Read-only; no LLM.",
+      "Get more tools than tools/list shows: pages, links and tags, code, opinions, link graph, events, jobs, agent rules. {} lists them by pack, one line each; {tools} adds tools by name to your list; {pack} adds a whole pack. The schemas come back at once, and you may call a tool you were shown here even if your app does not list it yet.",
     params: {
-      // Kept equal to TOOL_PACK_NAMES in mcp/packs.ts (tests/tool_packs.test.ts); packs.ts cannot be imported here.
-      pack: str({ enum: ["code", "takes", "graph", "chronicle", "ontology", "ops", "review", "agent"], description: "Pack to add." }),
-      tools: arr({ items: { type: "string" }, description: "Tool names, at most 20." }),
+      // Kept equal to PACK_NAMES in mcp/packs.ts (tests/tool_packs.test.ts); packs.ts cannot be imported here.
+      pack: str({ enum: ["core", "code", "takes", "graph", "chronicle", "ontology", "ops", "review", "agent"], description: "A whole pack." }),
+      tools: arr({ items: { type: "string" }, description: "Tools to add by name, at most 20." }),
     },
   },
   {
     name: "purge_deleted_pages",
     scope: "admin",
     description:
-      "HARD-delete pages soft-deleted over older_than_hours ago (default 720) with versions, aliases, links, raw_data, tags, redirects, facts on them, synthesis output and secret originals only they held. Returns slugs, count, ttl_hours, per-table counts. Admin scope in the owning source or internal token; never the public bearer.",
+      "Delete for good the pages deleted more than older_than_hours ago (default 720), with their versions, facts, links and tags. Cannot be undone. Needs admin rights in the source.",
     params: {
       older_than_hours: num({
         minimum: 0,
@@ -1395,7 +1394,7 @@ export const OPERATIONS: readonly Operation[] = [
       }),
       slugs: arr({
         items: { type: "string" },
-        description: "Only these slugs, and only those soft-deleted past the cutoff; their text is tombstoned so no later write brings it back (memrain unpurge clears it). Omit to reap every expired page.",
+        description: "Only these pages, if deleted long enough ago. Their text is blocked from coming back with a later write or import. Omit: every page past the limit.",
       }),
       dry_run: bool({
         description: "Reap nothing; return `planned` (the slugs a real run would reap now) and its `plan_hash`.",
@@ -1410,62 +1409,58 @@ export const OPERATIONS: readonly Operation[] = [
     name: "query",
     outputRedaction: "retrieval",
     description:
-      "Hybrid retrieval with detail, salience/recency, date/code filters, offset and adaptive_return. expand is paid (mode default); mode overrides are operator-only. refine+weights uses deterministic two-query RRF. Otherwise returns search meta; counts are operator-only. token_budget without k considers 100 hits; explicit k wins. Adds ≤3 lexical ledger facts within budget, respecting source/visibility/diary fences; chunk filters affect hits. missing_from_results, filter_hint and source_url as in search. Empty results include a recovery hint.",
+      "Like search, for broad or vague questions: also adds up to 3 matching facts, and can favour recent or important pages. Use search for a plain lookup.",
     params: {
-      source_ids: arr({ items: { type: "string" }, description: "≤100 exact source IDs within your grant (omitted: whole grant). [] reads nothing; a forbidden ID refuses." }),
-      types: arr({ items: { type: "string" }, description: "≤20 lower-case page types; matches live pages and their mirrors/file twins, never non-page documents. Empty: no filter." }),
-      kind: str({ enum: [...PAGE_KINDS], description: "meeting: every meeting, whatever recorded it (VoiceNotes, Teams, Fireflies, by hand); other: the rest." }),
-      slug_prefix: str({ description: "Literal canonical slug prefix (e.g. projects/x/), no wildcards; applied before limits." }),
-      q: str({ ...req, description: "Natural-language query. -word or -\"a phrase\" drops rows whose title or text holds it." }),
-      k: int({ minimum: 1, maximum: 100, description: "Number of hits to return. Default 20; without refine, token_budget and no k uses up to 100 candidates." }),
-      min_trust: str({ enum: [...TRUST_TIERS], description: "Lowest tier kept, as in search; also filters ledger facts." }),
-      offset: int({ minimum: 0, maximum: 1000, description: "Skip the first N ranked hits (pagination)." }),
+      source_ids: arr({ items: { type: "string" }, description: "As in search." }),
+      types: arr({ items: { type: "string" }, description: "As in search." }),
+      kind: str({ enum: [...PAGE_KINDS], description: "As in search." }),
+      slug_prefix: str({ description: "As in search." }),
+      q: str({ ...req, description: "The question in plain words; -word excludes." }),
+      k: int({ minimum: 1, maximum: 100, description: "Hits to return (default 20)." }),
+      min_trust: str({ enum: [...TRUST_TIERS], description: "As in search." }),
+      offset: int({ minimum: 0, maximum: 1000, description: "Skip the first N hits." }),
+      cursor: str({ description: "From `more.next`." }),
       expand: bool({
-        description:
-          "Force paid LLM query expansion (Haiku) on/off. Omit = mode-bundle default (OFF in conservative/balanced).",
+        description: "Reword the question with a paid model call first. Off by default.",
       }),
       detail: str({
         enum: ["low", "medium", "high"],
-        description:
-          "low = 1 chunk per page (compiled-truth brevity), medium (default) = per-page dedup, high = all chunks, no temporal source-boost.",
+        description: "low: one passage per page; medium (default); high: every passage.",
       }),
       mode: str({
         enum: ["conservative", "balanced", "tokenmax"],
-        description: "Search mode bundle for this call. Operator-only; a tenant token's mode is silently ignored.",
+        description: "Owner only; ignored for others.",
       }),
       salience: str({
         enum: ["off", "on", "strong"],
-        description:
-          "Mattering bias (pages.salience: emotional weight, link degree, takes). Omit = auto-detect from phrasing.",
+        description: "Favour important pages. Omit: decided from the question.",
       }),
       recency: str({
         enum: ["off", "on", "strong"],
-        description:
-          "Recency boost (per-prefix hyperbolic freshness lift). 'strong' for 'today / right now'. Omit = auto-detect.",
+        description: "Favour recent pages; strong for 'today'. Omit: decided from the question.",
       }),
-      since: str({ description: "Keep only hits whose content date is >= this ISO-8601 date." }),
-      until: str({ description: "Keep only hits whose content date is <= this ISO-8601 date." }),
-      lang: str({ maxLength: MAX_LANG_CHARS, description: "Filter to chunks of a source language (code corpora)." }),
-      symbol_kind: str({ description: "Filter to chunks of a symbol kind (code corpora)." }),
-      near_symbol: str({ description: "Anchor retrieval at this qualified symbol name (code corpora)." }),
-      walk_depth: int({ minimum: 0, maximum: 2, description: "Structural walk depth (code corpora)." }),
-      token_budget: int({ minimum: 1, maximum: 200000, description: "Cap total returned content size (~chars/4 tokens)." }),
+      since: str({ description: "ISO date." }),
+      until: str({ description: "ISO date." }),
+      lang: str({ maxLength: MAX_LANG_CHARS, description: "Code only, as in search." }),
+      symbol_kind: str({ description: "Code only." }),
+      near_symbol: str({ description: "Code only." }),
+      walk_depth: int({ minimum: 0, maximum: 2, description: "Code only." }),
+      token_budget: int({ minimum: 1, maximum: 200000, description: "Most text to return, in tokens." }),
       adaptive_return: bool({
-        description:
-          "Return a TIGHT intent-sized set instead of the full top-K (never empty when matches exist; first page only).",
+        description: "Return a short set sized to the question.",
       }),
-      explain: bool({ description: "Stamp per-hit ranking attribution. Bypasses the query cache." }),
-      window: int({ minimum: 0, maximum: 2, description: "Neighbour chunks per side of each hit." }),
-      refine: str({ description: "LEGACY refinement: second term for the deterministic weighted-RRF blend. When set, only k/weights apply." }),
-      primary_weight: num({ minimum: 0, description: "RRF weight for the primary query (refine mode). Default 1." }),
-      refine_weight: num({ minimum: 0, description: "RRF weight for the refine term (refine mode). Default 1." }),
+      explain: bool({ description: "Show why each hit ranks there." }),
+      window: int({ minimum: 0, maximum: 2, description: "Passages to add on each side of a hit." }),
+      refine: str({ description: "Old form: a second query blended by weight." }),
+      primary_weight: num({ minimum: 0, description: "With refine (default 1)." }),
+      refine_weight: num({ minimum: 0, description: "With refine (default 1)." }),
     },
   },
   {
     name: "code_callers",
     outputRedaction: "retrieval",
     description:
-      "Call sites for symbol name (surface,chunk,path), with language/kind/line bounds and authorized opening snippets. Empty reads carry scoped readiness {state,code_documents,symbols}: not_built/indexing/no_symbols/ready; only ready proves absence. Limit default 200. Deterministic, no LLM.",
+      "BEFORE you change a function's signature or behaviour, run this: every place that calls it, with file, line and snippet. An empty answer proves nothing unless readiness.state is ready.",
     params: {
       name: str({ ...req, description: "Bare symbol name to find callers of (e.g. `hybridSearch`)." }),
       limit: int({ minimum: 1, maximum: 1000 }),
@@ -1476,7 +1471,7 @@ export const OPERATIONS: readonly Operation[] = [
     name: "code_callees",
     outputRedaction: "retrieval",
     description:
-      "Callees of target path:line (innermost definition) or symbol; qualified names restrict sites. resolved_symbol is definition or null. Returns language/kind/line bounds and authorized opening snippets. Empty reads carry scoped readiness; only ready proves absence. Limit default 200. Deterministic, no LLM.",
+      "BEFORE you rewrite or move a function, run this: what it calls, by symbol or path:line. An empty answer proves nothing unless readiness.state is ready.",
     params: {
       target: str({
         ...req,
@@ -1491,7 +1486,7 @@ export const OPERATIONS: readonly Operation[] = [
     name: "code_def",
     outputRedaction: "retrieval",
     description:
-      "Find code-def mentions for symbol name across indexed code: surface form, chunk, source path, language, kind, line bounds and an authorized opening snippet. Empty reads carry scoped readiness: not_built, indexing, no_symbols or ready. Only ready proves absence. Deterministic, no LLM; limit default 200.",
+      "Find where a symbol is defined: file, line and snippet. Use it instead of a text search for a name. An empty answer proves nothing unless readiness.state is ready.",
     params: {
       name: str({ ...req, description: "Bare symbol name to locate definitions of (e.g. `hybridSearch`, `Storage`)." }),
       limit: int({ minimum: 1, maximum: 1000 }),
@@ -1502,7 +1497,7 @@ export const OPERATIONS: readonly Operation[] = [
     name: "code_refs",
     outputRedaction: "retrieval",
     description:
-      "Non-call code-ref mentions for symbol name (imports/type uses/other references); complements code_callers. Includes language/kind/line bounds and authorized opening snippets. Empty reads carry scoped readiness {state,code_documents,symbols}: not_built/indexing/no_symbols/ready; only ready proves absence. Limit default 200. Deterministic, no LLM.",
+      "Where a symbol is imported, used as a type or named without a call. Run it with code_callers BEFORE you rename or delete it. An empty answer proves nothing unless readiness.state is ready.",
     params: {
       name: str({ ...req, description: "Bare symbol name to find references to (e.g. `hybridSearch`)." }),
       limit: int({ minimum: 1, maximum: 1000 }),
@@ -1513,7 +1508,7 @@ export const OPERATIONS: readonly Operation[] = [
     name: "code_blast",
     outputRedaction: "retrieval",
     description:
-      "Transitive callers by BFS depth for change-impact checks. Defaults: depth 5, max_nodes 200. Returns result (ok/not_found/ambiguous), depth_groups, cycles_detected, truncation and optional candidates/did_you_mean. Nodes: symbol,chunk_id,def_chunk_id,resolved (definition-backed vs by-name). Empty reads carry scoped readiness; only ready proves absence. No LLM.",
+      "BEFORE you edit a shared function, run this to see what can break: its callers, their callers, by distance. result: ok, not_found or ambiguous (see candidates). An empty answer proves nothing unless readiness.state is ready.",
     params: {
       symbol: str({ ...req, description: "Bare or qualified symbol name (e.g. `performSync` or `Foo::performSync`)." }),
       depth: int({ minimum: 1, maximum: 8, description: "Hop cap. Default 5." }),
@@ -1526,7 +1521,7 @@ export const OPERATIONS: readonly Operation[] = [
     name: "code_flow",
     outputRedaction: "retrieval",
     description:
-      "Transitive callees by BFS depth; code_blast envelope plus terminal_nodes [{symbol,sink_kind:db_call/http_call/file_io/process_exec}]. Defaults: depth 8, max_nodes 200. Language-specific names detect sinks; generic get/put/read/write do not. Empty reads carry readiness; only ready proves absence. No LLM.",
+      "Follow a function down to where it ends: database, network, file or process calls (terminal_nodes). Use it to learn what an entry point does. An empty answer proves nothing unless readiness.state is ready.",
     params: {
       symbol: str({ ...req, description: "Entry-point symbol name (bare or qualified)." }),
       depth: int({ minimum: 1, maximum: 12, description: "Hop cap. Default 8." }),
@@ -1539,29 +1534,28 @@ export const OPERATIONS: readonly Operation[] = [
     name: "volunteer_context",
     outputRedaction: "retrieval",
     description:
-      "Resolve rolling-window entity mentions to page pointers: alias .9/title .8/slug-suffix .6, +.05 for newest-turn or ≥2-turn mentions; confidence gate and cap N. Returns [{slug,title,display,confidence,arm,rationale,synopsis}]. Deterministic, no Bedrock. Public forbidden (slugs/titles/synopses). stats:true gives approximate per-arm used/volunteered precision from last_retrieved_at.",
+      "Give the last turns of the conversation; get the pages of the people and projects named in them. Use it when the talk moves to a new subject.",
     params: {
-      window: str({ description: "Conversation window text. 'user:'/'assistant:' line prefixes set the role; unprefixed input is one user turn. Required unless stats:true." }),
+      window: str({ description: "The last turns; 'user:' and 'assistant:' mark who spoke." }),
       prior_context: str({
-        description:
-          "Already-surfaced context (pointer blocks / opened page bodies). Pages whose slug appears here are not re-volunteered.",
+        description: "Text you already have; its pages are left out.",
       }),
-      max_pages: int({ minimum: 1, maximum: 5, description: "Max pages volunteered (default 3)." }),
-      min_confidence: num({ minimum: 0, maximum: 1, description: "Confidence gate (default 0.7). At the default, slug-suffix matches never volunteer." }),
-      session_id: str({ description: "Opaque session id stamped on each logged volunteer event." }),
-      turn: int({ minimum: 0, description: "Turn number stamped on each logged volunteer event." }),
-      stats: bool({ description: "Return per-arm used/volunteered precision stats instead of volunteering." }),
-      days: int({ minimum: 1, maximum: 3650, description: "Stats window in days (default 30; stats mode only)." }),
+      max_pages: int({ minimum: 1, maximum: 5, description: "Default 3." }),
+      min_confidence: num({ minimum: 0, maximum: 1, description: "Default 0.7." }),
+      session_id: str({ description: "For the usage log." }),
+      turn: int({ minimum: 0, description: "For the usage log." }),
+      stats: bool({ description: "Return usage counts instead." }),
+      days: int({ minimum: 1, maximum: 3650, description: "With stats (default 30)." }),
     },
   },
   {
     name: "context_delta",
     outputRedaction: "retrieval",
-    description: "Bounded recent pages (metadata), facts and events since a date/UTC timestamp; each section has truncated and time_basis. Not a complete change log/snapshot. Read-only, no retrieval touch/inference; internal-only.",
+    description: "What changed since a date: recent pages, facts and events. Use it to catch up.",
     params: {
-      since: str({ ...req, description: "YYYY-MM-DD or UTC ISO timestamp." }),
-      limit: int({ minimum: 1, maximum: 100, description: "Maximum items per section; default 20." }),
-      source_ids: arr({ items: { type: "string" }, description: "Narrow within your source grant; [] reads nothing." }),
+      since: str({ ...req, description: "YYYY-MM-DD or ISO time." }),
+      limit: int({ minimum: 1, maximum: 100, description: "Per part (default 20)." }),
+      source_ids: arr({ items: { type: "string" }, description: "As in search." }),
     },
   },
   {
@@ -1595,38 +1589,38 @@ export const OPERATIONS: readonly Operation[] = [
     name: "context_pack",
     outputRedaction: "retrieval",
     description:
-      "Budgeted entity cards (title,type,facts,events; no body), up to 8: explicit slugs first, then window entities at the volunteer gate. Adds top decayed facts across the grant, minus card duplicates. token_budget prioritizes cards; budget reports drops. Hidden and missing slugs both yield no card. Conflicting facts carry contested_with. Pages pinned by MEMRAIN_CONTEXT_CORE_SLUGS come first as core. Stateless, no LLM; internal-only.",
+      "Short cards (facts, events) for the people and projects in play, plus the top facts. Call it at the start of a session. An entity without a card is missing or not visible to you.",
     params: {
-      slugs: arr({ description: "Entity page slugs to build cards for, in priority order (array of strings)." }),
-      window: str({ description: "Conversation window text; entities it names fill the card slots left after `slugs`. 'user:'/'assistant:' line prefixes set the role." }),
-      max_entities: int({ minimum: 1, maximum: 8, description: "Max entity cards (default 5)." }),
-      facts_limit: int({ minimum: 1, maximum: 25, description: "Max brain facts after the cards (default 10)." }),
-      token_budget: int({ minimum: 200, maximum: 8000, description: "Token budget for cards + facts (default 1500)." }),
-      min_trust: str({ enum: [...TRUST_TIERS], description: "Lowest tier kept for cards, facts, core." }),
-      include_rules: bool({ description: "Add your active standing rules (saved with correct) as a labelled rules section." }),
-      profile: bool({ description: "Add your own profile (facts saved with add_fact facet) as a labelled profile block." }),
-      session_start: bool({ description: "Session start (the plugin hook): adds rules and profile, the first-session suggestion for the owner, and `text`, the whole pack as labelled plain text (at most 6000 chars)." }),
+      slugs: arr({ description: "Pages to make cards for, first ones first (list of text)." }),
+      window: str({ description: "Conversation text; people and projects in it get cards too." }),
+      max_entities: int({ minimum: 1, maximum: 8, description: "Cards (default 5)." }),
+      facts_limit: int({ minimum: 1, maximum: 25, description: "Facts after the cards (default 10)." }),
+      token_budget: int({ minimum: 200, maximum: 8000, description: "Default 1500." }),
+      min_trust: str({ enum: [...TRUST_TIERS], description: "As in search." }),
+      include_rules: bool({ description: "Add the user's standing rules." }),
+      profile: bool({ description: "Add the user's own profile." }),
+      session_start: bool({ description: "For the start of a session: adds rules, profile and news, and `text`, the whole pack as plain text." }),
     },
   },
   {
     name: "advisor",
     outputRedaction: "retrieval",
     description:
-      "Ranked, read-only \"what to do next\" for this brain: pending migrations, version drift, stalled/failed jobs, low embedding coverage, and setup smells. Each finding has a severity (high/medium/low/info), a why-it-matters, and the exact fix command. Never mutates, never calls an LLM. Tell the user; ask before running any fix. Internal-only.",
+      "What to do next to keep this brain healthy: open migrations, old versions, failed jobs, missing embeddings, setup faults. Each has a severity, the reason and the command that fixes it. Tell the user, and ask before you run a fix.",
     params: {},
   },
   {
     name: "list_brain_skillpack",
     outputRedaction: "retrieval",
     description:
-      "Read the served deploy/skills catalog (also list_skills): slug, description, triggers, mutating flag, usable_tools/unavailable_tools for your grant. Retrieve with get_skill; listing does not install skills. Host CLI: memrain skillpack builds a tarball + SHA-256 manifest; skillpack lint checks actual tools/commands.",
+      "List every skill with its triggers and the tools it uses. To find one for a task use list_skills.",
     params: {},
   },
   {
     name: "list_concepts",
     outputRedaction: "retrieval",
     description:
-      "List synthesized concept pages (LLM-derived from the corpus by the synthesize-concepts cycle phase): concept_slug, title, tier (T1/T2/T3), atom_count, narrative. Ordered by atom_count DESC. Read-only; internal-only (derived over private notes).",
+      "Themes found across the notes, the biggest first, each with a short text and how many notes support it.",
     params: {
       limit: int({ minimum: 1, maximum: 200, description: "Max rows (default 50)." }),
     },
@@ -1635,9 +1629,10 @@ export const OPERATIONS: readonly Operation[] = [
     name: "list_takes",
     outputRedaction: "retrieval",
     description:
-      "List synthesized 'takes' (opinionated claims the propose-takes phase derived, optionally graded): take_key, claim_text, kind, weight, domain, status (queued/accepted/rejected). Advisory only — never mutates notes. Read-only; internal-only.",
+      "Opinions found in the notes, with weight, domain and status (queued, accepted, rejected). They are proposals; the notes are not changed.",
     params: {
       status: str({ enum: ["queued", "accepted", "rejected", "graded"], description: "Filter by review status." }),
+      state: str({ enum: ["open", "overdue", "undated", "resolved"], description: "Filter by deadline and result: open (deadline ahead), overdue (passed, no result yet), undated, resolved." }),
       kind: str({ description: "Filter to one take kind (e.g. bet, judgment)." }),
       domain: str({ description: "Filter to one domain tag." }),
       holder: str({ description: "Filter to one holder (world | brain | people/<slug> | companies/<slug>)." }),
@@ -1650,7 +1645,7 @@ export const OPERATIONS: readonly Operation[] = [
     name: "set_take_status",
     scope: "write",
     description:
-      "Set a synthesized take's review status: mark it 'accepted' or 'rejected' by take_key. Advisory only — never mutates notes, only the take's own review flag. Tenant-scoped: a take_key that isn't yours is a no-op. Internal-only.",
+      "Mark a proposed take (an opinion found in the notes) accepted or rejected. The notes themselves do not change.",
     params: {
       take_key: str({ ...req, description: "The take's take_key (from list_takes)." }),
       status: str({ ...req, enum: ["accepted", "rejected"], description: "New review status." }),
@@ -1660,7 +1655,7 @@ export const OPERATIONS: readonly Operation[] = [
     name: "takes_add",
     scope: "write",
     outputRedaction: "retrieval",
-    description: "Append a canonical takes-fence row; retain other rows/history. Requires owned page, current version and permitted holder; records authenticated actor. dry_run previews; optional plan_hash pins it. Static public forbidden.",
+    description: "Add an opinion with its weight and reasons to a page's takes table. Needs your own page and its current version. dry_run shows the result; pass its plan_hash to save exactly that.",
     params: { ...takeWriteParams, ...takeFields, claim: { ...takeFields.claim, ...req },
       kind: { ...takeFields.kind, ...req }, holder: str({ ...req, description: "world, brain, people/<slug> or companies/<slug>; constrained by the credential." }) },
   },
@@ -1668,15 +1663,24 @@ export const OPERATIONS: readonly Operation[] = [
     name: "takes_update",
     scope: "write",
     outputRedaction: "retrieval",
-    description: "Patch a canonical takes row at the required page version; retain unrelated bytes/rows and holder. Changed claims clear old resolution. dry_run previews; plan_hash pins it. Static public forbidden.",
+    description: "Change an opinion in a page's takes table. A changed claim loses its old result. dry_run shows the result; pass its plan_hash to save exactly that.",
     params: { ...takeWriteParams, row_num: int({ ...req, minimum: 1, maximum: 2147483647 }),
       ...takeFields, active: bool({ description: "False retracts the row using strikethrough; true reactivates it." }) },
+  },
+  {
+    name: "takes_supersede",
+    scope: "write",
+    outputRedaction: "retrieval",
+    description: "Replace an opinion with a new one when somebody changed their mind: the old row is struck and kept, the new one is added. To fix the wording use takes_update, to record a result takes_resolve. dry_run shows the result; pass its plan_hash to save exactly that.",
+    params: { ...takeWriteParams, row_num: int({ ...req, minimum: 1, maximum: 2147483647 }),
+      ...takeFields, claim: { ...takeFields.claim, ...req }, weight: { ...takeFields.weight, description: "Default: the old weight minus 0.1." },
+      holder: str({ description: "Default: who held the old one. world, brain, people/<slug> or companies/<slug>." }) },
   },
   {
     name: "takes_resolve",
     scope: "write",
     outputRedaction: "retrieval",
-    description: "Resolve an active take atomically in its page/ledger. Requires current version and holder permission; actor/time are server-set. dry_run previews; plan_hash pins the request, but apply's timestamp may change after_hash. Static public forbidden.",
+    description: "Record how an opinion turned out. Needs the page's current version. dry_run shows the result; pass its plan_hash to save it.",
     params: { ...takeWriteParams, row_num: int({ ...req, minimum: 1, maximum: 2147483647 }),
       quality: str({ ...req, enum: ["correct", "incorrect", "partial", "unresolvable"] }),
       evidence: str({ description: "Single-line evidence, up to 4000 Unicode code points." }),
@@ -1686,7 +1690,7 @@ export const OPERATIONS: readonly Operation[] = [
     name: "takes_search",
     outputRedaction: "retrieval",
     description:
-      "Fuzzy-search synthesized 'takes' by claim text (pg_trgm similarity + substring fallback), ranked best-match first: take_key, claim_text, kind, weight, domain, status. Read-only; internal-only.",
+      "Find opinions (takes) by the words of the claim, best match first, with weight, domain and status.",
     params: {
       q: str({ ...req, description: "Claim text to match." }),
       limit: int({ minimum: 1, maximum: 200, description: "Max rows (default 50)." }),
@@ -1696,14 +1700,14 @@ export const OPERATIONS: readonly Operation[] = [
     name: "get_calibration_profile",
     outputRedaction: "retrieval",
     description:
-      "The latest narrative calibration/bias profile (from the calibration-profile phase): grade tallies, accuracy, pattern statements, bias tags. Read-only; internal-only. Null when no profile has been generated yet.",
+      "How well past opinions held up, in words: accuracy, patterns, biases. Null until it has been made.",
     params: {},
   },
   {
     name: "takes_scorecard",
     outputRedaction: "retrieval",
     description:
-      "Read latest grades of synthesized takes: total/graded/resolved, verdict counts, accuracy=correct/(correct+incorrect), partial_rate, Brier score over correct/incorrect bets versus stated weight. Zero before opt-in grading. Filter domain/holder and generated since/until; source and holder grants apply. Internal-only, no LLM.",
+      "How good past opinions were: right, wrong, accuracy and Brier score. Without a filter also by_holder and by_source, the twelve with most results each. `few` marks a score from fewer than 10 results: do not lean on it.",
     params: {
       domain: str({ description: "Filter to takes tagged with this domain." }),
       holder: str({ description: "Holder (world|brain|<slug>), within the token's takes-holder allow-list." }),
@@ -1715,7 +1719,7 @@ export const OPERATIONS: readonly Operation[] = [
     name: "takes_calibration",
     outputRedaction: "retrieval",
     description:
-      "Reliability buckets for latest correct/incorrect take grades: observed hit-rate vs mean stated weight. bucket_size in (0,1], default .1. Empty before grading. Filter domain/holder within source/holder grants. Internal-only, read-only, no LLM.",
+      "Whether stated confidence matched the results: hit rate against weight, in steps of bucket_size (default 0.1). Empty until opinions have results.",
     params: {
       bucket_size: num({ minimum: 0, maximum: 1, description: "Bucket width in (0,1]. Default 0.1." }),
       domain: str({ description: "Filter to takes tagged with this domain." }),
@@ -1726,43 +1730,43 @@ export const OPERATIONS: readonly Operation[] = [
     name: "extract_facts",
     scope: "write",
     description:
-      "Extract events, preferences, commitments and beliefs from text OR a source_ref page in your grant. Preview by default; persist:true needs write scope and stores rows in your source. entity_hints steer; session_id and visibility stamp stored facts. Input is sanitized and DATA-fenced. Paid, budget-guarded Bedrock; enabled:false unless MEMRAIN_FACTS_EXTRACTION=1. Internal-only.",
+      "Pull events, preferences, promises and beliefs out of a text or a page with a paid model. Shows them only; persist:true saves them. To save a claim you already know use add_fact.",
     params: {
-      text: str({ description: "Raw conversation/transcript text to extract from. Provide this OR `source_ref`." }),
-      source_ref: str({ description: "A page slug whose markdown_body is extracted (tenant-scoped). Provide this OR `text`." }),
-      persist: bool({ description: "Write the extracted facts to the ledger (default false = preview only). Requires a write grant." }),
-      entity_hints: str({ description: "Comma/space-separated canonical entity slugs to steer the extractor." }),
-      session_id: str({ description: "Capture-session id stamped on persisted facts." }),
-      visibility: str({ enum: ["private", "world"], description: "Default visibility for persisted facts (default private)." }),
+      text: str({ description: "Text, or give source_ref." }),
+      source_ref: str({ description: "Page slug." }),
+      persist: bool({ description: "Save what is found (default false)." }),
+      entity_hints: str({ description: "Slugs it is likely about, by comma." }),
+      session_id: str(),
+      visibility: str({ enum: ["private", "world"], description: "Default private." }),
     },
   },
   {
     name: "list_skills",
     description:
-      "Find skills in this brain's local pack by task. With query, rank by slug, description and triggers (exact slug first), returning up to 5 by default. Without arguments, return the full byte-ordered catalog. Each entry includes triggers, tools split into usable_tools/unavailable_tools for your grant, mutating, requires and writes_to. Fetch a match with get_skill. Read-only; no LLM.",
+      "Find a procedure kept in this memory for the task at hand. Read the match with get_skill.",
     params: {
-      query: str({ description: "Task or skill name, at most 200 characters." }),
-      limit: int({ minimum: 1, maximum: 50, description: "Maximum skills; default 5 with query, otherwise all." }),
+      query: str({ description: "The task in a few words." }),
+      limit: int({ minimum: 1, maximum: 50, description: "Default 5 with query, else all." }),
     },
   },
   {
     name: "get_skill",
     outputRedaction: "retrieval",
     description:
-      "Fetch one brain-resident skill's full markdown body by slug (as returned by list_skills). Returns {slug, description, body, frontmatter, usable_tools, unavailable_tools, needs_pack when a usable tool is in an unloaded pack}, or an error when the slug is unknown. Read-only; no LLM.",
+      "Read one skill: its steps and the tools you may use.",
     params: {
-      name: str({ ...req, description: "Skill slug exactly as returned by list_skills." }),
+      name: str({ ...req, description: "Slug from list_skills." }),
     },
   },
   {
     name: "get_recent_transcripts",
     outputRedaction: "retrieval",
     description:
-      "Recently-ingested conversation transcript pages (types: meeting, email, journal, note), newest-first, within a day window. Returns each page's slug/type/title/updated_at plus a summary or the body (see summary). Tenant-scoped. Surfaces page bodies — hidden from public ingress. Read-only; no LLM.",
+      "Latest meetings, mails, journal entries and notes, newest first. Use it to catch up on recent days.",
     params: {
-      days: int({ minimum: 0, description: "Only pages updated within the last N days. Default 30." }),
-      summary: bool({ description: "true (default) returns a ~300-char summary; false returns the body capped at 100 KB." }),
-      limit: int({ minimum: 1, maximum: 200, description: "Max rows (default 50)." }),
+      days: int({ minimum: 0, description: "Default 30." }),
+      summary: bool({ description: "true (default): about 300 characters each; false: the text." }),
+      limit: int({ minimum: 1, maximum: 200, description: "Default 50." }),
     },
   },
   {
@@ -1770,27 +1774,27 @@ export const OPERATIONS: readonly Operation[] = [
     scope: "write",
     outputRedaction: "retrieval",
     description:
-      "Multi-hop cited synthesis from pages, takes, graph and trajectories, with conflicts/gaps. Paid, budget-guarded Sonnet; off unless MEMRAIN_THINK=1 (ran:false). save writes synthesis/<slug> + evidence; take queues its anchor-pinned headline; both operator-only, else ignored. rounds 1..3 feeds gaps into scoped retrieval. synthesis_status: ok/empty_answer/not_json/output_truncated/no_llm/search_failed/model_unusable/llm_error. A failed composition keeps synthesis:null and adds a cited extractive fallback (no model call, never saved).",
+      "A reasoned answer with citations across many pages, made by a paid model. Use it for a hard question search cannot settle. ran:false: it is turned off here; use search.",
     params: {
-      question: str({ ...req, description: "The question to think about." }),
-      anchor: str({ description: "Pull the entity subgraph + trajectory around this slug (required for take:true)." }),
-      rounds: int({ minimum: 1, maximum: 3, description: "Gather/synthesize rounds; each extra round is a fresh paid call under the run budget. Default 1." }),
-      save: bool({ description: "Persist the synthesis as a page + evidence rows. Operator-only; ignored otherwise." }),
-      take: bool({ description: "Queue the answer's headline claim as a synth_take on `anchor`. Operator-only; ignored otherwise." }),
-      model: str({ description: "Model id override for the synthesis call." }),
-      since: str({ description: "Only gather pages whose content date is >= this ISO date." }),
-      until: str({ description: "Only gather pages whose content date is <= this ISO date." }),
-      with_calibration: bool({ description: "Inject the calibration anti-bias block (opt-in)." }),
-      k: int({ minimum: 1, maximum: 50, description: "Page hits to gather (default 12)." }),
-      max_takes: int({ minimum: 1, maximum: 100, description: "Take rows to gather (default 20)." }),
-      reference_date: str({ description: "The day to treat as today when reading relative dates in the question (YYYY-MM-DD, not in the future). Default: today in the brain's time zone." }),
+      question: str({ ...req }),
+      anchor: str({ description: "Start from this page." }),
+      rounds: int({ minimum: 1, maximum: 3, description: "Default 1; each more is another paid call." }),
+      save: bool({ description: "Owner only: keep the answer as a page." }),
+      take: bool({ description: "Owner only: keep the main claim; needs anchor." }),
+      model: str({ description: "Another model id." }),
+      since: str({ description: "ISO date." }),
+      until: str({ description: "ISO date." }),
+      with_calibration: bool({ description: "Add how past opinions turned out." }),
+      k: int({ minimum: 1, maximum: 50, description: "Pages to read (default 12)." }),
+      max_takes: int({ minimum: 1, maximum: 100, description: "Opinions to read (default 20)." }),
+      reference_date: str({ description: "The day to treat as today (YYYY-MM-DD)." }),
     },
   },
   {
     name: "put_raw_data",
     scope: "write",
     description:
-      "Upsert a page payload keyed by (slug,source), REPLACING the prior payload, not keeping history; max 1 MB. source is a data-provider/importer label, not tenant ownership. Requires a live page (else not_found) in the caller’s write source. Write; public forbidden.",
+      "Keep the raw data an importer got for a page (at most 1 MB). It replaces what this source label saved before; no history. The page must exist.",
     params: {
       slug: str({ ...req, description: "The owning page slug; must be a live page." }),
       source: str({ ...req, description: "Data-source label, e.g. an importer name." }),
@@ -1801,7 +1805,7 @@ export const OPERATIONS: readonly Operation[] = [
     name: "get_raw_data",
     outputRedaction: "retrieval",
     description:
-      "Read a page's raw_data sidecar rows, newest first. limit default 50. Tenant-scoped via the owning page. Read-only; no LLM.",
+      "Read the raw data importers saved for a page, newest first (default 50).",
     params: {
       slug: str(req),
       source: str({ description: "Filter to one data-source label." }),
@@ -1824,7 +1828,7 @@ export const OPERATIONS: readonly Operation[] = [
     name: "get_ingest_log",
     outputRedaction: "retrieval",
     description:
-      "Recent ingestion-log entries, newest first, scoped to the caller's read set. limit default 20. Read-only; no LLM.",
+      "What was brought in lately, newest first (default 20).",
     params: {
       source_type: str({ description: "Filter to one event family." }),
       limit: int({ minimum: 1, maximum: 50 }),
@@ -1834,7 +1838,7 @@ export const OPERATIONS: readonly Operation[] = [
     name: "retry_job",
     scope: "write",
     description:
-      "Re-queue a failed or cancelled job for another attempt (status -> pending, next_attempt_at = now). Returns the refreshed row, or found:false when the id is unknown or the job is not in a retryable state. Operator-only. WRITE — refused on public ingress.",
+      "Owner only: put a failed or cancelled job back in the queue. found:false: unknown id, or nothing to retry.",
     params: {
       id: str({ ...req, description: "Job id (see jobs_list)." }),
     },
@@ -1851,7 +1855,7 @@ export const OPERATIONS: readonly Operation[] = [
   {
     name: "sources_list",
     description:
-      "List registered sources (id, kind, path_prefix, policies, boost weight). A scoped caller sees ONLY the sources its grant covers; the operator sees all. Read-only; no LLM.",
+      "List the sources you may read (mail accounts, folders, apps) with their ids.",
     params: {
       kind: str({ description: "Filter by source kind." }),
     },
@@ -1859,7 +1863,7 @@ export const OPERATIONS: readonly Operation[] = [
   {
     name: "sources_status",
     description:
-      "Per-source diagnostic: the source row plus its live health (document/chunk counts, embed coverage, staleness lag, failed jobs). A scoped caller may only query a source inside its grant. Read-only; no LLM.",
+      "State of one source: how much is indexed, how far it is behind, failed jobs.",
     params: {
       id: str({ ...req, description: "Source id." }),
     },
@@ -1868,13 +1872,13 @@ export const OPERATIONS: readonly Operation[] = [
     name: "get_status_snapshot",
     outputRedaction: "retrieval",
     description:
-      "One-shot operational snapshot for thin-client status: version, corpus stats, brain health (embed coverage, staleness, job queue), query-cache state, and the active job worker lock. Operator-only (exposes whole-brain operational state); read-only; no Bedrock.",
+      "Owner only: one look at the whole brain: version, counts, health, job queue and the running job.",
     params: {},
   },
   {
     name: "run_doctor",
     description:
-      "Run the thin-client brain health checks and return a structured report: config-free engine checks only (stats, embed coverage/staleness, tenancy/federation health, OAuth client hygiene, source routing, job worker liveness). Operator-only; read-only; never mutates; no LLM.",
+      "Owner only: run the health checks and return a report: index, sources, connected apps, jobs. Changes nothing.",
     params: {},
   },
   // --- Life Chronicle: timeline reads + per-entity dimensional ontology -------
@@ -1887,7 +1891,7 @@ export const OPERATIONS: readonly Operation[] = [
     name: "chronicle_day",
     outputRedaction: "retrieval",
     description:
-      "Life-chronicle timeline for one UTC calendar day (or the ISO week containing it, with `week:true`). Returns the projected events — each a summary/detail joined to its depth page and, for an event projection, the event kind. `narrative:true` also returns a day-by-day prose rendering. Tenant-scoped. Read-only; no LLM.",
+      "What happened on one day, or in its week with week:true. narrative:true adds it as prose. Days are in UTC.",
     params: {
       date: str({ ...req, description: "UTC calendar day, YYYY-MM-DD." }),
       week: bool({ description: "Expand to the ISO week (Mon–Sun) containing `date`." }),
@@ -1900,7 +1904,7 @@ export const OPERATIONS: readonly Operation[] = [
     name: "chronicle_since",
     outputRedaction: "retrieval",
     description:
-      "Life-chronicle events on or after a date, oldest-first. Returns the projected timeline rows. Tenant-scoped. Read-only; no LLM.",
+      "What happened since a date, oldest first.",
     params: {
       since: str({ ...req, description: "Lower-bound UTC date, YYYY-MM-DD (inclusive)." }),
       kind: str({ description: "Filter event projections by event.kind." }),
@@ -1911,7 +1915,7 @@ export const OPERATIONS: readonly Operation[] = [
     name: "chronicle_on_this_day",
     outputRedaction: "retrieval",
     description:
-      "Life-chronicle 'on this day': events from the same month+day in prior years, most-recent-first. `date` defaults to today (UTC). Tenant-scoped. Read-only; no LLM.",
+      "What happened on this day in earlier years, latest year first. date defaults to today (UTC).",
     params: {
       date: str({ description: "Target day, YYYY-MM-DD. Defaults to today (UTC)." }),
       limit: int({ minimum: 1, maximum: 1000, description: "Max events (default 50)." }),
@@ -1921,7 +1925,7 @@ export const OPERATIONS: readonly Operation[] = [
     name: "chronicle_last_seen",
     outputRedaction: "retrieval",
     description:
-      "When an entity last appeared in the life chronicle — the most recent timeline day its own page or an event's `who` array references it, plus days_ago. Tenant-scoped. Read-only; no LLM.",
+      "When a person, company or project last came up in the events, and how many days ago.",
     params: {
       entity: str({ ...req, description: "Entity slug (e.g. people/alice) or name to match." }),
     },
@@ -1930,50 +1934,99 @@ export const OPERATIONS: readonly Operation[] = [
     name: "ontology_get",
     outputRedaction: "retrieval",
     description:
-      "An entity's live per-dimension ontology: the current value on each axis (role, employer, location, …), confidence, provenance, bi-temporal validity. `asof` time-travels; `min_confidence` floors rows; `include_quarantined` adds unconfirmed dimensions. Non-operators see world rows only, never diary values. Tenant-scoped, read-only, no LLM.",
+      "What is true of one person or company: role, employer, location and other traits, each with its source and dates. asof asks about an earlier day. learned_from_notes is what was read out of notes and nobody confirmed.",
     params: {
-      entity: str({ ...req, description: "Entity slug (e.g. people/alice)." }),
-      asof: str({ description: "Resolve the ontology as of this YYYY-MM-DD (valid-time travel)." }),
-      min_confidence: num({ minimum: 0, maximum: 1, description: "Drop rows below this confidence." }),
-      include_quarantined: bool({ description: "Include quarantined (novel/unconfirmed) dimensions." }),
+      entity: str({ ...req, description: "Page of the person or company, e.g. people/alice, or its name." }),
+      asof: str({ description: "What was true on this day, YYYY-MM-DD." }),
+      min_confidence: num({ minimum: 0, maximum: 1, description: "Leave out values less certain than this." }),
+      include_quarantined: bool({ description: "Add values that wait for confirmation." }),
     },
   },
   {
     name: "ontology_propose",
     scope: "write",
     description:
-      "Record a dimensional observation about an entity (entity has dimension=value, e.g. role=advisor). Sourced, confidence-weighted, and bi-temporal: a novel dimension lands quarantined, a same-value re-observation corroborates, a different value supersedes forward (or closes a backdated interval). WRITE — refused on public ingress.",
+      "Save what is true of a person or company, e.g. role = advisor. A newer value ends the older ones. An older-dated value that says otherwise waits for the user to choose, so give valid_to for what is over: worked there 2020 to 2024.",
     params: {
-      entity: str({ ...req, description: "Entity slug the claim is about (e.g. people/alice)." }),
-      dimension: str({ ...req, description: "Axis name (e.g. role, employer, location)." }),
-      value: str({ ...req, description: "The value on that axis." }),
-      source: str({ description: "Provenance page slug (source_slug); omit for a manual claim." }),
+      entity: str({ ...req, description: "Page of the person or company, e.g. people/alice, or its name." }),
+      dimension: str({ ...req, description: "The trait, e.g. role, employer, location." }),
+      value: str({ ...req, description: "What it is, e.g. advisor." }),
+      source: str({ description: "Page it was read on. Omit when the user said it." }),
       confidence: num({ minimum: 0, maximum: 1, description: "Default 0.7." }),
-      valid_from: str({ description: "Start of validity, YYYY-MM-DD. Default today; null = -infinity." }),
-      visibility: str({ enum: ["private", "world"], description: "Row visibility (default private)." }),
+      valid_from: str({ description: "True since, YYYY-MM-DD. Default today." }),
+      valid_to: str({ description: "No longer true from, YYYY-MM-DD. Alone it ends the value that stands now." }),
+      confirmed: bool({ description: "The user said this value is the right one: the others that stand now end." }),
+      visibility: str({ enum: ["private", "world"], description: "Who may read it. Default private." }),
     },
   },
   {
     name: "ontology_dimensions",
     outputRedaction: "retrieval",
     description:
-      "Which dimension axes exist across the (scoped) corpus and how heavily each is used — [{dimension, entities, observations}], busiest first. Tenant-scoped. Read-only; no LLM.",
+      "Which traits are kept (role, employer, location, …) and how often each is used.",
     params: {},
   },
   {
     name: "ontology_conflicts",
     outputRedaction: "retrieval",
     description:
-      "Entities whose currently-open observations on one dimension disagree — at least two distinct values from at least two distinct sources. For non-operator callers, diary-sourced values are stripped and a conflict that no longer disagrees after that stripping is dropped. Tenant-scoped. Read-only; no LLM.",
+      "People and companies for whom two sources give different values of one trait.",
     params: {
-      min_confidence: num({ minimum: 0, maximum: 1, description: "Floor the observations considered." }),
+      min_confidence: num({ minimum: 0, maximum: 1, description: "Leave out values less certain than this." }),
+    },
+  },
+  {
+    name: "page_kinds",
+    outputRedaction: "retrieval",
+    description:
+      "The kinds a page can have (person, meeting, contract, …), how many pages each has, and words on pages that are no kind. For the owner also folders worth a kind of their own.",
+    params: {},
+  },
+  {
+    name: "page_kind_explain",
+    outputRedaction: "retrieval",
+    description:
+      "One kind of page: its other words, what follows from it, how many pages it has and the newest ones.",
+    params: {
+      kind: str({ ...req, description: "Its name or another of its words, e.g. contract." }),
+    },
+  },
+  {
+    name: "page_kinds_change",
+    outputRedaction: "retrieval",
+    scope: "admin",
+    callShape: "{changes: [{op: add, one: Contract, folders: [contracts], move_pages: true}]}, then the same with plan_hash",
+    description:
+      "Brain owner only: add, change or remove kinds of pages. Without plan_hash it shows what would change and which pages would move. Show that to the user; after their yes send the same changes with plan_hash. All of it is done or nothing. No text changes and nothing is paid.",
+    params: {
+      changes: arr({
+        ...req,
+        description: "At most 20.",
+        items: {
+          type: "object",
+          properties: {
+            op: { type: "string", enum: ["add", "change", "remove"] },
+            name: { type: "string", description: "Its short name, e.g. contract. Omit with add: made from one." },
+            one: { type: "string", description: "What one is called, e.g. Contract." },
+            many: { type: "string", description: "What several are called." },
+            nature: { type: "string", enum: ["person", "company", "thing", "page"], description: "thing: has a name people mention, e.g. a project. Default page." },
+            expert: { type: "boolean", description: "Can answer who knows about a topic. Default: for person and company." },
+            folders: { type: "array", items: { type: "string" }, description: "New pages in them get this kind." },
+            aliases: { type: "array", items: { type: "string" }, description: "Other words for it." },
+            move_pages: { type: "boolean", description: "Also give it to the plain notes in its folders." },
+            move_words: { type: "boolean", description: "Also give it to the pages saved with its other words." },
+          },
+          required: ["op"],
+        },
+      }),
+      plan_hash: str({ description: "From the preview the user said yes to." }),
     },
   },
   {
     name: "volunteer_chronicle",
     outputRedaction: "retrieval",
     description:
-      "Push-based chronicle context: the recent timeline plus the validity-resolved ontology for the named entities, composed with zero LLM. Non-operator callers get a redacted view (diary-sourced + private-visibility ontology stripped). Tenant-scoped. Read-only; no LLM.",
+      "Recent events and current traits of the people and projects you name. Use it before a meeting or a call.",
     params: {
       days: int({ minimum: 1, maximum: 50, description: "Lookback window for the recent timeline (default 7)." }),
       entities: arr({ description: "Entity slugs to resolve current ontology for (array or comma-separated string)." }),
@@ -1983,7 +2036,7 @@ export const OPERATIONS: readonly Operation[] = [
     name: "chronicle_backfill",
     scope: "write",
     description:
-      "Enqueue one paid chronicle-extract job per eligible scoped conversation page, excluding diary/events. Returns pages_enqueued and per-page MEMRAIN_CHRONICLE_WRITE_BUDGET_USD for worst-case spend. dry_run:true counts only. Operator-only write; public forbidden.",
+      "Owner only: queue one PAID model job per older conversation page to find its events. Run dry_run:true first and tell the user the number of pages and the most it can cost.",
     params: {
       dry_run: bool({ description: "Count eligible pages without enqueuing (default false)." }),
       limit: int({ minimum: 1, maximum: 500, description: "Max pages to sweep (default 100)." }),
@@ -2020,23 +2073,24 @@ const MUTATING_OUTSIDE_WRITE_SCOPE: ReadonlySet<string> = new Set([
   "submit_agent",
 ]);
 
-/** Mutating tools that delete or overwrite, as opposed to purely adding. */
+/**
+ * Mutating tools that delete, or overwrite without keeping what was there. A
+ * save that keeps the earlier version (page_put, page_edit, correct, the takes
+ * edits) is not one: a client that asks before destructive calls would ask
+ * before every ordinary save.
+ */
 const DESTRUCTIVE_TOOLS: ReadonlySet<string> = new Set([
-  "takes_update",
-  "takes_resolve",
   "page_rename",
   "index",
-  "page_put",
-  "page_edit",
   "page_delete",
   "page_revert",
   "unlink",
   "remove_tag",
   "forget_fact",
-  "correct",
   "learned",
   "log_action",
   "skills_manage",
+  "page_kinds_change",
   "purge_deleted_pages",
   "jobs_cancel",
   "put_raw_data",

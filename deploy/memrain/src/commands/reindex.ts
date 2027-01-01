@@ -34,7 +34,7 @@
 import { Storage } from "../core/storage.ts";
 import { withStorage } from "./with-storage.ts";
 import { sweepVault, type SweepResult } from "../core/sweep.ts";
-import { sweepCodeRoots, type SweepCodeResult } from "../core/sweep-code.ts";
+import { configuredCodeRoots, sweepCodeRoots, type SweepCodeResult } from "../core/sweep-code.ts";
 import { loadConfig } from "../core/config.ts";
 import { buildRechunkPlan } from "../core/rechunk-plan.ts";
 import { applyRechunkPlan } from "../core/rechunk-apply.ts";
@@ -97,12 +97,7 @@ interface CodeReindexResult {
 }
 
 function parseCodePaths(opts: ReindexCommandOptions): string[] {
-  const explicit = opts.codePaths ?? process.env.MEMRAIN_CODE_PATHS;
-  if (!explicit || explicit.length === 0) return [];
-  return explicit
-    .split(",")
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
+  return configuredCodeRoots(opts.codePaths === undefined ? process.env : { MEMRAIN_CODE_PATHS: opts.codePaths });
 }
 
 function resolveVaultPath(

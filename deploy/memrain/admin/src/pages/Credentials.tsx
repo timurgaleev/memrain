@@ -7,6 +7,7 @@ import { errorSentence } from "../lib/error-text.ts";
 import { fmtAgo } from "../lib/format.ts";
 import { ClientMembers } from "./ClientMembers";
 import { ClientGrantEditor, toolSetWords, writerWords } from "../components/ClientGrant.tsx";
+import { CallerAddressesDialog } from "../components/CallerAddresses.tsx";
 import { Dialog } from "../components/Dialog.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
 import { CredentialReads } from "../components/CollectionChange.tsx";
@@ -77,9 +78,10 @@ const when = (iso: string | null) => (iso ? fmtAgo(iso, Date.now()) : "Never");
 export function CredentialsSection() {
   const list = useAsync<{ agents: CredentialRow[]; sources?: SourceChoice[] }>(() => api.agents(), []);
   const [modal, setModal] = useState<null | "api-key" | "client">(null);
-  const [editing, setEditing] = useState<{ row: CredentialRow; what: "name" | "length" | "addresses" | "people" | "permissions" } | null>(null);
+  const [editing, setEditing] = useState<{ row: CredentialRow; what: "name" | "used" | "length" | "addresses" | "people" | "permissions" } | null>(null);
   const [managing, setManaging] = useState<string | null>(null);
   const [error, setError] = useState("");
+  const [said, setSaid] = useState("");
   const [confirmUi, ask] = useConfirm();
   // Revoked rows are history: the working ones come first.
   const rows = [...(list.data?.agents ?? [])].sort((a, b) => Number(b.status === "active") - Number(a.status === "active"));
@@ -99,6 +101,7 @@ export function CredentialsSection() {
       danger: true,
     })) return;
     setError("");
+    setSaid("");
     try {
       if (app) await api.revokeClient(r.id);
       else await api.revokeApiKey(r.name, r.id);
@@ -106,6 +109,24 @@ export function CredentialsSection() {
       setError(`${nameOf(r)} was not revoked. ${errorSentence(e)}`);
     }
     // After a refusal too: the list may be an old one.
+    list.reload();
+  };
+
+  const signOut = async (r: CredentialRow) => {
+    if (!await ask({
+      title: `Sign everyone out of ${nameOf(r)}?`,
+      body: `Everyone signed in through it is signed out at once, on every device. The app stays with its permissions, and people can sign in again${r.tenant_mode === "enrollment" ? ", each with a new code from you" : ""}.`,
+      action: "Sign everyone out",
+      danger: true,
+    })) return;
+    setError("");
+    setSaid("");
+    try {
+      await api.signOutClient(r.id);
+      setSaid(`Everyone is signed out of ${nameOf(r)}.`);
+    } catch (e) {
+      setError(`It is not certain that everyone is signed out of ${nameOf(r)}. ${errorSentence(e)} Try again.`);
+    }
     list.reload();
   };
 
@@ -118,6 +139,7 @@ export function CredentialsSection() {
       </div>
 
       {error && <p className="error-text" role="alert">{error}</p>}
+      {said && <p role="status">{said}</p>}
       <Section state={list} isEmpty={(d) => d.agents.length === 0}
         emptyText="Nothing is connected yet. Add an app for Claude or ChatGPT, or create a key for a tool such as Cursor.">
         {() => (<>
@@ -165,6 +187,7 @@ export function CredentialsSection() {
                           </span>
                           <div className="page-actions">
                             <button className="btn btn-secondary btn-sm" onClick={() => setEditing({ row: r, what: "name" })}>Rename</button>
+                            <button className="btn btn-secondary btn-sm" onClick={() => setEditing({ row: r, what: "used" })}>Where it is used</button>
                             {r.auth_type === "oauth" && <button className="btn btn-secondary btn-sm" onClick={() => setEditing({ row: r, what: "length" })}>Sign-in length</button>}
                             {signIn && (
                               <button className="btn btn-secondary btn-sm" onClick={() => setEditing({ row: r, what: "addresses" })}>
@@ -172,6 +195,7 @@ export function CredentialsSection() {
                               </button>
                             )}
                             {signIn && r.tenant_mode === "enrollment" && <button className="btn btn-secondary btn-sm" onClick={() => setEditing({ row: r, what: "people" })}>Who signs in</button>}
+                            {signIn && <button className="btn btn-danger btn-sm" onClick={() => signOut(r)}>Sign everyone out</button>}
                             <button className="btn btn-danger btn-sm" onClick={() => revoke(r)}>Revoke</button>
                           </div>
                         </div>
@@ -193,6 +217,9 @@ export function CredentialsSection() {
         ? <ClientGrantEditor clientId={row.id} title={nameOf(row)} onClose={close} onSaved={list.reload} />
         : <TokenGrantView row={row} title={nameOf(row)} onClose={close} />)}
       {row && editing.what === "name" && <NameDialog row={row} title={nameOf(row)} onClose={close} onSaved={list.reload} />}
+      {row && editing.what === "used" && (
+        <CallerAddressesDialog title={nameOf(row)} load={() => api.callerAddresses(row.auth_type === "oauth" ? row.id : row.name)} onClose={close} />
+      )}
       {row && editing.what === "length" && <LengthDialog row={row} title={nameOf(row)} onClose={close} onSaved={list.reload} />}
       {row && editing.what === "addresses" && <AddressesDialog row={row} title={nameOf(row)} onClose={close} onSaved={list.reload} />}
       {row && editing.what === "people" && (

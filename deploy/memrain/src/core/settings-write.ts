@@ -38,6 +38,8 @@ import {
   redactConfigValue,
 } from "./runtime-config.ts";
 import { sourceSettingProblem } from "./owner-only.ts";
+import { forgetCallers } from "./request-log-retention.ts";
+import { CALLERS_KEY } from "../http/request-caller.ts";
 import { bootState, dbConfigDisabled } from "./settings-effective.ts";
 import { guardFallback, guardMode, guardRank, settingDef, type SettingApply, type SettingDef } from "./settings-registry.ts";
 
@@ -71,6 +73,8 @@ export interface WriteOutcome {
   /** The revision this batch stamped; null when nothing was written. */
   revision: number | null;
   results: WriteResult[];
+  /** Saved, but something that goes with it did not happen: a sentence for whoever saved. */
+  warning?: string;
 }
 
 export interface WriteOptions {
@@ -249,6 +253,8 @@ export async function writeSettings(
   const planned = changes.map((c) => plan(c, actor, opts));
   const results: WriteResult[] = planned.map((p) => ("ok" in p ? p : { key: p.change.key, ok: true, stored: null, removed: [], applied: "restart" }));
   if (planned.every((p) => "ok" in p)) return { ok: false, revision: null, results };
+  // What an earlier turning off could not delete must not come back with turning it on: that fails first.
+  if (planned.some((p) => !("ok" in p) && p.canon === CALLERS_KEY && p.value === "1")) await forgetCallers(engine);
   let revision: number | null = null;
   try {
     await engine.transaction(async (tx) => {
@@ -304,6 +310,14 @@ export async function writeSettings(
   // Committed: a live key runs the stored winner in this process from now on.
   const live = planned.filter((p, i): p is Planned => !("ok" in p) && results[i]!.ok && (results[i] as { applied?: string }).applied === "live");
   if (live.length > 0) await projectStoredWinners(engine, live.map((p) => p.canon));
+  // Turned off also takes away what was kept so far.
+  if (live.some((p) => p.canon === CALLERS_KEY)) {
+    try {
+      await forgetCallers(engine);
+    } catch {
+      return { ok: true, revision, results, warning: "The setting is off and no new addresses are kept, but those kept so far could not be deleted yet. Memrain tries again in the next nightly cleanup." };
+    }
+  }
   return { ok: true, revision, results };
 }
 

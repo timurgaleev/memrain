@@ -11,27 +11,24 @@ which one applies to their current task.
 | Surfacing advice where the brain tells the user something | Voice-gate the output: conversational register, calibrated confidence, no over-claiming. Pick the framing that fits the surface: pattern statement, nudge, forecast blurb, dashboard caption, morning pulse. |
 | Writing user-facing strings about the user's track record | Conversational, not academic. Friend, not doctor. Concrete numbers ("2 of 3 missed") over abstract metrics ("Brier 0.31"). Never use the phrase "according to your data." |
 | Reading the active calibration profile | `get_calibration_profile` — returns the user's per-domain hit-rate and confidence profile. Read it BEFORE weighting a take's conviction in synthesis. |
-| Grading or reviewing past takes | `takes_scorecard` for the aggregate view; `takes_calibration` for the confidence-vs-outcome breakdown; `list_takes` / `takes_search` to pull the raw rows. |
-| Resolving a take (it proved right/wrong/moot) | `set_take_status` with the verdict. Cite the evidence page in the resolution — an unevidenced verdict pollutes the calibration data. |
+| Grading or reviewing past takes | `takes_scorecard` for the aggregate view, per holder and per source (`few: true` means too few results to lean on); `takes_calibration` for the confidence-vs-outcome breakdown; `list_takes` / `takes_search` to pull the raw rows. |
+| The person states a prediction ("we will sign by March") | `takes_add` on the page it belongs to, `kind: "prediction"`, with the person as `holder`, `since` today and `until` the deadline they named. Without a deadline nobody is asked how it turned out. |
+| The person changed their mind about a take | `takes_supersede`: the old row is struck and kept, the new one is added. `takes_update` is for fixing the wording. |
+| Resolving a take (it proved right/wrong/moot) | `takes_resolve` with `quality` (`correct`, `incorrect`, `partial`, `unresolvable`) and the evidence page in `evidence` — an unevidenced verdict pollutes the calibration data. `set_take_status` only accepts or rejects a proposed take; it records no result. |
+| Finding what waits for a result | `list_takes` with `state: "overdue"`. |
 | Writing takes fences on pages | Follow the holder/weight contract in `_brain-filing-rules.md` (Takes attribution section). Weights on the 0.05 grid only. |
 
 ## When to surface a calibration warning
 
 The doctor checks (`run_doctor` / `memrain doctor`) that watch this loop:
 
-- `abandoned_threads` — informational. Count of high-conviction takes
-  (weight >= 0.7) older than 12 months that haven't been superseded or
-  linked to a follow-up. Always status='ok' with a count.
+- `abandoned-threads` — informational. Count of accepted high-conviction
+  takes (weight >= 0.7) older than 12 months that have no result and were not
+  replaced. Always status='ok' with a count.
 
-- `calibration_freshness` — warns when the active profile is older than
-  7 days. Hint: regenerate the profile (operator-side).
-
-- `grade_confidence_drift` — placeholder for confidence-vs-accuracy
-  correlation math. Currently reports the count of auto-applied verdicts
-  only. Don't add a noise threshold here until the math is in.
-
-- `voice_gate_health` — warns when voice-gate failure rate >= 30% over
-  the last 7 days. Hint: review the gate rubric.
+- `calibration-freshness` — warns when a profile is older than 7 days and
+  results came in after it: the nightly step that rewrites it is off or
+  failing (operator-side). Without new results an old profile is right.
 
 ## Auto-resolve posture
 
@@ -50,14 +47,13 @@ The judge runs on the utility tier (Haiku); disputed or high-stakes
 verdicts escalate to the synthesis tier (Sonnet). See
 `conventions/model-routing.md`.
 
-## Single-brain semantics
+## Whose record it is
 
-There is one brain and one operator, so there is no cross-instance profile
-fallback and no "from mounted brain" attribution. `get_calibration_profile`
-always answers from the local brain. If it returns empty, the profile
-hasn't been generated yet — say so plainly rather than inventing a track
-record. Subagents you spawn read the same single profile; no special
-scoping applies.
+`get_calibration_profile` and `takes_scorecard` answer from the sources you
+may read, so the record of a shared space is not one person's. Use
+`by_holder` of `takes_scorecard` for how often one person was right. If the
+profile comes back empty, there are not enough results yet — say so plainly
+rather than inventing a track record. Subagents you spawn read the same.
 
 ## Test seams
 

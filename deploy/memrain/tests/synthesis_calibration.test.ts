@@ -14,7 +14,7 @@ import {
   parseBiasTags,
   parsePatternStatements,
 } from "../src/core/synthesis/calibration.ts";
-import { getCalibrationProfile } from "../src/core/synthesis/reads.ts";
+import { getCalibrationProfile, getTakesCalibration, getTakesRecord, getTakesScorecard } from "../src/core/synthesis/reads.ts";
 import type { LlmFn } from "../src/core/llm/haiku.ts";
 
 let tmp: string;
@@ -144,19 +144,17 @@ describe("calibrationProfilePhase", () => {
   });
 
   it("writes a profile with scorecard + provenance once enough takes are graded", async () => {
-    await seedGradedTake("correct");
-    await seedGradedTake("correct");
-    await seedGradedTake("correct");
+    for (let i = 0; i < 4; i++) await seedGradedTake("correct");
     await seedGradedTake("incorrect");
     await seedGradedTake("partial");
 
     const r = await calibrationProfilePhase(engine, {
-      llmFn: fakeLlm("You called macro well — 3 of 5 held up."),
+      llmFn: fakeLlm("You called macro well — 4 of 5 held up."),
     });
     expect(r.profileWritten).toBe(true);
-    expect(r.totalGraded).toBe(5);
-    // accuracy = (correct + 0.5*partial) / resolved = (3 + 0.5) / 5 = 0.7
-    expect(r.accuracy).toBeCloseTo(0.7, 5);
+    expect(r.totalGraded).toBe(6);
+    // accuracy = correct / (correct + incorrect) = 4 / 5; the partial one is counted beside it
+    expect(r.accuracy).toBeCloseTo(0.8, 5);
     expect(r.patternStatements.length).toBeGreaterThan(0);
 
     const { rows } = await engine.query<{
@@ -165,13 +163,13 @@ describe("calibrationProfilePhase", () => {
       graded_take_ids: unknown;
       model_id: string;
     }>(`SELECT total_graded, correct, graded_take_ids, model_id FROM synth_calibration_profile`);
-    expect(Number(rows[0]?.total_graded)).toBe(5);
-    expect(Number(rows[0]?.correct)).toBe(3);
+    expect(Number(rows[0]?.total_graded)).toBe(6);
+    expect(Number(rows[0]?.correct)).toBe(4);
     expect(rows[0]?.model_id).toBe("fake-nova");
     const ids = rows[0]?.graded_take_ids;
     const parsed = typeof ids === "string" ? JSON.parse(ids) : ids;
     expect(Array.isArray(parsed)).toBe(true);
-    expect((parsed as unknown[]).length).toBe(5);
+    expect((parsed as unknown[]).length).toBe(6);
   });
 
   it("fails open — LLM error falls back to a template profile", async () => {
@@ -227,21 +225,22 @@ describe("calibration depth (Brier, partial_rate, grade_completion)", () => {
     await seedGradedTakeFull({ verdict: "correct", weight: 0.8 }); // (0.8-1)² = 0.04
     await seedGradedTakeFull({ verdict: "incorrect", weight: 0.2 }); // (0.2-0)² = 0.04
     await seedGradedTakeFull({ verdict: "incorrect", weight: 0.7 }); // (0.7-0)² = 0.49
+    await seedGradedTakeFull({ verdict: "incorrect", weight: 0.5 }); // (0.5-0)² = 0.25
     await seedGradedTakeFull({ verdict: "partial", weight: 0.5 }); // excluded
 
     const r = await calibrationProfilePhase(engine, { llmFn: fakeLlm("pattern") });
     expect(r.profileWritten).toBe(true);
     const p = r.profiles[0];
-    // Brier = (0.01 + 0.04 + 0.04 + 0.49) / 4 = 0.145
-    expect(p?.brier).toBeCloseTo(0.145, 6);
-    // partial_rate = partial / resolved = 1 / 5 = 0.2
-    expect(p?.partialRate).toBeCloseTo(0.2, 6);
+    // Brier = (0.01 + 0.04 + 0.04 + 0.49 + 0.25) / 5 = 0.166
+    expect(p?.brier).toBeCloseTo(0.166, 6);
+    // partial_rate = partial / resolved = 1 / 6
+    expect(p?.partialRate).toBeCloseTo(1 / 6, 6);
 
     const { rows } = await engine.query<{ brier: number; partial_rate: number }>(
       `SELECT brier, partial_rate FROM synth_calibration_profile`,
     );
-    expect(Number(rows[0]?.brier)).toBeCloseTo(0.145, 6);
-    expect(Number(rows[0]?.partial_rate)).toBeCloseTo(0.2, 6);
+    expect(Number(rows[0]?.brier)).toBeCloseTo(0.166, 6);
+    expect(Number(rows[0]?.partial_rate)).toBeCloseTo(1 / 6, 6);
   });
 
   it("records grade_completion = graded / total takes for the tenant", async () => {
@@ -310,5 +309,111 @@ describe("per-domain scorecards", () => {
     const ds = r.profiles[0]?.domainScorecards ?? {};
     expect(Object.keys(ds)).toEqual(["unclassified"]);
     expect(ds.unclassified?.n).toBe(5);
+  });
+});
+
+describe("what counts, and what is paid for", () => {
+  /** Counts the calls and keeps what was sent. */
+  function countingLlm(): { fn: LlmFn; sent: string[] } {
+    const sent: string[] = [];
+    return { sent, fn: async (input) => { sent.push(input.user); return fakeLlm("You called 4 of 5.")(input); } };
+  }
+
+  it("a person's result moves the profile and beats the model's verdict", async () => {
+    for (let i = 0; i < 4; i++) await seedGradedTake("correct");
+    await seedGradedTake("correct");
+    await seedUngradedTake();
+    // The model said "correct" about ct-N; the person says it was wrong. The ungraded one the person calls right.
+    await engine.query("UPDATE synth_takes SET resolved_quality = 'incorrect', resolved_outcome = false, resolved_at = now() WHERE take_key = $1", [`ct-${takeCounter - 1}`]);
+    await engine.query("UPDATE synth_takes SET resolved_quality = 'correct', resolved_outcome = true, resolved_at = now() WHERE take_key = $1", [`ct-ung-${takeCounter}`]);
+    const r = await calibrationProfilePhase(engine, { llmFn: fakeLlm("x") });
+    expect(r.accuracy).toBeCloseTo(5 / 6, 6);
+    expect((await getCalibrationProfile(engine))?.incorrect).toBe(1);
+  });
+
+  it("has one formula: right of right and wrong, with partly true beside it", async () => {
+    for (const v of [...Array.from<string>({ length: 6 }).fill("correct"), "incorrect", "incorrect", "partial"]) await seedGradedTake(v);
+    const r = await calibrationProfilePhase(engine, { llmFn: fakeLlm("x") });
+    expect(r.accuracy).toBeCloseTo(3 / 4, 6);
+    expect(r.profiles[0]?.accuracy).toBeCloseTo(r.profiles[0]!.domainScorecards.unclassified!.accuracy!, 6);
+    expect((await getTakesScorecard(engine)).accuracy).toBeCloseTo(3 / 4, 6);
+    expect((await getCalibrationProfile(engine))?.partial).toBe(1);
+  });
+
+  it("five undecided ones make no profile and no model call", async () => {
+    for (let i = 0; i < 5; i++) await seedGradedTake("unresolvable");
+    const llm = countingLlm();
+    const r = await calibrationProfilePhase(engine, { llmFn: llm.fn });
+    expect(r.skippedReason).toBe("insufficient_data");
+    expect(llm.sent).toEqual([]);
+  });
+
+  it("partly true ones have no side, so five of them make no profile and no model call", async () => {
+    for (let i = 0; i < 5; i++) await seedGradedTake("partial");
+    const llm = countingLlm();
+    expect((await calibrationProfilePhase(engine, { llmFn: llm.fn })).skippedReason).toBe("insufficient_data");
+    expect(llm.sent).toEqual([]);
+    for (let i = 0; i < 6; i++) await seedGradedTake("partial");
+    expect((await getTakesRecord(engine)).all).toMatchObject({ known: 11, partly: 11, accuracy: null, few: true });
+  });
+
+  it("a profile is gone with the takes it speaks of", async () => {
+    for (let i = 0; i < 6; i++) await seedGradedTake("correct");
+    await calibrationProfilePhase(engine, { llmFn: fakeLlm("x") });
+    await engine.query("UPDATE synth_takes SET active = false WHERE take_key = $1", [`ct-${takeCounter}`]);
+    expect((await getCalibrationProfile(engine))?.correct).toBe(6);
+    await engine.query("UPDATE synth_takes SET active = false");
+    expect(await getCalibrationProfile(engine)).toBeNull();
+  });
+
+  it("an older profile made of undecided ones is not shown", async () => {
+    await engine.query(`INSERT INTO synth_calibration_profile (source_id, total_graded, correct, incorrect, partial, unresolvable, accuracy, pattern_statements, bias_tags, graded_take_ids, model_id)
+      VALUES ('default', 25, 3, 1, 0, 21, 0.75, '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, 'm')`);
+    expect(await getCalibrationProfile(engine)).toBeNull();
+  });
+
+  it("facts, retired and rejected takes are not counted", async () => {
+    for (let i = 0; i < 5; i++) await seedGradedTake("correct");
+    for (const change of ["kind = 'fact'", "active = false", "status = 'rejected'"]) {
+      await seedGradedTake("incorrect");
+      await engine.query(`UPDATE synth_takes SET ${change} WHERE take_key = $1`, [`ct-${takeCounter}`]);
+    }
+    const r = await calibrationProfilePhase(engine, { llmFn: fakeLlm("x") });
+    expect(r.totalGraded).toBe(5);
+    expect(r.profiles[0]?.gradeCompletion).toBe(1);
+    const card = await getTakesScorecard(engine);
+    expect([card.total_takes, card.incorrect]).toEqual([5, 0]);
+    expect((await getTakesCalibration(engine)).reduce((n, b) => n + b.n, 0)).toBe(5);
+  });
+
+  it("a second run over the same results makes no model call and no new row; a new result does", async () => {
+    for (let i = 0; i < 5; i++) await seedGradedTake("correct");
+    const llm = countingLlm();
+    await calibrationProfilePhase(engine, { llmFn: llm.fn });
+    const first = llm.sent.length;
+    expect(first).toBeGreaterThan(0);
+    const again = await calibrationProfilePhase(engine, { llmFn: llm.fn });
+    expect(llm.sent.length).toBe(first);
+    expect(again.profiles[0]?.skippedReason).toBe("unchanged");
+    expect(again.errors).toEqual([]);
+    const count = async () => Number((await engine.query<{ n: number }>("SELECT count(*)::int AS n FROM synth_calibration_profile")).rows[0]!.n);
+    expect(await count()).toBe(1);
+    await seedGradedTake("incorrect");
+    await calibrationProfilePhase(engine, { llmFn: llm.fn });
+    expect(llm.sent.length).toBeGreaterThan(first);
+    expect(await count()).toBe(2);
+  });
+
+  it("the model gets the topics, and no common mistakes are asked for without one", async () => {
+    for (let i = 0; i < 5; i++) await seedGradedTakeFull({ verdict: "correct", weight: 0.9 });
+    const plain = countingLlm();
+    await calibrationProfilePhase(engine, { llmFn: plain.fn });
+    expect(plain.sent).toHaveLength(2); // the sentences and the check of their tone
+    await seedGradedTakeFull({ verdict: "incorrect", weight: 0.9, domain: "hiring" });
+    const topics = countingLlm();
+    await calibrationProfilePhase(engine, { llmFn: topics.fn });
+    expect(topics.sent[0]).toContain("hiring");
+    expect(topics.sent).toHaveLength(3);
+    expect(topics.sent[2]).toContain("hiring");
   });
 });

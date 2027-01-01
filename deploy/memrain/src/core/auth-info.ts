@@ -22,6 +22,7 @@
 import { OperationError } from "./operation-error.ts";
 import { LEGACY_NO_SOURCE_SENTINEL } from "./brand.ts";
 import type { TrustTier } from "./trust-tier.ts";
+import type { ToolList } from "../mcp/surface.ts";
 
 /**
  * Which credential a principal presented, by a reference that is not a bearer:
@@ -114,6 +115,8 @@ export interface AuthInfo {
    * means the full surface. It only ever hides tools (mcp/surface.ts).
    */
   toolSurface?: "starter" | "verbs" | "lookup";
+  /** Which tools the app is shown first (`tool_list` on its row); absent means every core tool. It refuses nothing (mcp/packs.ts). */
+  toolList?: ToolList;
   /**
    * The least trusted tier this credential may read (`min_trust` on the token
    * or client row, migration 186); absent means no floor (mcp/read-floor.ts).

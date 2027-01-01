@@ -3,7 +3,7 @@
  *
  * Reads recent "reflection" pages (slug prefix, within a lookback window), runs
  * ONE Sonnet call to surface themes that recur across >= min_evidence distinct
- * reflections, and writes one `patterns/<topic-slug>` page per theme (idempotent
+ * conversations (reflections drawn from one conversation count once), and writes one `patterns/<topic-slug>` page per theme (idempotent
  * via putPage).
  *
  * DELIBERATE design choices:
@@ -29,7 +29,7 @@
  * under MIN_INTERVAL_HOURS ago (the cycle runs every few hours, and every
  * reflections pass writes new evidence). It then sizes itself from the
  * recorded cost: n = budget headroom / (cost per reflection x 1.25), the newest
- * n reflections; when n is below min_evidence it skips as
+ * n reflections, one of each conversation first; when n is below min_evidence it skips as
  * `insufficient_cycle_budget` and counts the skip. Three skips in a row, or a
  * record older than a week, probe at min_evidence instead, so it cannot skip
  * forever. Deleting the row resets all of it.
@@ -79,6 +79,8 @@ interface ReflectionRef {
   title: string;
   excerpt: string;
   updatedAtMs: number;
+  /** The conversations it was drawn from. */
+  from: string[];
 }
 
 /** What the last completed run cost and consumed (config `patterns.last_run.<source>`). */
@@ -156,6 +158,27 @@ interface PatternDraft {
   evidence: string[];
 }
 
+/** The conversations a reflection was drawn from (its Sources list); one a person wrote is a conversation of its own. */
+function conversationsOf(slug: string, body: string): string[] {
+  const at = body.lastIndexOf("\n## Sources\n");
+  const from = at < 0 ? [] : [...body.slice(at).matchAll(/^- \[\[([^\]|#]{1,300})/gm)].map((m) => m[1]!);
+  return from.length > 0 ? [...new Set(from)] : [slug];
+}
+
+const conversations = (reflections: readonly ReflectionRef[]): Set<string> => new Set(reflections.flatMap((r) => r.from));
+
+/** The newest `n`, each conversation's newest first, so a trimmed run does not read one long conversation only. */
+function trimTo(reflections: readonly ReflectionRef[], n: number): ReflectionRef[] {
+  const seen = new Set<string>();
+  const first = new Set(reflections.filter((r) => {
+    const fresh = r.from.some((c) => !seen.has(c));
+    for (const c of r.from) seen.add(c);
+    return fresh;
+  }));
+  const picked = new Set([...first, ...reflections.filter((r) => !first.has(r))].slice(0, n));
+  return reflections.filter((r) => picked.has(r));
+}
+
 const SLUG_SEG = /^[a-z0-9][a-z0-9-]*$/;
 
 function patternsEnabled(): boolean {
@@ -209,6 +232,7 @@ async function gatherReflections(
     slug: r.slug,
     title: r.title ?? r.slug,
     excerpt: (r.markdown_body ?? "").slice(0, 600),
+    from: conversationsOf(r.slug, r.markdown_body ?? ""),
     updatedAtMs: new Date(r.updated_at).getTime(),
   }));
 }
@@ -235,13 +259,15 @@ ${existing.map((p) => `- ${p.topic} — ${sanitizeForPrompt(p.title, 120).text}`
 When a theme is one of these, reuse its topic_slug exactly: the page is rewritten with
 the new evidence. Never give a theme that already has a page a new topic_slug.
 `;
+  const number = new Map([...conversations(reflections)].map((c, i) => [c, i + 1]));
   const corpus = reflections
-    .map((r, i) => `### ${i + 1}. [[${r.slug}]] — ${sanitizeForPrompt(r.title, 120).text}\n${sanitizeForPrompt(r.excerpt, 600).text}`)
+    .map((r, i) => `### ${i + 1}. [[${r.slug}]] — ${sanitizeForPrompt(r.title, 120).text} (conversation ${r.from.map((c) => number.get(c)).join(", ")})\n${sanitizeForPrompt(r.excerpt, 600).text}`)
     .join("\n\n---\n\n");
   return `You surface recurring THEMES across a person's recent reflections.
 
 A "pattern" is a recurring theme, anxiety, decision pattern, relationship dynamic,
-or self-knowledge motif that appears in at least ${minEvidence} DISTINCT reflections.
+or self-knowledge motif that appears in at least ${minEvidence} DISTINCT reflections
+from at least ${minEvidence} DISTINCT conversations. Reflections with the same conversation number are one piece of evidence.
 NOT a single insight. NOT a list of unrelated topics. NOT a daily digest.
 
 Return ONLY a JSON array (no prose), each item:
@@ -251,7 +277,7 @@ Return ONLY a JSON array (no prose), each item:
   "body": "1-3 short paragraphs of markdown; cite the reflections as [[<slug>]] wikilinks",
   "evidence": ["<reflection slug>", "..."] // >= ${minEvidence} distinct reflection slugs
 }
-Emit [] if no theme has >= ${minEvidence} distinct reflections. Never invent a slug
+Emit [] if no theme has >= ${minEvidence} distinct reflections and conversations. Never invent a slug
 that is not in the reflections below.
 
 Today: ${today}. Reflections in scope: ${reflections.length}.
@@ -260,10 +286,11 @@ REFLECTIONS
 ${corpus}`;
 }
 
-function parsePatterns(text: string, validSlugs: Set<string>, minEvidence: number): PatternDraft[] {
+function parsePatterns(text: string, reflections: readonly ReflectionRef[], minEvidence: number): PatternDraft[] {
   const arr = parseModelJson(text, "[");
   if (!Array.isArray(arr)) return [];
   const out: PatternDraft[] = [];
+  const validSlugs = new Set(reflections.map((r) => r.slug));
   for (const it of arr) {
     if (typeof it !== "object" || it === null) continue;
     const o = it as Record<string, unknown>;
@@ -274,7 +301,7 @@ function parsePatterns(text: string, validSlugs: Set<string>, minEvidence: numbe
       ? Array.from(new Set(o.evidence.filter((s): s is string => typeof s === "string" && validSlugs.has(s))))
       : [];
     if (!SLUG_SEG.test(topic) || title.length === 0 || body.length === 0) continue;
-    if (evidence.length < minEvidence) continue;
+    if (evidence.length < minEvidence || conversations(reflections.filter((r) => evidence.includes(r.slug))).size < minEvidence) continue;
     out.push({ topic_slug: topic, title, body, evidence });
   }
   return out;
@@ -319,6 +346,10 @@ export async function patternsPhase(
   if (reflections.length < minEvidence) {
     return { ...base, reason: `only ${reflections.length} reflections (need >= ${minEvidence})` };
   }
+  const talks = conversations(reflections).size;
+  if (talks < minEvidence) {
+    return { ...base, reason: `${reflections.length} reflections from only ${talks} conversation(s) (need >= ${minEvidence})` };
+  }
 
   // Rows come newest first, so [0] is the evidence high-water mark.
   const newestEvidenceMs = reflections[0]!.updatedAtMs;
@@ -347,7 +378,7 @@ export async function patternsPhase(
   }
   // A trimmed run read only the newest reflections: it keeps the old evidence mark, so the next run reads them all.
   const trimmed = fit !== null && fit < reflections.length;
-  if (fit !== null) reflections = reflections.slice(0, fit);
+  if (fit !== null) reflections = trimTo(reflections, fit);
   const model = resolveFactsModel(opts.modelId);
   const sonnetFn = resolveSonnetFn(opts.sonnetFn, { modelId: model });
   const maxTokens = 1500;
@@ -388,8 +419,7 @@ export async function patternsPhase(
       else throw e;
     }
     base.spentUsd = budget.totalSpent();
-    const validSlugs = new Set(reflections.map((r) => r.slug));
-    drafts = parsePatterns(resp.text, validSlugs, minEvidence);
+    drafts = parsePatterns(resp.text, reflections, minEvidence);
   } catch (e) {
     budget.release(hold);
     return { ...base, ran: true, spentUsd: budget.totalSpent(), errors: [String(e instanceof Error ? e.message : e)] };

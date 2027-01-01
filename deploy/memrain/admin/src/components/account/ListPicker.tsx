@@ -150,7 +150,7 @@ const LISTS: Record<Exclude<PickerKind, "mail-folders" | "drive-folders" | "ms-f
   },
   repos: {
     container: "github_repo", one: "repository", many: "repositories",
-    legend: "Repositories to read", help: "The issues and pull requests of the ticked repositories are read, not their code.",
+    legend: "Repositories to read", help: "The issues and pull requests of the ticked repositories are read, with their comments and reviews, not their code.",
     unlisted: "Selected, not in the current list", loading: "Loading the GitHub repositories", save: "Save repositories",
     empty: "GitHub lists no repository for this token. On GitHub, give the token access to the repositories you want, then open this list again.",
     load: async (calls, a) => {

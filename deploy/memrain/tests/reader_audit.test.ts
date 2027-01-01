@@ -7,6 +7,9 @@ import { OAuthProvider } from "../src/core/oauth-provider.ts";
 import { inspectPageReaders } from "../src/core/reader-audit.ts";
 import { dispatchTool } from "../src/mcp/dispatch.ts";
 import { readsExactly } from "./helpers/collections.ts";
+import { junkPatternsOn } from "./helpers/junk-patterns.ts";
+
+junkPatternsOn();
 
 for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) {
   describe(`reader audit (${engine.name})`, () => {

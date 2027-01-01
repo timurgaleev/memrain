@@ -443,7 +443,8 @@ function probeEnabled(): boolean {
 function defaultBudget(): number {
   const raw = (process.env.MEMRAIN_PROBE_CONTRADICTIONS_BUDGET_USD ?? "").trim();
   const n = Number(raw);
-  return Number.isFinite(n) && n > 0 ? n : DEFAULT_BUDGET_USD;
+  // An explicit 0 is a real cap ("spend nothing"), not a fallback to the default.
+  return raw !== "" && Number.isFinite(n) && n >= 0 ? n : DEFAULT_BUDGET_USD;
 }
 
 /** Verdict-cache TTL in days (default 30; MEMRAIN_PROBE_VERDICT_TTL_DAYS). */

@@ -124,6 +124,30 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(await count(e)).toBe(before);
   });
 
+  it("may wait longer than the idle limit while the export file is written", async () => {
+    const plan = await planVersionPrune(e, { keep: 2 });
+    const taken = join(dir, "slow.jsonl");
+    writeFileSync(taken, "keep me");
+    let allowed = "";
+    const forward = (on: Engine, own: Partial<Engine>): Engine => new Proxy(on, {
+      get: (t, k) => {
+        const v: unknown = Reflect.get(own, k) ?? Reflect.get(t, k);
+        return typeof v === "function" ? v.bind(t) : v;
+      },
+    });
+    const watched = forward(e, {
+      transaction: (fn) => e.transaction((tx) => fn(forward(tx, {
+        query: async <T>(sql: string, params?: unknown[]) => {
+          const r = await tx.query<T>(sql, params);
+          if (sql.includes("FOR UPDATE OF v")) allowed = (await tx.query<{ s: string }>(`SELECT current_setting('idle_in_transaction_session_timeout') AS s`)).rows[0]!.s;
+          return r;
+        },
+      }))),
+    });
+    await expect(applyVersionPrune(watched, { keep: 2, expect: plan.plan_hash, exportPath: taken })).rejects.toThrow("nothing was deleted");
+    expect(allowed).toBe("10min");
+  });
+
   it("exports then deletes, doctor reports it, and restore returns the exact rows once", async () => {
     const snapshot = await allRows(e);
     expect((await checkPageVersionStorage(e)).detail).toContain("no versions pruned");

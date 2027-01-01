@@ -6,11 +6,12 @@
  * it and is framed as outside text by the shared chat renderer.
  *
  * A day's fingerprint covers what can change its page short of a reply edit:
- * each top-level message's text, edit stamp, subtype, author, files and
- * thread size and latest reply. An unchanged fingerprint means the day is
+ * each top-level message's text, edit stamp, subtype, author, files, forwards
+ * and thread size and latest reply. An unchanged fingerprint means the day is
  * not rebuilt, so its threads are never read.
  */
 import { createHash } from "node:crypto";
+import { withForwards } from "../chat-forward.ts";
 import type { ChatDay, ChatMessage } from "../model.ts";
 import type { SlackApiMessage, SlackChannelInfo, SlackUser } from "./api.ts";
 
@@ -66,12 +67,30 @@ export function slackText(text: string, userName: (id: string) => string): strin
 
 const MENTION_RE = /<@([UW][A-Z0-9]{1,30})(?:\|[^>]*)?>/g;
 
-/** Every user id a set of messages names: their authors and the people they mention. */
+interface SlackForward { user: string; name: string; text: string; ts: number }
+
+/**
+ * The messages `m` forwards. Slack's `fallback` stands in for missing words,
+ * without the `[date] name: ` it opens with.
+ */
+function forwardsOf(m: SlackApiMessage): SlackForward[] {
+  if (m.subtype === "tombstone" || !Array.isArray(m.attachments)) return [];
+  const words = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
+  return m.attachments.filter(a => a?.is_share === true).flatMap((a) => {
+    const name = words(a.author_name);
+    const text = words(a.text) || words(a.fallback).replace(/^\[[^\]]{0,100}\] /, "").replace(name === "" ? "" : `${name}: `, "");
+    return text === "" ? [] : [{ user: words(a.author_id), name, text, ts: Number(a.ts ?? Number.NaN) }];
+  });
+}
+
+/** Every user id a set of messages names: their authors, the people they mention, and both of these in what they forward. */
 export function userIds(messages: readonly SlackApiMessage[]): string[] {
   const ids = new Set<string>();
   for (const m of messages) {
-    if (m.user) ids.add(m.user);
-    for (const match of (m.text ?? "").matchAll(MENTION_RE)) ids.add(match[1]!);
+    for (const part of [{ user: m.user, text: m.text ?? "" }, ...forwardsOf(m)]) {
+      if (part.user) ids.add(part.user);
+      for (const match of part.text.matchAll(MENTION_RE)) ids.add(match[1]!);
+    }
   }
   return [...ids];
 }
@@ -95,10 +114,15 @@ export function addressedTo(self: string, messages: readonly SlackApiMessage[], 
 }
 
 export function dayFingerprint(channel: SlackChannelInfo, messages: readonly SlackApiMessage[]): string {
-  const rows = messages.map(m => [
-    m.ts, m.subtype ?? "", m.user ?? "", m.text ?? "", m.edited?.ts ?? "", m.reply_count ?? 0, m.latest_reply ?? "",
-    (m.files ?? []).map(f => f.name ?? f.title ?? ""), m.bot_profile?.name ?? m.username ?? "",
-  ]);
+  const rows = messages.map((m) => {
+    const forwards = forwardsOf(m);
+    return [
+      m.ts, m.subtype ?? "", m.user ?? "", m.text ?? "", m.edited?.ts ?? "", m.reply_count ?? 0, m.latest_reply ?? "",
+      (m.files ?? []).map(f => f.name ?? f.title ?? ""), m.bot_profile?.name ?? m.username ?? "",
+      // Only where there are any: a day without a forward keeps its stored fingerprint.
+      ...(forwards.length > 0 ? [forwards.map(f => [f.user, f.name, f.text, f.ts])] : []),
+    ];
+  });
   return createHash("sha256").update(JSON.stringify([RENDER_VERSION, channel.name, channel.isPrivate, rows])).digest("hex").slice(0, 32);
 }
 
@@ -112,14 +136,19 @@ function chatMessage(m: SlackApiMessage, users: ReadonlyMap<string, SlackUser>, 
   const name = m.user ? user?.name ?? m.user : m.bot_profile?.name ?? m.username ?? m.bot_id ?? "Unknown";
   const userName = (id: string) => users.get(id)?.name ?? id;
   const files = (m.files ?? []).map(f => `[file: ${(f.name ?? f.title ?? "attachment").replace(/[[\]]/g, " ")}]`);
-  const text = m.subtype === "tombstone"
+  const written = m.subtype === "tombstone"
     ? "(message deleted)"
     : [slackText(m.text ?? "", userName), ...files].filter(s => s !== "").join("\n");
+  const text = m.edited ? `${written} (edited)` : written;
+  const forwards = forwardsOf(m);
   return {
     id: m.ts,
     author: { name: `${name}${user?.deleted ? " (deactivated)" : ""}${bot ? " (bot)" : ""}`, email: null },
     ts: tsIso(m.ts),
-    text: m.edited ? `${text} (edited)` : text,
+    ...(forwards.length > 0 ? { earlierText: text } : {}),
+    text: withForwards(text, forwards.map(f => ({
+      from: users.get(f.user)?.name ?? (f.name || f.user || null), writtenAt: f.ts * 1000, text: slackText(f.text, userName),
+    }))),
     threadId,
     ...(self === null ? {} : { fromSelf: m.user === self }),
     ...(bot ? { bot: true } : {}),

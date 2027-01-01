@@ -232,6 +232,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await revertLaterThan(e, 220);
       // Removing a member is today's code: it also clears what 269 added.
       await e.exec(readFileSync(new URL("../src/core/migrations/269_digest_advice.sql", import.meta.url), "utf8"));
+      await e.exec(`CREATE TABLE standing_questions (member_id TEXT)`); // and a member's questions (237, 294)
       await registerSource(e, { id: "person-alice", kind: "other", pathPrefix: "/person-alice" });
       await seedMember(e, "alice", { personalSource: "person-alice" }, OPS);
       await seedMember(e, "bob", {}, OPS);

@@ -16,7 +16,7 @@
  */
 import { looksBinary } from "../core/binary-guard.ts";
 import { assertImportFits, lastImport, staysUnsaid, withCutNote, withPageTables } from "../core/cut-text.ts";
-import { documentFormat, extractText } from "../core/file-extract.ts";
+import { decodeText, documentFormat, extractText } from "../core/file-extract.ts";
 import { OperationError } from "../core/operation-error.ts";
 import { readFileSync } from "node:fs";
 import { basename, extname } from "node:path";
@@ -149,7 +149,7 @@ export async function runCapture(opts: CaptureCmdOptions): Promise<number> {
       console.error(`memrain capture: ${opts.file} is a binary file, not text — nothing captured`);
       return 1;
     } else {
-      body = raw.toString("utf-8");
+      body = decodeText(raw);
     }
   } else if (opts.stdin) {
     body = await (opts.readStdin ?? readAllStdin)();
@@ -172,6 +172,7 @@ export async function runCapture(opts: CaptureCmdOptions): Promise<number> {
       slug,
       markdown_body: text,
       written_by: "capture-cli",
+      ...(opts.file === undefined ? {} : { keepOwnText: true as const }),
       ...(opts.type ? { type: opts.type } : {}),
       ...(title ? { title } : {}),
       ...(opts.sourceId ? { source_id: opts.sourceId } : {}),

@@ -28,7 +28,8 @@ import {
 } from "./takes-fence.ts";
 import { contentHash16 } from "./atoms.ts";
 import { fenceBounds, hasFenceMarker } from "../fence-shared.ts";
-import { takeOwnerFilterSql } from "./takes-owner.ts";
+import { parseStatedHorizon } from "./take-horizon.ts";
+import { AUTO_RESOLVED_BY, takeOwnerFilterSql, takeRevisionSql, takeUnansweredSql } from "./takes-owner.ts";
 import { flagRowAt, holdIfQuarantined } from "../write-gate-rows.ts";
 
 /** Prompt-version marker for fence-derived rows — they never came from an LLM
@@ -97,13 +98,14 @@ export interface ResolveTakeOptions {
   /** When true, an already-resolved take is left untouched (the auto-resolve
    *  posture: a machine verdict never overwrites a human resolution). */
   onlyIfUnresolved?: boolean;
-  /** Internal in-flight grading pin; never resolve a revised claim. */
-  expectedClaim?: string;
+  /** The take as it was when it was answered (takeRevisionSql); one changed since is left alone. */
+  expectedRevision?: string;
 }
 
 /**
  * Write a resolution tuple onto a take, addressed by take_key. Only active
- * takes resolve. Returns whether a row was actually updated.
+ * takes resolve. A value, unit or source that is not given stays as a person
+ * wrote it. Returns whether a row was actually updated.
  */
 export async function resolveTake(
   engine: Engine,
@@ -121,13 +123,13 @@ export async function resolveTake(
     resolution.resolvedBy ?? null,
     resolution.resolvedAt ?? null,
     takeKey,
+    AUTO_RESOLVED_BY,
   ];
+  // What the program noted about its own answer does not explain a person's.
+  const kept = (column: string) => `CASE WHEN resolved_by IS DISTINCT FROM $9 THEN ${column} END`;
   let guard = "";
-  if (opts.onlyIfUnresolved) guard += " AND resolved_at IS NULL";
-  if (opts.expectedClaim !== undefined) {
-    params.push(opts.expectedClaim);
-    guard += ` AND claim_text = $${params.length}`;
-  }
+  if (opts.onlyIfUnresolved) guard += ` AND ${takeUnansweredSql("synth_takes")}`;
+  if (opts.expectedRevision !== undefined) guard += ` AND ${takeRevisionSql("synth_takes")} = $${params.push(opts.expectedRevision)}`;
   guard += takeOwnerFilterSql("synth_takes", params, opts);
   if (opts.holderAllowList !== undefined && !opts.holderAllowList.includes("*")) {
     params.push(opts.holderAllowList);
@@ -138,9 +140,9 @@ export async function resolveTake(
         SET resolved_at      = COALESCE($7::timestamptz, now()),
             resolved_quality = $1,
             resolved_outcome = $2,
-            resolved_value   = $3,
-            resolved_unit    = $4,
-            resolved_source  = $5,
+            resolved_value   = COALESCE($3, ${kept("resolved_value")}),
+            resolved_unit    = COALESCE($4, ${kept("resolved_unit")}),
+            resolved_source  = COALESCE($5, ${kept("resolved_source")}),
             resolved_by      = $6
       WHERE take_key = $8 AND active${guard}
     RETURNING id`,
@@ -212,11 +214,13 @@ export async function syncTakesFromFence(
     const { weight, clamped } = normalizeWeightForStorage(t.weight);
     if (clamped) result.weightsClamped += 1;
     const resolution = t.resolvedQuality !== undefined ? fenceResolution(t) : null;
+    // The deadline written in the table wins; else the one the claim states itself.
+    const until = t.untilDate ?? parseStatedHorizon(t.claim, t.sinceDate ?? null);
     const row = {
       take_key: fenceTakeKey(sourceRef, t.rowNum), source_ref: sourceRef, source_hash: contentHash16(t.claim),
       prompt_version: FENCE_PROMPT_VERSION, claim_text: t.claim, kind: t.kind, weight, status: "accepted",
       model_id: FENCE_MODEL_ID, holder: t.holder, active: t.active, row_num: t.rowNum,
-      since_date: t.sinceDate ?? null, until_date: t.untilDate ?? null,
+      since_date: t.sinceDate ?? null, until_date: until,
       resolved_at: resolution?.resolvedAt ?? null, resolved_quality: resolution?.quality ?? null,
       resolved_outcome: resolution?.outcome ?? null, resolved_value: t.resolvedValue ?? null,
       resolved_unit: t.resolvedUnit ?? null, resolved_source: t.resolvedEvidence ?? null, resolved_by: t.resolvedBy ?? null,
@@ -295,7 +299,7 @@ export async function syncTakesFromFence(
         t.active,
         t.rowNum,
         t.sinceDate ?? null,
-        t.untilDate ?? null,
+        until,
         resolution?.resolvedAt ?? null,
         resolution?.quality ?? null,
         resolution?.outcome ?? null,

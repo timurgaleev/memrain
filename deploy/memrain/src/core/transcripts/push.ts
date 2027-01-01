@@ -165,6 +165,12 @@ function isMessage(v: unknown): boolean {
   );
 }
 
+function readingFault(r: Record<string, unknown>): string | null {
+  if (r["title"] !== null && typeof r["title"] !== "string") return "a session title must be a string or null";
+  if (r["startedAt"] !== null && typeof r["startedAt"] !== "number") return "startedAt must be a number or null";
+  return Array.isArray(r["messages"]) && r["messages"].every(isMessage) ? null : "a session's messages are malformed";
+}
+
 /** The queued sessions, re-checked after the queue round-trip, or why not. */
 export function sessionsFromPayload(v: unknown): TranscriptSession[] | string {
   if (!Array.isArray(v) || v.length === 0) return "sessions must be a non-empty array";
@@ -175,9 +181,10 @@ export function sessionsFromPayload(v: unknown): TranscriptSession[] | string {
       return "a pushed session must be a codex or claude-code log";
     }
     if (typeof r["id"] !== "string" || r["id"] === "") return "a session needs an id";
-    if (r["title"] !== null && typeof r["title"] !== "string") return "a session title must be a string or null";
-    if (r["startedAt"] !== null && typeof r["startedAt"] !== "number") return "startedAt must be a number or null";
-    if (!Array.isArray(r["messages"]) || !r["messages"].every(isMessage)) return "a session's messages are malformed";
+    const earlier = r["earlier"];
+    if (earlier !== undefined && (earlier === null || typeof earlier !== "object")) return "a session's earlier reading must be an object";
+    const fault = readingFault(r) ?? (earlier === undefined ? null : readingFault(earlier as Record<string, unknown>));
+    if (fault !== null) return fault;
   }
   return v as TranscriptSession[];
 }

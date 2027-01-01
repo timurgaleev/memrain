@@ -282,6 +282,21 @@ function wellFormedJobCases(engine: () => Engine, tag: string): void {
       await engine().query(`DELETE FROM jobs WHERE id = $1`, [id]);
     }
   });
+
+  it(`starts a failed job again on the payload it had, or on the fresh one (${tag})`, async () => {
+    const q = new Queue(engine());
+    const id = fresh();
+    try {
+      await q.enqueue({ kind: id, id, payload: { text: "before" } });
+      for (const [opts, payload] of [[{}, { text: "before" }], [{ freshPayload: true }, { text: "nowq" }]] as const) {
+        await engine().query(`UPDATE jobs SET status = 'failed' WHERE id = $1`, [id]);
+        const { job, outcome } = await q.enqueueOrRevive({ kind: id, id, payload: { text: "now\u0000q" } }, opts);
+        expect([outcome, job.payload]).toEqual(["revived", payload]);
+      }
+    } finally {
+      await engine().query(`DELETE FROM jobs WHERE id = $1`, [id]);
+    }
+  });
 }
 
 describe("jsonb well-forming on PGLite", () => {

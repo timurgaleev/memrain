@@ -113,7 +113,7 @@ describe("putPage — first write", () => {
   it("rejects an unknown type by default", async () => {
     await expect(
       putPage(storage, { slug: "x", type: "spaceship" }),
-    ).rejects.toThrow(/KNOWN_PAGE_TYPES/);
+    ).rejects.toThrow(/no kind of page is called "spaceship"/);
   });
 
   it("accepts an ad-hoc type when allowAdHocType=true", async () => {

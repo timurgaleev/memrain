@@ -293,7 +293,7 @@ function rawMessage(v: unknown): RawMessage | null {
 /** A Gmail message as the provider-neutral shape. */
 export function normalizeGmailMessage(m: RawMessage): MailMessage {
   const p = m.payload;
-  const { text, isHtml } = extractBody(p);
+  const { text, isHtml, pieces } = extractBody(p);
   const precedence = partHeader(p, "Precedence").trim().toLowerCase();
   return {
     id: m.id,
@@ -305,6 +305,7 @@ export function normalizeGmailMessage(m: RawMessage): MailMessage {
     date: new Date(m.internalDateMs).toISOString(),
     bodyText: isHtml ? null : text,
     bodyHtml: isHtml ? text : null,
+    ...(pieces === undefined ? {} : { bodyPieces: pieces }),
     attachments: attachmentReceipts(p),
     listUnsubscribe: partHeader(p, "List-Unsubscribe") !== "",
     categories: m.labelIds.filter(l => l.startsWith("CATEGORY_")).map(l => l.slice("CATEGORY_".length).toLowerCase()),

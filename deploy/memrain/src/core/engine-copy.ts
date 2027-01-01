@@ -329,6 +329,8 @@ async function pinTextFormat(tx: Engine): Promise<void> {
 async function withSourceSnapshot<T>(src: Engine, fn: (snap: Engine) => Promise<T>): Promise<T> {
   return src.transaction(async (tx) => {
     await tx.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
+    // The snapshot waits while the destination is written and compared; it only reads, so it holds up no write.
+    if (tx.kind === "postgres") await tx.query("SET LOCAL idle_in_transaction_session_timeout = 0");
     await pinTextFormat(tx);
     const snap: Engine = {
       kind: tx.kind,

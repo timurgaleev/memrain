@@ -63,8 +63,9 @@
  *     one chronicle row (enrich-deterministic.ts). Until both are done the
  *     item is not settled, and one fetched again by its id stays held and due;
  *     a failure is recorded as an item failure, so the next run does it again;
- *   - a page retention detached for a person's edit (retention.ts) is never
- *     written again: its item settles on it unchanged;
+ *   - a page retention detached for a person's edit (retention.ts), or one a
+ *     person purged (purged-items.ts), is never written again: its item
+ *     settles on it unchanged;
  *   - retention: after the deletions, `sweepRetention` hard-deletes the
  *     account's pages whose last activity is older than their kind's window
  *     (retention.ts), at most 500 per run, past the same mass-delete guard:
@@ -79,6 +80,7 @@
  *     an app. While the runtime holds the app (`clientHeld`), a run asks the
  *     provider nothing.
  */
+import { purgedRootSql } from "../purged-root.ts";
 import { storageWithin, type Storage } from "../storage.ts";
 import type { Engine } from "../engine/interface.ts";
 import type { EmbedFn } from "../indexer.ts";
@@ -86,6 +88,7 @@ import { lockPageSlugs, putPage, type PutResult } from "../pages.ts";
 import { mirrorPage } from "../page-index.ts";
 import { syncWikilinksForPage } from "../links.ts";
 import { logIngest } from "../ingest-log.ts";
+import { imported, lastImports } from "../own-text.ts";
 import { databaseOperationError } from "../database-error.ts";
 import { OperationError, operationErrorTraits, PageNotFoundError } from "../operation-error.ts";
 import { getSource } from "../sources.ts";
@@ -94,14 +97,14 @@ import { assertImportFits, assertImportUnedited, lastImport, restoreTableMark } 
 import { assertPartsFree, PartAddressTakenError } from "../part-pages.ts";
 import { deadlockSafeTransaction } from "../retry.ts";
 import { CONNECTOR_PAGE_TYPES } from "./render.ts";
-import { sweepEchoes, withSecretDisposition, type SecretFinding } from "../secret-scan.ts";
+import { guardSecrets, sweepEchoes, withSecretDisposition, type SecretFinding } from "../secret-scan.ts";
 import { daySpendUsd, runWithSpendClient } from "../budget.ts";
 import { acquireWorkerLock, heartbeatWorkerLock, releaseWorkerLock } from "../jobs/worker-lock.ts";
 import type { ConnectorClient, ConnectorResponse, TokenSource } from "./client.ts";
 import { isDeterministicRefusal } from "./github.ts";
 import { credentialMeta, getAccount, type ConnectorAccount, type ConnectorAccountStatus } from "./accounts.ts";
 import { SENDAS_CHECKED_AT } from "./google/send-as.ts";
-import { deleteStaleParts, DETACHED_ORIGIN, massDeleteVerdict } from "./retention.ts";
+import { connectorWrote, deleteStaleParts, DETACHED_ORIGIN, massDeleteVerdict } from "./retention.ts";
 import {
   accountRef, OAUTH_CLIENT_ID, PROVIDER_TENANT_ID, PROVIDER_USER_ID, refScope, SENDAS_ALIASES, type ConnectorDataKind, type ConnectorService, type Person,
 } from "./model.ts";
@@ -144,6 +147,7 @@ import {
   claimDelete,
   dueHeldItems,
   holdStands,
+  longestWaiting,
   postponeHeldItem,
   releaseItemHolds,
   unclaimDelete,
@@ -235,6 +239,8 @@ export interface RenderedSyncItem {
    * the item's id.
    */
   sourceUrl?: string | null;
+  /** The item as earlier releases rendered it, when that differs: a page that still holds it is left so (`asStored`). */
+  earlier?: RenderedSyncItem;
   failure?: undefined;
   unchanged?: undefined;
   skipped?: undefined;
@@ -314,6 +320,8 @@ export type PageResult =
     checkpoint: string | null;
     /** No more pages in this run. */
     done: boolean;
+    /** The answer that ended this page early and ends the run (a rate limit, a refused token), once the items before it are stored. */
+    stopped?: ConnectorResponse;
     /**
      * The adapter spent its own allowance for this run (Teams transcripts
      * fetched per run): no more pages now, and the stream is not finished;
@@ -404,6 +412,8 @@ export interface RefetchContext {
 
 export interface SyncAdapter {
   streams(account: SyncAccount): string[];
+  /** Optional: read the news of the streams whose place has not moved for longest first, where one stream can spend a run's requests. */
+  longestWaitingFirst?: boolean;
   /**
    * Optional: streams only the provider can name (the document libraries of
    * the SharePoint sites an account lists), asked once per run and synced
@@ -494,6 +504,8 @@ export interface UpstreamDeletion {
   sourceId: string;
   externalId: string;
   pageSlug: string | null;
+  /** The item moved: the text hash of each page its notes were taken from. Nothing is deleted when one has another by now. */
+  copied?: ReadonlyMap<string, string>;
 }
 
 export interface AccountGateway {
@@ -1024,7 +1036,8 @@ class Run {
       // while a first listing waits, and in one run of a few, half stay for the old ones.
       const allowance = client.allowanceLeft?.() ?? null;
       this.leave = allowance !== null && (this.backfillingStreams.size > 0 || olderFirst(this.now())) ? Math.floor(allowance / 2) : 0;
-      await this.syncLive(client, streams);
+      const live = this.deps.adapter.longestWaitingFirst === true ? await longestWaiting(this.engine, this.account.id, streams) : streams;
+      await this.syncLive(client, live);
       const cut = this.leave > 0 && streams.some((st) => !this.liveDone.has(st) && !this.oldDue.has(st));
       // The backfill caps are shared: each backfilling stream gets an equal share of what is left, in turn, and
       // the streams that spent their share go round again for what the others left, until nothing is left. The
@@ -1044,7 +1057,7 @@ class Run {
       if (!this.fetchStopped && older !== null) await this.loadOlder(client, streams, older);
       if (cut) {
         this.leave = 0;
-        await this.syncLive(client, streams);
+        await this.syncLive(client, live);
       }
       this.liveRead = streams.every((st) => this.liveDone.has(st));
       // What follows (a shared page written again) is news.
@@ -1252,6 +1265,7 @@ class Run {
       }
       s.pages++;
       const settled = await this.processPage(res.items);
+      if (res.stopped !== undefined) this.fetchFailed(res.stopped);
       const { deletions = [], leftOut = [], missing = [], cleared = [], seen = [], scopeDeletions } = res;
       const marks = async (tx: Engine): Promise<void> => {
         this.result.counts.deletions_seen += await markDeletesPending(tx, this.account.id, deletions, this.date());
@@ -1645,18 +1659,21 @@ class Run {
         return null;
       }
     }
-    // Retention handed this page to the brain for a person's edit: the item still
-    // maps to it, but no later version of the item writes over it.
-    if (await this.detached(item.slug)) {
+    // Retention handed this page to the brain for a person's edit, or a person
+    // purged it: the item still maps to it, but no later version of it is written.
+    const closed = await this.closedTo(item.slug, row?.page_slug ?? null);
+    if (closed !== null) {
       // No copy writes this page any more, so none is asked to take it over.
-      await settle(item.slug, null, false, true);
+      await settle(closed, null, false, true);
       this.result.counts.pages_unchanged++;
-      return settled && sameVersion ? "replayed" : null;
+      return sameVersion && settledOn(row, closed) ? "replayed" : null;
     }
     let hash: string | null;
     const pages: LinkPage[] = [];
+    const copied = new Map<string, string>();
+    const stored = await this.asStored(item);
     try {
-      hash = await this.write(item, settled ? row.content_hash : null, pages);
+      hash = await this.write(stored, settled ? row.content_hash : null, pages, row?.page_slug ?? null, copied);
     } catch (e) {
       if (!(e instanceof OperationError)) throw e;
       return { externalId: item.externalId, version: item.version, code: e.code, message: e.message, deterministic: isDeterministicRefusal(e), adapterHold: e instanceof PartAddressTakenError };
@@ -1671,14 +1688,14 @@ class Run {
     if (row !== null && row.page_slug !== null && row.page_slug !== item.slug) {
       if (!(await this.holds())) throw new RunEnded();
       try {
-        await this.retireMovedPage(item.externalId, row.page_slug);
+        await this.retireMovedPage(item.externalId, row.page_slug, copied);
       } catch (e) {
         if (!(e instanceof OperationError)) throw e;
         return { externalId: item.externalId, version: item.version, code: "move_failed", message: "the item's previous page could not be retired", deterministic: false };
       }
     }
     await settle(item.slug, hash, true);
-    this.written.push({ item, pages, refetched });
+    this.written.push({ item: stored, pages, refetched });
     return null;
   }
 
@@ -1719,19 +1736,46 @@ class Run {
    * what the provider dropped. It goes through the upstream deletion path, a
    * recoverable soft delete, unless another live item still points at it. A
    * move replaces a page one for one, so the mass-delete guard does not apply.
+   * A note saved on it since its notes were copied stops that: the next run copies again.
    */
-  private async retireMovedPage(externalId: string, oldSlug: string): Promise<void> {
+  private async retireMovedPage(externalId: string, oldSlug: string, copied: ReadonlyMap<string, string>): Promise<void> {
     const handler = this.deps.onUpstreamDelete;
     if (handler === undefined || await pageSharedByLiveItem(this.engine, this.account.id, oldSlug, externalId)) return;
-    await handler(this.storage, { accountId: this.account.id, sourceId: this.account.sourceId, externalId, pageSlug: oldSlug }, this.fenced);
+    await handler(this.storage, { accountId: this.account.id, sourceId: this.account.sourceId, externalId, pageSlug: oldSlug, copied }, this.fenced);
   }
 
-  private async detached(slug: string): Promise<boolean> {
-    const r = await this.engine.query(
-      `SELECT 1 FROM pages WHERE slug = $1 AND source_id = $2 AND compiled_truth->>'origin' = $3`,
-      [slug, this.account.sourceId, DETACHED_ORIGIN],
+  /**
+   * The item as it is stored already. A new version is often only a label or a
+   * read mark, and its page may hold the text as an earlier release rendered
+   * it: written anew it would be embedded and read for facts again, for money.
+   * A thread with a new message matches neither rendering and gets the new one.
+   */
+  private async asStored(item: RenderedSyncItem): Promise<RenderedSyncItem> {
+    if (item.earlier === undefined) return item;
+    const body = this.tokens.size > 0 ? sweepEchoes(item.earlier.body, this.tokens, []) : item.earlier.body;
+    const doc = splitLargeDocument({ slug: item.slug, title: item.title, body, maxPartBytes: this.partBytes() });
+    const drafts = [doc.parent, ...doc.parts];
+    const { rows } = await this.engine.query<{ slug: string; body: string }>(
+      `SELECT slug, markdown_body AS body FROM pages WHERE slug = ANY($1::text[]) AND source_id = $2 AND deleted_at IS NULL`,
+      [drafts.map((d) => d.slug), this.account.sourceId],
     );
-    return r.rows.length > 0;
+    // A page somebody wrote on is compared by what its last import said.
+    const last = await lastImports(this.engine, drafts.map((d) => d.slug), `${WRITTEN_BY_PREFIX}${this.account.provider}`, null);
+    const holds = (text: string | undefined, body: string): boolean => text !== undefined && imported(text).trim() === body;
+    const now = new Map(rows.map((r) => [r.slug, r.body]));
+    return drafts.every((d) => {
+      const body = guardSecrets(d.body, `page '${d.slug}'`).text.trim();
+      return now.has(d.slug) && (holds(now.get(d.slug), body) || holds(last.get(d.slug)?.body, body));
+    }) ? item.earlier : item;
+  }
+
+  /** The page this item no longer writes: one retention detached, or one a person purged, now or at the address the item had before. */
+  private async closedTo(slug: string, before: string | null): Promise<string | null> {
+    const r = await this.engine.query<{ slug: string | null }>(
+      `SELECT COALESCE((SELECT slug FROM pages WHERE slug = $1 AND source_id = $2 AND compiled_truth->>'origin' = $3), ${purgedRootSql("$4::text[]", "$2")}) AS slug`,
+      [slug, this.account.sourceId, DETACHED_ORIGIN, before === null || before === slug ? [slug] : [slug, before]],
+    );
+    return r.rows[0]?.slug ?? null;
   }
 
   /**
@@ -1801,9 +1845,9 @@ class Run {
    * or null when the mirror failed. An unchanged page is mirrored again unless
    * `settledHash` (the hash this item last settled with) says it already was:
    * that covers a page whose earlier mirror failed. Every page mirrored is
-   * added to `pages`, for linkStored.
+   * added to `pages`, for linkStored. `before`: the address the item had, whose notes come along.
    */
-  private async write(item: RenderedSyncItem, settledHash: string | null, pages: LinkPage[]): Promise<string | null> {
+  private async write(item: RenderedSyncItem, settledHash: string | null, pages: LinkPage[], before: string | null, copied: Map<string, string>): Promise<string | null> {
     // A live connector token must never reach a page, whatever the scan disposition.
     const findings: SecretFinding[] = [];
     const body = this.tokens.size > 0 ? sweepEchoes(item.body, this.tokens, findings) : item.body;
@@ -1818,6 +1862,7 @@ class Run {
       ...doc.parts.map((draft, i) => ({ draft, truth: { ...item.truth, part_of: item.slug, part: i + 1 }, isPart: true })),
       { draft: doc.parent, truth: item.truth, isPart: false },
     ];
+    const left = before === null || before === item.slug ? null : await this.leftPages(before, item.slug, doc.parts.map((p) => p.slug), copied);
     const file = item.type === CONNECTOR_PAGE_TYPES.file;
     const cut = file && item.truth?.["truncated"] === true;
     // What a person wrote on a page that holds only a part of its document is kept, whatever comes next.
@@ -1831,12 +1876,12 @@ class Run {
       for (const part of doc.parts) await assertImportUnedited(tx, part.slug, this.account.sourceId, true);
       const within = storageWithin(tx);
       const written: PutResult[] = [];
-      for (const d of drafts) written.push(await this.put(within, d.draft, item.type, d.truth, d.isPart, partsFree));
+      for (const d of drafts) written.push(await this.put(within, d.draft, item.type, d.truth, left, partsFree, d.isPart));
       return written;
     });
     let hash: string | null = null;
     for (const [i, d] of drafts.entries()) {
-      const put = puts[i] ?? await this.put(this.storage, d.draft, item.type, d.truth, d.isPart, partsFree);
+      const put = puts[i] ?? await this.put(this.storage, d.draft, item.type, d.truth, left, partsFree, d.isPart);
       hash = await this.searchable(d.draft, put, d.isPart ? null : settledHash, pages);
       if (hash === null) return null;
     }
@@ -1849,12 +1894,28 @@ class Run {
     return hash;
   }
 
+  /** The page an item leaves and its parts, by the new page each of them goes to: a part with no successor, or one somebody renamed, goes to the item's page. Null when the old page is gone. `copied` gets their text hashes. */
+  private async leftPages(before: string, slug: string, parts: readonly string[], copied: Map<string, string>): Promise<Map<string, string[]> | null> {
+    const { rows } = await this.engine.query<{ slug: string; content_hash: string }>(
+      `SELECT p.slug, p.content_hash FROM pages p WHERE p.source_id = $1 AND (p.slug = $2 OR (p.compiled_truth->>'part_of' = $2 AND ${connectorWrote})) ORDER BY p.slug COLLATE "C"`,
+      [this.account.sourceId, before]);
+    if (!rows.some((r) => r.slug === before)) return null;
+    const to = new Map<string, string[]>();
+    for (const r of rows) {
+      copied.set(r.slug, r.content_hash);
+      const same = r.slug.startsWith(before) ? slug + r.slug.slice(before.length) : slug;
+      const at = parts.includes(same) ? same : slug;
+      to.set(at, [...to.get(at) ?? [], r.slug]);
+    }
+    return to;
+  }
+
   private partBytes(): number {
     return this.deps.maxPartBytes ?? Math.min(DEFAULT_SPLIT_PART_BYTES, pageMaxBytes() ?? DEFAULT_SPLIT_PART_BYTES);
   }
 
-  private async put(storage: Storage, draft: PageDraft, type: string, truth: Record<string, unknown> | undefined, isPart: boolean,
-    partsFree: (db: Engine, slugs: readonly string[]) => Promise<void>): Promise<PutResult> {
+  private async put(storage: Storage, draft: PageDraft, type: string, truth: Record<string, unknown> | undefined, left: ReadonlyMap<string, string[]> | null,
+    partsFree: (db: Engine, slugs: readonly string[]) => Promise<void>, isPart: boolean): Promise<PutResult> {
     const { slug, title, body } = draft;
     const put = await putPage(storage, {
       slug,
@@ -1867,6 +1928,8 @@ class Run {
       written_by: `${WRITTEN_BY_PREFIX}${this.account.provider}`,
       source_id: this.account.sourceId,
       outsideText: true,
+      keepOwnText: true,
+      ...(left !== null ? { movedFrom: left.get(slug) ?? [] } : {}),
       // A stretch of a document may be blank; the document as a whole is not (splitLargeDocument).
       ...(isPart ? { allowEmptyBody: true } : {}),
       beforeWrite: async (tx) => {

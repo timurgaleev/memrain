@@ -61,7 +61,8 @@ page written here. A raw dump of article text is step one, not "ingested".
 
 | Input | Route |
 |-------|-------|
-| Whole publication, feed URL, blog archive, "every post from X" | **this skill** |
+| The user's OWN blog, newsletter, podcast or YouTube channel | the built-in catalog (below), not a skill |
+| Somebody else's whole publication, feed URL, blog archive, "every post from X" | **this skill** |
 | Single article, essay or tweet URL | `idea-ingest` |
 | Video, audio, podcast, PDF, book, screenshot, repo | `media-ingest` |
 | Quick thought or link with no fetch | `capture` |
@@ -69,6 +70,19 @@ page written here. A raw dump of article text is step one, not "ingested".
 | Generic "ingest this" with the type unclear | `ingest` |
 
 If the job is "one URL in, one page out", it is not this skill.
+
+## The user's own publications
+
+Memrain reads these by itself. Once the address is in "Your publications"
+(under Connected accounts in the admin panel), every post, episode or video
+becomes one page under `works/` with its text, date and link, and the feed is
+read again every 6 hours, without a model and without your help.
+
+Ask whose publication it is when that is not clear. For the user's own one,
+send them there, or run `memrain works add <url>` for a single piece if you
+have the command line. Do not write a second set of pages under `sources/`.
+Use this skill for the user's own archive only when they want posts older than
+the ones their feed still lists.
 
 ## Contract
 
@@ -221,6 +235,7 @@ Enrichment handoff: N pages -> ingest-gate
 ## Anti-Patterns
 
 - Paywall workarounds: alternate endpoints, cookies or credentials.
+- Copying the user's own publications that the built-in catalog already keeps.
 - Walking a feed to ingest one article (that is `idea-ingest`).
 - Unpaced fetch loops against one host.
 - Fetching all 400 posts before reading the first five.

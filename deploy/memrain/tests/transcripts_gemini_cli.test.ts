@@ -99,6 +99,96 @@ describe("gemini-cli adapter", () => {
   });
 });
 
+// Value: protects=what was said in a chat the CLI shortened for its model; fails_when=an edit of what the model is sent counts as
+// a turn taken back, or a summary or a copied turn counts as said.
+describe("gemini-cli history the model is sent", () => {
+  const START = Date.parse("2026-12-09T10:00:00Z");
+  const at = (ms: number) => new Date(START + ms).toISOString();
+  const said = (id: string, type: "user" | "gemini", content: string, ms: number) => ({ id, type, content, timestamp: at(ms) });
+  const minute = 60_000;
+  const old = [
+    said("t1", "user", "first question", 0), said("t2", "gemini", "first answer", minute),
+    said("t3", "user", "second question", 2 * minute), said("t4", "gemini", "second answer", 3 * minute),
+  ];
+  const summary = (n: number, ms: number) => [
+    said(`s${n}`, "user", `<state_snapshot>summary ${n}</state_snapshot>`, ms),
+    said(`k${n}`, "gemini", "Got it. Thanks for the additional context!", ms + 1),
+  ];
+  const copies = (n: number, ms: number) => [said(`c${n}a`, "user", "second question", ms + 2), said(`c${n}b`, "gemini", "second answer", ms + 3)];
+  const removeIds = (...ids: string[]) => ({ $patch: { removeIds: ids } });
+  const parse = (...records: unknown[]) => parseGeminiCliSession([{ sessionId: "g", startTime: at(0), kind: "main" }, ...records]).sessions[0]!;
+  const texts = (...records: unknown[]) => parse(...records).messages.map((m) => m.text);
+  const WHOLE = ["first question", "first answer", "second question", "second answer"];
+  const shortened = [...old, ...summary(1, 4 * minute), ...copies(1, 4 * minute), removeIds("t1", "t2", "t3", "t4")];
+
+  it("keeps the turns a summary replaced, once, and not the summary", () => {
+    const s = parse(...shortened, said("t5", "user", "third question", 5 * minute));
+    expect(s.messages.map((m) => [m.id, m.text])).toEqual([["t1", WHOLE[0]!], ["t2", WHOLE[1]!], ["t3", WHOLE[2]!], ["t4", WHOLE[3]!], ["t5", "third question"]]);
+    expect(s.title).toBe("first question");
+    // A page saved from this log before shows them: they are named, so it loses them.
+    expect(s.removed!.map((m) => m.text)).toEqual(expect.arrayContaining(["<state_snapshot>summary 1</state_snapshot>", "Got it. Thanks for the additional context!", "second question"]));
+  });
+
+  it("does the same for a whole list, for a second summary and for a history written anew", () => {
+    expect(texts(...old, { $set: { messages: [...summary(1, 4 * minute), ...copies(1, 4 * minute)] } })).toEqual(WHOLE);
+    expect(texts(...old, { $set: { messages: [old[2], old[3], ...summary(1, 4 * minute)] } })).toEqual(WHOLE);
+    expect(texts(...shortened, ...summary(2, 6 * minute), ...copies(2, 6 * minute), removeIds("s1", "k1", "c1a", "c1b"))).toEqual(WHOLE);
+    expect(texts(...old, ...old.map((m, i) => ({ ...m, id: `n${i}`, timestamp: at(5 * minute + i) })), removeIds("t1", "t2", "t3", "t4"))).toEqual(WHOLE);
+  });
+
+  it("keeps a question asked again after the summary", () => {
+    expect(texts(...shortened, said("t5", "user", "first question", 6 * minute))).toEqual([...WHOLE, "first question"]);
+  });
+
+  it("keeps the longer text of a turn a list carries shortened", () => {
+    const cut = { ...old[1]!, content: "first" };
+    expect(texts(...old, { $set: { messages: [old[0], cut, old[2], old[3]] } })).toEqual(WHOLE);
+  });
+
+  // Value: protects=a correction by the person; fails_when=the longer text before it is read as what was said.
+  it("reads the text a message was replaced with, also through a copy and when it is shorter", () => {
+    const s = parse(...old, { $patch: { updates: [{ id: "t3", content: "stop" }] } });
+    expect(s.messages.map((m) => m.text)).toEqual(["first question", "first answer", "stop", "second answer"]);
+    expect(s.removed!.map((m) => [m.id, m.text])).toEqual([["t3", "second question"]]);
+    expect(texts(...shortened, { $patch: { updates: [{ id: "c1a", content: "stop" }] } })).toEqual(["first question", "first answer", "stop", "second answer"]);
+    expect(texts(...old, { $patch: { updates: [{ id: "t3", content: "" }] } })).toEqual(WHOLE);
+  });
+
+  // Value: protects=an import of a very long log; fails_when=each removed message is looked for among all others.
+  it("stays quick with many removals and a large summary", () => {
+    const n = 20_000;
+    const later = Array.from({ length: n }, (_, i) => said(`l${i}`, "user", `later ${i}`, (i + 2) * minute));
+    const one = Array.from({ length: n }, (_, i) => [said(`x${i}`, "user", `question ${i}`, i * minute), removeIds(`x${i}`)]).flat();
+    const many = Array.from({ length: n }, (_, i) => said(`o${i}`, i % 2 ? "gemini" : "user", `line ${i}`, i));
+    const again = many.slice().reverse().map((m, i) => ({ ...m, id: `n${i}`, timestamp: at((n + 1) * minute + 2) }));
+    const from = performance.now();
+    // The same removal written again and again, a long chat behind it.
+    expect(parse(said("gone", "user", "first", minute), removeIds("gone"), ...later, ...Array.from({ length: n }, () => removeIds("gone"))).messages).toHaveLength(n + 1);
+    expect(parse(...one).messages).toHaveLength(n);
+    expect(parse(...many, ...summary(1, (n + 1) * minute), ...again, removeIds(...many.map((m) => m.id))).messages).toHaveLength(n);
+    expect(performance.now() - from).toBeLessThan(3_000);
+  });
+
+  it("takes back what the user rewound to, also through a copy", () => {
+    expect(texts(...old, { $rewindTo: "t3" }, said("t5", "user", "other question", 5 * minute))).toEqual(["first question", "first answer", "other question"]);
+    const s = parse(...shortened, said("t5", "user", "third question", 5 * minute), { $rewindTo: "c1a" });
+    expect(s.messages.map((m) => m.text)).toEqual(["first question", "first answer"]);
+    expect(s.removed!.map((m) => m.text)).toContain("third question");
+  });
+
+  it("keeps a request that was cancelled", () => {
+    const asked = said("t5", "user", "a cancelled question", 5 * minute);
+    expect(texts(...old, asked, { $rewindTo: "t5" }, { $set: { lastUpdated: at(6 * minute) } })).toEqual([...WHOLE, "a cancelled question"]);
+    expect(texts(...old, asked, removeIds("t5"))).toEqual([...WHOLE, "a cancelled question"]);
+  });
+
+  it("does not show a summary without the turns it stands for as the person's words", () => {
+    const s = parse(...summary(1, 0), said("t5", "user", "third question", 5 * minute));
+    expect(s.messages.map((m) => m.speaker)).toEqual(["Gemini", "Gemini", "User"]);
+    expect(s.title).toBe("third question");
+  });
+});
+
 describe("memrain transcripts ingest (gemini-cli)", () => {
   const root = mkdtempSync(join(tmpdir(), "memrain-gemini-cli-"));
   const cfgPath = join(root, ".memrain", "config.json");

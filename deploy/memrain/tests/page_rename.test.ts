@@ -7,12 +7,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Storage } from "../src/core/storage.ts";
-import { appendPage, getPage, putPage, renamePage, pageVersions } from "../src/core/pages.ts";
+import { appendPage, deletePage, getPage, putPage, renamePage, pageVersions } from "../src/core/pages.ts";
 import { addLink, graphNeighbors } from "../src/core/links.ts";
 import { addTag, getTags } from "../src/core/tags.ts";
 import { resolveSlugWithAlias } from "../src/core/slug-aliases.ts";
-import { deletePage } from "../src/core/pages.ts";
 import { purgeDeletedPages } from "../src/core/pages-purge.ts";
+import { entityPageOf, isRejectedPair, readRejections, recordRejection, scanEntityPages } from "../src/core/entity-duplicates.ts";
 import { pageThreadRef } from "../src/core/loops/conversations.ts";
 
 let tmp: string;
@@ -51,6 +51,36 @@ describe("renamePage", () => {
     ] as const) {
       expect([table, (await e.query(`SELECT ${column} AS slug FROM ${table} WHERE ${column} LIKE 'meetings/%'`)).rows]).toEqual([table, [{ slug: "meetings/b" }]]);
     }
+  });
+
+  // Value: protects=the owner's "these are different people" and their answers about learned things; fails_when=a rename
+  // brings the same question back, or the note loses the page; why_new=two people without an e-mail are kept apart by name alone.
+  it("takes the 'different people' decision and the learned items along, whichever page is renamed", async () => {
+    const e = storage.engine();
+    for (const slug of ["people/anna", "people/anna-l"]) await putPage(storage, { slug, type: "person", title: "Anna Lee", markdown_body: "x" });
+    const scan = () => scanEntityPages(e, {});
+    const first = await scan();
+    await recordRejection(e, entityPageOf(first, "default", "people/anna")!, entityPageOf(first, "default", "people/anna-l")!, "owner");
+    await e.exec(`
+      INSERT INTO learned_items (source_id, kind, target_key, subject_slug, detail, happened_at, state, decided_at) VALUES
+        ('default', 'page_filled', 'people/anna#1', 'people/anna', '{"version": 1}', now(), 'kept', now()),
+        ('default', 'fact_added', '7', 'people/anna', NULL, now(), 'pending', NULL),
+        ('default', 'duplicate_to_confirm', 'dedupe/x', 'people/anna', '{"members": ["people/anna", "people/anna-l"]}', now(), 'pending', NULL),
+        ('default', 'fact_added', '8', 'people/anna-l', NULL, now(), 'pending', NULL);`);
+    // Sorts after the other page now, so the two sides of the pair change places.
+    expect((await renamePage(storage, "people/anna", "people/zoe")).renamed).toBe(true);
+    const pairs = async () => (await e.query(`SELECT a_slug, b_slug FROM entity_dedupe_rejections`)).rows;
+    expect(await pairs()).toEqual([{ a_slug: "people/anna-l", b_slug: "people/zoe" }]);
+    const now = await scan();
+    expect(isRejectedPair(await readRejections(e), entityPageOf(now, "default", "people/zoe")!, entityPageOf(now, "default", "people/anna-l")!)).toBe(true);
+    expect((await e.query(`SELECT target_key, subject_slug, detail->'members' AS members FROM learned_items ORDER BY id`)).rows).toEqual([
+      { target_key: "people/zoe#1", subject_slug: "people/zoe", members: null },
+      { target_key: "7", subject_slug: "people/zoe", members: null },
+      { target_key: "dedupe/x", subject_slug: "people/zoe", members: ["people/zoe", "people/anna-l"] },
+      { target_key: "8", subject_slug: "people/anna-l", members: null },
+    ]);
+    expect((await renamePage(storage, "people/anna-l", "people/anna-lee")).renamed).toBe(true);
+    expect(await pairs()).toEqual([{ a_slug: "people/anna-lee", b_slug: "people/zoe" }]);
   });
 
   // Value: protects=a mute of one recording staying that recording's own; fails_when=a page moved onto the name of a

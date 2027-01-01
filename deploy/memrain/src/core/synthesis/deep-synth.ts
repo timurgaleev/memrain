@@ -5,20 +5,19 @@
  * `runThink` pipeline (GATHER → SYNTHESIZE) over a small set of standing
  * questions and REPORTS across the corpus with citations.
  *
- * Standing questions: supplied explicitly, else the owner's own questions
- * (standing_questions, oldest first) and then the top `synth_concepts` titles
+ * Standing questions: supplied explicitly, else the top `synth_concepts` titles
  * (memrain's own primitive — listConcepts) treated as questions. A question
- * whose answer the owner pinned is never asked, and its page never rewritten
- * (standing-questions.ts); the pin is checked again right before each save. The auto-think
- * phase runs `think` over each question, budget-capped, default-OFF, and (by
- * default) returns/stages the syntheses rather than committing them. Questions
- * come from memrain's synth_concepts read, and a BudgetTracker driven through a
+ * somebody saved is answered by auto-think.ts alone, under its own switch and
+ * limit, and takes no place here, also when a topic has the same name. A
+ * supplied question whose answer the owner pinned is never asked, and its page
+ * never rewritten (standing-questions.ts); the pin is checked again right
+ * before each save. Questions come from memrain's synth_concepts read, and a BudgetTracker driven through a
  * recording wrapper holds the SHARED cap across every question without touching
  * runThink.
  *
  * The syntheses are RETURNED; with `persistSourceId` (the cycle sets it) each is
- * also saved as its standing page synthesis/<question-slug>, rewritten on each
- * run, through the same writer `think --save` uses. No new schema, no migration. Opt-in (MEMRAIN_DEEP_SYNTH),
+ * also saved as its standing page synthesis/<question-slug>, rewritten when what
+ * it reads changed (answer-evidence.ts), through the same writer `think --save` uses. Opt-in (MEMRAIN_DEEP_SYNTH),
  * USD-budget-capped, Sonnet injected via `sonnetFn`; NO live Bedrock in tests.
  */
 import type { Storage } from "../storage.ts";
@@ -28,8 +27,9 @@ import { resolveModel } from "../llm/resolve-model.ts";
 import { BudgetTracker, BudgetExhausted, runAsPath, type BudgetHold } from "../budget.ts";
 import { runThink, type ThinkSynthesis, type ThinkResult } from "./think.ts";
 import { listConcepts } from "./reads.ts";
-import { keepsStandingPage, persistThinkSynthesis, readsForPageIn, standingSynthesisSlug } from "./think-persist.ts";
-import { ownerStandingQuestions, pinnedStandingSlugs, refuseIfPinned, StandingAnswerPinned } from "./standing-questions.ts";
+import { answeredFrom, removedAnswers } from "./answer-evidence.ts";
+import { ownerReadsForPageIn, standingSynthesisSlug } from "./think-persist.ts";
+import { MAX_SAVED_QUESTIONS, pinnedStandingSlugs, savedQuestionSlugs, saveStandingAnswer, StandingAnswerPinned } from "./standing-questions.ts";
 
 export const DEEP_SYNTH_PROMPT_VERSION = "v1-sonnet";
 
@@ -77,9 +77,11 @@ export interface DeepSynthOptions {
   signal?: AbortSignal;
   /**
    * Save each synthesis as its standing page (synthesis/<question-slug>) in this
-   * source, rewritten on each run. Unset: the syntheses are only returned.
+   * source, rewritten when what it reads changed. Unset: the syntheses are only returned.
    */
   persistSourceId?: string;
+  /** Ask again although nothing it reads changed. */
+  force?: boolean;
 }
 
 export interface DeepSynthResult {
@@ -87,6 +89,8 @@ export interface DeepSynthResult {
   reason?: string;
   /** Standing questions actually dispatched (may be < available on budget-out). */
   questionsAsked: number;
+  /** Questions whose saved answer still rests on the same notes: no model was asked. */
+  unchanged: number;
   /** One entry per question that produced a non-empty synthesis. */
   syntheses: DeepSynthItem[];
   spentUsd: number;
@@ -103,7 +107,8 @@ function liveEnabled(): boolean {
 function defaultBudget(): number {
   const raw = (process.env["MEMRAIN_DEEP_SYNTH_BUDGET_USD"] ?? "").trim();
   const n = Number(raw);
-  return Number.isFinite(n) && n > 0 ? n : DEFAULT_BUDGET_USD;
+  // An explicit 0 is a real cap ("spend nothing"), not a fallback to the default.
+  return raw !== "" && Number.isFinite(n) && n >= 0 ? n : DEFAULT_BUDGET_USD;
 }
 
 function defaultMaxQuestions(): number {
@@ -167,24 +172,32 @@ async function deepSynthRun(
     .map((q) => (typeof q === "string" ? q.trim() : ""))
     .filter((q) => q.length > 0);
   const engine = storage.engine();
-  const candidates = supplied.length > 0
-    ? supplied
-    : [...await ownerStandingQuestions(engine, maxQuestions), ...await deriveStandingQuestions(storage, maxQuestions)];
-  // One question per answer page, and none the owner pinned.
-  const pinned = await pinnedStandingSlugs(engine, candidates.map(standingSynthesisSlug));
-  const bySlug = new Map<string, string>();
-  for (const q of candidates) {
-    const slug = standingSynthesisSlug(q);
-    if (!pinned.has(slug) && !bySlug.has(slug)) bySlug.set(slug, q);
+  const named = (question: string) => ({ slug: standingSynthesisSlug(question), question });
+  let candidates = supplied.map(named);
+  if (supplied.length === 0) {
+    const topics = (await deriveStandingQuestions(storage, maxQuestions + MAX_SAVED_QUESTIONS)).map(named);
+    const asSaved = await savedQuestionSlugs(engine, topics.map((t) => t.slug));
+    candidates = topics.filter((t) => !asSaved.has(t.slug)).slice(0, maxQuestions);
   }
-  const questions = [...bySlug.values()].slice(0, maxQuestions);
+  // One question per answer page, and none the owner pinned or removed.
+  const slugs = candidates.map((c) => c.slug);
+  const pinned = await pinnedStandingSlugs(engine, slugs);
+  const removed = opts.persistSourceId === undefined ? new Set<string>() : await removedAnswers(engine, slugs);
+  const bySlug = new Map<string, string>();
+  for (const { slug, question } of candidates) {
+    if (!pinned.has(slug) && !removed.has(slug) && !bySlug.has(slug)) bySlug.set(slug, question);
+  }
+  const questions = [...bySlug].slice(0, maxQuestions);
 
   if (questions.length === 0) {
-    return { ...blank("no standing questions (none of the owner's unpinned, empty synth_concepts, none supplied)"), ran: true };
+    return { ...blank("no standing questions (empty synth_concepts, none supplied)"), ran: true };
   }
 
   const modelId = resolveModel("deep", opts.modelId);
-  const budget = opts.budget ?? new BudgetTracker(opts.maxBudgetUsd ?? defaultBudget(), "deep-synth");
+  const cap = opts.maxBudgetUsd ?? defaultBudget();
+  // Before the search, which has a price of its own.
+  if (opts.budget === undefined && cap <= 0) return { ...blank("the limit is 0 (MEMRAIN_DEEP_SYNTH_BUDGET_USD)"), budgetExhausted: true };
+  const budget = opts.budget ?? new BudgetTracker(cap, "deep-synth");
 
   // Recording wrapper: charge each real (paid) call to the SHARED phase budget
   // AFTER it returns, so the cap holds across questions without editing runThink.
@@ -207,13 +220,14 @@ async function deepSynthRun(
   };
 
   // An answer that is not saved goes to the operator alone.
-  const reads = opts.persistSourceId === undefined ? { fenceOwnerOnly: false } : await readsForPageIn(storage.engine(), opts.persistSourceId);
+  const reads = opts.persistSourceId === undefined ? { fenceOwnerOnly: false } : await ownerReadsForPageIn(storage.engine(), opts.persistSourceId);
   const syntheses: DeepSynthItem[] = [];
   const saved: string[] = [];
   let questionsAsked = 0;
+  let unchanged = 0;
   let budgetExhausted = false;
 
-  for (const question of questions) {
+  for (const [slug, question] of questions) {
     if (opts.signal?.aborted) break;
     // Pre-flight: don't dispatch a paid think when the worst-case cost would
     // breach the shared cap (also stops unpriced models — reserve → null).
@@ -223,7 +237,6 @@ async function deepSynthRun(
       break;
     }
     questionHold = hold;
-    questionsAsked += 1;
     let res: Awaited<ReturnType<typeof runThink>>;
     try {
       res = await runThink(storage, {
@@ -235,6 +248,7 @@ async function deepSynthRun(
         // webhook pages) stays out of an unattended paid prompt.
         minTrust: "agent",
         fenceModelOptOut: true,
+        ...(opts.persistSourceId !== undefined ? { sameEvidence: async (hash: string) => opts.force !== true && await answeredFrom(engine, slug, hash) } : {}),
         ...(opts.k !== undefined ? { k: opts.k } : {}),
         ...(opts.pagesFn ? { pagesFn: opts.pagesFn } : {}),
       });
@@ -242,6 +256,11 @@ async function deepSynthRun(
       // A question whose call failed before costing gives its hold back.
       budget.release(hold);
     }
+    if (res.unchanged) {
+      unchanged += 1;
+      continue;
+    }
+    questionsAsked += 1;
     if (res.synthesis) {
       syntheses.push({
         question,
@@ -253,13 +272,8 @@ async function deepSynthRun(
       });
       if (opts.persistSourceId !== undefined) {
         try {
-          const slug = standingSynthesisSlug(question);
-          // Pinned while the question ran: the owner's answer stays. Asked under the pin lock in the save's own
-          // transaction, so a pin cannot land between the check and the write.
-          const page = (await keepsStandingPage(engine, slug, opts.persistSourceId, res)) ? null : await persistThinkSynthesis(storage, {
-            question, result: res, sourceId: opts.persistSourceId, slug, withinWrite: (tx) => refuseIfPinned(tx, slug),
-          });
-          if (page?.slug) saved.push(page.slug);
+          // Pinned while the question ran: the owner's answer stays.
+          if ((await saveStandingAnswer(storage, { question, slug, sourceId: opts.persistSourceId, result: res })).saved) saved.push(slug);
         } catch (e) {
           // The synthesis is paid for and still returned; a failed save must not end the run.
           if (!(e instanceof StandingAnswerPinned)) console.warn(`[deep-synth] saving "${question}" failed:`, e instanceof Error ? e.message : e);
@@ -277,6 +291,7 @@ async function deepSynthRun(
   return {
     ran: true,
     questionsAsked,
+    unchanged,
     syntheses,
     spentUsd: Number(budget.totalSpent().toFixed(6)),
     budgetExhausted,
@@ -289,6 +304,7 @@ function blank(reason: string): DeepSynthResult {
     ran: false,
     reason,
     questionsAsked: 0,
+    unchanged: 0,
     syntheses: [],
     spentUsd: 0,
     budgetExhausted: false,

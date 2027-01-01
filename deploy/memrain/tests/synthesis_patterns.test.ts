@@ -170,6 +170,34 @@ describe("patternsPhase run gates", () => {
 });
 
 describe("patternsPhase", () => {
+  // Value: protects=a theme is something that came up in several conversations; fails_when=takeaways are counted, so one long conversation makes a "recurring" theme; why_new=every fixture had one takeaway per conversation.
+  it("counts conversations, not takeaways", async () => {
+    const takeaway = (name: string, ...from: string[]) => putPage(storage, {
+      slug: `reflections/${name}`, type: "note", title: name, source_id: "default",
+      markdown_body: `Anxious about the deadline, see [[people/anna]] and [[${from[0]}]]. ${name}\n\n## Sources\n${from.map((f) => `- [[${f}]]`).join("\n")}\n`,
+    });
+    const theme = (...evidence: string[]) => fakeSonnet(JSON.stringify([{ topic_slug: "deadline", title: "Deadline", body: "It recurs.", evidence: evidence.map((e) => `reflections/${e}`) }]));
+    for (const n of ["a", "b", "c"]) await takeaway(n, "talks/monday");
+    let calls = 0;
+    const r = await patternsPhase(storage, { sonnetFn: async (i) => { calls += 1; return theme("a", "b", "c")(i); } });
+    expect(calls).toBe(0);
+    expect(r.reason).toContain("1 conversation");
+
+    // Enough conversations in all, but the theme itself rests on one: still no theme.
+    await takeaway("d", "talks/tuesday");
+    await takeaway("e", "talks/friday");
+    expect((await patternsPhase(storage, { sonnetFn: theme("a", "b", "c") })).patternsWritten).toBe(0);
+    expect(lastPrompt).toContain("conversation 1");
+    await forgetLastRun();
+    expect((await patternsPhase(storage, { sonnetFn: theme("a", "d", "e") })).patternsWritten).toBe(1);
+
+    // A run the budget trims keeps one takeaway of each conversation rather than the newest three of one.
+    for (const n of ["x", "y", "z"]) await takeaway(n, "talks/monday");
+    await writeLastRun({ at: hoursAgo(7), evidence_at: hoursAgo(48), cost_usd: 0.75, reflections: 3, budget_skips: 0 });
+    const trimmed = await patternsPhase(storage, { sonnetFn: theme("z", "d", "e") });
+    expect(trimmed.patternsWritten).toBe(1);
+  });
+
   it("skips when reflections are below min_evidence", async () => {
     await seedReflections(2); // default minEvidence = 3
     const r = await patternsPhase(storage, { sonnetFn: fakeSonnet("[]") });

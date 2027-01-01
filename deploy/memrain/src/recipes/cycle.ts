@@ -10,7 +10,8 @@
 import type { Storage } from "../core/storage.ts";
 import {
   ALL_PHASES,
-  SYNTHESIS_PHASES,
+  deepSynthEnabled,
+  enabledSynthesisPhases,
   runCycleOnce,
   runInAbortableBatchScope,
   type CycleOptions,
@@ -179,7 +180,8 @@ export function selectTickPhases(opts: {
   inQuiet: boolean;
   /** Quiet hours are off: the night window pauses nothing. */
   pauseOff?: boolean;
-  synthEnabled: boolean;
+  /** The overnight steps that are switched on (enabledSynthesisPhases). */
+  synthPhases: readonly PhaseName[];
   factsBackfillEnabled?: boolean;
   /** Extraction is on and a connector account opted into connector facts. */
   connectorFactsEnabled?: boolean;
@@ -191,15 +193,16 @@ export function selectTickPhases(opts: {
   const base: PhaseName[] = paused
     ? ALL_PHASES.filter((p) => !COSTLY_PHASES.has(p))
     : [...ALL_PHASES];
-  if (opts.synthEnabled && opts.inQuiet) {
-    base.push(...SYNTHESIS_PHASES.filter((p) => !opts.ranTonight?.has(p)));
+  if (opts.inQuiet) {
+    base.push(...opts.synthPhases.filter((p) => !opts.ranTonight?.has(p)));
   }
   if (opts.factsBackfillEnabled && !paused && !opts.ranTodayUtc?.has("conversation-facts-backfill")) {
     base.push("conversation-facts-backfill");
   }
   // Every tick: each account's own daily cap and page limit bound it.
   if (opts.connectorFactsEnabled) base.push("connector-facts");
-  return base.filter((p) => !opts.skipPhases.has(p));
+  // Last, so the note holds what the steps before it learned in this tick.
+  return [...base.filter((p) => p !== "learned-note"), "learned-note" as const].filter((p) => !opts.skipPhases.has(p));
 }
 
 /**
@@ -263,19 +266,17 @@ export function startCycleLoop(
   const synthOnce = synthesisOncePerDay();
   // Work that only a quiet-hours tick does; with any of it on, the re-arm keeps
   // one tick a day inside the window. Read at each tick and at each re-arm.
-  const quietWork = (): boolean => process.env.MEMRAIN_DREAM_SYNTHESIS === "1" || process.env.MEMRAIN_DEEP_SYNTH === "1";
+  const quietWork = (): boolean => enabledSynthesisPhases().length > 0 || deepSynthEnabled();
 
   const runTick = async (): Promise<void> => {
     if (stopped) return;
     const now = new Date();
-    // Opt-in (default-OFF) auto-think: appends the Haiku synthesis chain
-    // (atoms→concepts→takes→grade→calibration, all writing the ISOLATED synth_*
-    // store, never documents/pages) to QUIET-HOURS ticks only — synthesis is the
-    // costly Haiku work, so it runs when interactive recall traffic is low. memrain's
-    // idiomatic auto-think: opt the existing default-OFF SYNTHESIS_PHASES into the
-    // schedule, count-capped (no USD budget, no deep-tier model — Claude Haiku only).
-    const synthEnabled = process.env.MEMRAIN_DREAM_SYNTHESIS === "1";
-    const synthCaps = synthEnabled
+    // Opt-in (default-OFF) overnight steps, added to QUIET-HOURS ticks only: they
+    // are the costly model work, so they run when interactive recall traffic is
+    // low. Each step has its own switch; the counts below bound the chain behind
+    // MEMRAIN_DREAM_SYNTHESIS (atoms→concepts→takes→grade→calibration).
+    const synthPhases = enabledSynthesisPhases();
+    const synthCaps = synthPhases.length > 0
       ? {
           maxDocs: capEnv(process.env.MEMRAIN_DREAM_SYNTHESIS_MAX_DOCS, 25),
           maxConcepts: capEnv(process.env.MEMRAIN_DREAM_SYNTHESIS_MAX_CONCEPTS, 30),
@@ -332,7 +333,7 @@ export function startCycleLoop(
       const ranTodayUtc = factsBackfillEnabled && (!inQuiet || pauseOff)
         ? await phasesRunTodayUtc(storage.engine(), now) : undefined;
       const connectorFactsEnabled = await connectorFactsScheduled(storage.engine());
-      const phases = selectTickPhases({ inQuiet, pauseOff, synthEnabled, factsBackfillEnabled, connectorFactsEnabled, skipPhases, ...(ranTonight ? { ranTonight } : {}), ...(ranTodayUtc ? { ranTodayUtc } : {}) });
+      const phases = selectTickPhases({ inQuiet, pauseOff, synthPhases, factsBackfillEnabled, connectorFactsEnabled, skipPhases, ...(ranTonight ? { ranTonight } : {}), ...(ranTodayUtc ? { ranTodayUtc } : {}) });
       const opts: CycleOptions = {
         phases,
         staleDays,
@@ -376,12 +377,12 @@ export function startCycleLoop(
         // overlaps another cycle. Results are RETURNED (memrain writes nothing back);
         // logged for the operator. Fail-soft — never let it abort the tick.
         // A run that lost its lock must not start more paid work.
-        if (inQuiet && r.outcome === "complete" && process.env.MEMRAIN_DEEP_SYNTH === "1") {
+        if (inQuiet && r.outcome === "complete" && deepSynthEnabled()) {
           try {
             const ds = await runNightlyDeepSynth(storage, heartbeat.signal, ranTonight);
             if (ds?.ran) {
               console.log(
-                `[cycle] deep-synth: ${ds.syntheses.length}/${ds.questionsAsked} synthesized, ${ds.saved.length} saved,` +
+                `[cycle] deep-synth: ${ds.syntheses.length}/${ds.questionsAsked} synthesized, ${ds.saved.length} saved, ${ds.unchanged} unchanged,` +
                   ` spent $${ds.spentUsd.toFixed(4)}` +
                   (ds.budgetExhausted ? " [budget exhausted]" : "") +
                   (heartbeat.signal.aborted ? ` [stopped: ${String(heartbeat.signal.reason)}]` : ""),

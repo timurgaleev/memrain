@@ -113,30 +113,14 @@ describe("status advance (Item 4b)", () => {
     expect(r.gradesWritten).toBe(0);
   });
 
-  it("a graded take is still re-gradeable under a NEW prompt version", async () => {
+  it("a graded take is not judged again by the night, also under a new prompt version", async () => {
     await seedTake("t", 200);
-    const r1 = await gradeTakesPhase(engine, {
-      promptVersion: "vA",
-      evidenceFn: async () => "e",
-      llmFn: correct,
-    });
-    expect(r1.gradesWritten).toBe(1);
+    const grade = (promptVersion: string, again = false) =>
+      gradeTakesPhase(engine, { promptVersion, again, evidenceFn: async () => "e", llmFn: correct });
+    expect((await grade("vA")).gradesWritten).toBe(1);
     expect(await statusOf("t")).toBe("graded");
-
-    // Same take, different prompt version → eligible again despite 'graded'.
-    const r2 = await gradeTakesPhase(engine, {
-      promptVersion: "vB",
-      evidenceFn: async () => "e",
-      llmFn: correct,
-    });
-    expect(r2.gradesWritten).toBe(1);
-
-    // But not re-graded under the SAME version (idempotent).
-    const r3 = await gradeTakesPhase(engine, {
-      promptVersion: "vA",
-      evidenceFn: async () => "e",
-      llmFn: correct,
-    });
-    expect(r3.gradesWritten).toBe(0);
+    expect((await grade("vB")).takesScanned).toBe(0);
+    // Only the run a person starts looks at it again.
+    expect((await grade("vB", true)).gradesWritten).toBe(1);
   });
 });

@@ -60,6 +60,28 @@ for (const spec of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) descri
     expect((await db.storage.engine().query("SELECT resolved_value,resolved_quality FROM synth_takes WHERE row_num=1")).rows[0])
       .toEqual({ resolved_value: null, resolved_quality: null });
   });
+  it("replaces a take in one version: the old one leaves the lists with its text kept, the new one is the writer's", async () => {
+    await db.storage.engine().query("UPDATE page_versions SET written_by_principal = 'client:take-editor'");
+    const asked = { slug: add.slug, expected_version: 1, row_num: 1, claim: "Better claim" };
+    const before = await state();
+    const preview = await call("takes_supersede", { ...asked, dry_run: true });
+    expect(await state()).toEqual(before);
+    expect(preview).toMatchObject({ row_num: 8, superseded_row: 1 });
+    expect(preview.row_diff.before).toContain("First claim");
+    expect(preview.row_diff.after).toContain("Better claim");
+    expect(await call("takes_supersede", { ...asked, plan_hash: preview.plan_hash })).toMatchObject({ version_n: 2, row_num: 8, superseded_row: 1 });
+    expect((await db.storage.engine().query("SELECT row_num, claim_text, kind, holder, weight::float8 AS weight, active FROM synth_takes WHERE row_num <> 7 ORDER BY row_num")).rows).toEqual([
+      { row_num: 1, claim_text: "First claim", kind: "fact", holder: "world", weight: 1, active: false },
+      { row_num: 8, claim_text: "Better claim", kind: "fact", holder: "world", weight: 0.9, active: true }]);
+  });
+  it("replaces somebody else's take not by half: it refuses, writes nothing and names the way to add one's own", async () => {
+    const whole = body.replace("| unknown | world | bad |", "| fact | world | 0.5 |");
+    await putPage(db.storage, { slug: add.slug, source_id: "a", markdown_body: whole, written_by_principal: "operator" });
+    const r = await request("takes_supersede", { slug: add.slug, expected_version: 2, row_num: 1, claim: "Better claim" }, { authInfo });
+    expect([r.isError, r.content[0]!.text]).toEqual([true, expect.stringContaining("takes_add")]);
+    expect((await db.storage.engine().query("SELECT row_num, active FROM synth_takes WHERE row_num <> 7 ORDER BY row_num")).rows).toEqual([{ row_num: 1, active: true }]);
+    expect((await db.storage.engine().query("SELECT markdown_body FROM pages WHERE slug = $1", [add.slug])).rows).toEqual([{ markdown_body: whole }]);
+  });
   it("rejects public, scope, holder, prefix, forged actor and absent-version requests before mutations", async () => {
     const before = await state();
     for (const [args, options] of [

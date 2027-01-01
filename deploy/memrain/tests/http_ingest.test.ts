@@ -5,7 +5,7 @@
  * and the worker handler landing the capture as an inbox page stamped
  * with the caller's write source.
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setSystemTime } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -62,7 +62,6 @@ function deps(auth?: AuthInfo, allow = true) {
     storage,
     ...(auth !== undefined ? { authInfo: auth } : {}),
     allowRequest: () => allow,
-    clientIp: "1.2.3.4",
   };
 }
 
@@ -334,9 +333,31 @@ describe("POST /ingest route", () => {
     expect(ids[1]).not.toBe(ids[0]);
     expect(ids[2]).toBe(ids[0]);
     expect(new Set(ids).size).toBe(3);
-    // Without a slug the id keeps its shape: credential, submitter, content hash.
-    expect(ids[3]).toMatch(/^ingest:webhook:shortcuts-client:[^:]+:[0-9a-f]{64}$/);
+    // Without a slug the page is named after the day, so the id names it too: credential, submitter, content hash, day.
+    expect(ids[3]).toMatch(/^ingest:webhook:shortcuts-client:[^:]+:[0-9a-f]{64}:\d{4}-\d{2}-\d{2}$/);
     expect((await jobRows()).length).toBe(3);
+  });
+
+  it("keeps the same short text sent on two days as two notes, and sent twice in one day as one", async () => {
+    const answers: Array<{ job_id: string; queued: boolean }> = [];
+    const addresses = async () =>
+      (await storage.engine().query<{ address: string }>(`SELECT payload->>'address' AS address FROM jobs ORDER BY 1`)).rows.map((r) => r.address);
+    try {
+      for (const at of ["2026-03-01T09:00:00Z", "2026-03-01T18:00:00Z", "2026-03-02T09:00:00Z"]) {
+        setSystemTime(new Date(at));
+        const res = await handleIngestRoute(ingestReq("call the office back"), deps(writeAuth));
+        expect(res.status).toBe(202);
+        answers.push((await res.json()) as { job_id: string; queued: boolean });
+      }
+    } finally {
+      setSystemTime();
+    }
+    expect(answers.map((a) => a.queued)).toEqual([true, false, true]);
+    expect(answers[1]!.job_id).toBe(answers[0]!.job_id);
+    const named = await addresses();
+    expect(named).toHaveLength(2);
+    expect(named[0]).toMatch(/^inbox\/2026-03-01-/);
+    expect(named[1]).toMatch(/^inbox\/2026-03-02-/);
   });
 
   it("rejects an invalid X-Memex-Slug with 400", async () => {

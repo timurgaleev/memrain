@@ -11,6 +11,7 @@
  * EVERY route gates on `requireAdmin` itself — the public bearer guard exempts
  * `/admin*`, so there is no ambient protection here.
  */
+import { ownNames } from "../core/kinds-report.ts";
 import { countPagesByType } from "../core/pages.ts";
 import { eligibleFactSql, factSubjects } from "../core/bounded-read.ts";
 import { KEY_SHOWN_SQL, keyLabel, keyLabelSql, renameKey, revokeKey } from "../core/key-name.ts";
@@ -26,6 +27,8 @@ import { NO_TIMING, onboardingSteps, recordOnboardingTiming, type OnboardingStat
 import { graphHubs } from "../core/links.ts";
 import { requestLogDbEnabled } from "../mcp/request-log-db.ts";
 import { requestLogRetentionDays } from "../core/request-log-retention.ts";
+import { readCallerAddresses } from "../core/request-callers.ts";
+import { callerLogEnabled } from "./request-caller.ts";
 import { resolveIssuer } from "./oauth-metadata.ts";
 import { patNameSpendConflict } from "../core/budget.ts";
 import { assertCredentialScoped, scopeNewClient } from "../core/requester-scope.ts";
@@ -34,7 +37,6 @@ import type { Storage } from "../core/storage.ts";
 import type { Engine } from "../core/engine/interface.ts";
 import { getSource, listSources } from "../core/sources.ts";
 import { operationalHealth, sharedBrainHealth } from "../core/source-health.ts";
-import { getCalibrationProfile } from "../core/synthesis/reads.ts";
 import {
   clientGrantSnapshot,
   GrantConflictError,
@@ -55,7 +57,7 @@ import {
 } from "../core/oauth-provider.ts";
 import type { GrantChange, TenantMode } from "../core/oauth-provider.ts";
 import { membersAllow } from "../core/members.ts";
-import { isToolSurface } from "../mcp/surface.ts";
+import { isToolList, isToolSurface, NEW_KEY_TOOL_LIST } from "../mcp/surface.ts";
 import { isTrustTier } from "../core/trust-tier.ts";
 import { normalizeScopesInput } from "../core/scope.ts";
 import { isSameOriginPost } from "./same-origin.ts";
@@ -71,11 +73,15 @@ import { classifyJobError } from "../core/jobs/error-classify.ts";
 import { VOICENOTES_WEBHOOK_JOB_KIND, voicenotesErrorCode } from "../core/webhooks/voicenotes-job.ts";
 import { handleAdminTelegram } from "./admin-telegram.ts";
 import { handleAdminEmail } from "./admin-email.ts";
+import { handlePredictions } from "./predictions.ts";
 import { handlePromises } from "./promises.ts";
+import { handleAdminKinds } from "./admin-kinds.ts";
+import { handlePurgedItems } from "./purged-items.ts";
 import { handleSetAside } from "./set-aside.ts";
 import { promiseCounts } from "../core/loops/counts.ts";
 import { handleAdminEval } from "./admin-eval.ts";
 import { handleAdminApprovals } from "./admin-approvals.ts";
+import { AGENT_ACTIONS_STEP_UP, handleAdminAgentActions, isAgentActionsPath } from "./admin-agent-actions.ts";
 import { adminAccessNeedsStepUp, handleAdminAccess, isAdminAccessPath } from "./admin-access.ts";
 import { AccessModelError } from "../core/collection-holders.ts";
 import { handleUnreadSources, isUnreadSourcesPath } from "./admin-unread-sources.ts";
@@ -124,6 +130,26 @@ export interface AdminApiDeps {
   restartProcess?: () => void;
 }
 
+/**
+ * On a team brain a member's call parameters (search text, slugs) are its own: the panel shows them only for the owner's
+ * credentials and keys bound to nobody, unless access.owner_reads_members is on. So it is for where a call came from.
+ */
+async function callsHidden(engine: Engine): Promise<{ hideMembers: boolean; ownerMember: string | null }> {
+  const panel = await chatOwnerAccess(engine, OPERATOR_CHAT_OWNER);
+  const hideMembers = panel.isolation !== null && panel.isolation.closed.length > 0;
+  return { hideMembers, ownerMember: hideMembers ? (await readBrainAccess(engine)).ownerMember : null };
+}
+
+/** Whether the log row's app is somebody else's, or signs somebody else in; `$at` is the owner's member id. */
+const othersCallSql = (at: number): string => `EXISTS (
+            SELECT 1 FROM access_tokens t WHERE t.name = mcp_request_log.token_name AND t.member_id IS DISTINCT FROM $${at} AND t.member_id IS NOT NULL
+            UNION ALL SELECT 1 FROM oauth_clients c WHERE c.client_id = mcp_request_log.token_name AND c.member_id IS DISTINCT FROM $${at} AND c.member_id IS NOT NULL
+            UNION ALL SELECT 1 FROM oauth_enrollments n WHERE n.client_id = mcp_request_log.token_name AND n.member_id IS DISTINCT FROM $${at} AND n.member_id IS NOT NULL)`;
+
+/** The same for where it came from, by what the row itself says: also true once the app is gone. */
+const othersAddressSql = (at: number): string =>
+  `(CASE WHEN mcp_request_log.member_id IS NULL THEN ${othersCallSql(at)} ELSE mcp_request_log.member_id IS DISTINCT FROM $${at} END)`;
+
 /** A client's grant as the editor reads it: the snapshot plus revision and labels. */
 async function clientGrantView(engine: Engine, clientId: string): Promise<Record<string, unknown> | null> {
   const r = await engine.query<{
@@ -137,11 +163,12 @@ async function clientGrantView(engine: Engine, clientId: string): Promise<Record
     tenant_mode: string | null;
     scope: string | null;
     tool_surface: string | null;
+    tool_list: string | null;
     budget_usd_per_day: unknown;
     min_trust: string | null;
   }>(
     `SELECT client_id, client_name, profile, grant_revision, source_id, federated_read, bound_slug_prefixes,
-            tenant_mode, scope, tool_surface, budget_usd_per_day, min_trust
+            tenant_mode, scope, tool_surface, tool_list, budget_usd_per_day, min_trust
        FROM oauth_clients WHERE client_id = $1 AND deleted_at IS NULL`,
     [clientId],
   );
@@ -193,6 +220,10 @@ function parseGrantChange(body: Record<string, unknown>): GrantChange | string {
     if (!isToolSurface(body.tool_surface)) return "tool_surface must be full, starter or verbs";
     change.toolSurface = body.tool_surface;
   }
+  if (body.tool_list !== undefined) {
+    if (!isToolList(body.tool_list)) return "tool_list must be standard, everyday or short";
+    change.toolList = body.tool_list;
+  }
   if (body.budget_usd_per_day !== undefined) {
     const b = body.budget_usd_per_day;
     if (b !== null && (typeof b !== "number" || !Number.isFinite(b) || b < 0)) {
@@ -243,6 +274,8 @@ const STEP_UP_REQUIRED = new Set<string>([
   "/admin/api/update-client-ttl",
   // The name is what a person sees when an app asks to sign in.
   "/admin/api/rename-client",
+  // Gives many pages another kind at once.
+  "/admin/api/kinds",
   // Restarting signs every operator out and interrupts the brain for its boot time.
   "/admin/api/system/restart",
 ]);
@@ -258,6 +291,8 @@ const STEP_UP_PATTERNS: readonly RegExp[] = [
   /^\/admin\/api\/notifications\/channels(?:\/(?:update|remove))?$/,
   // The SMTP password is a credential; a stolen session alone must not replace it.
   /^\/admin\/api\/email\/password$/,
+  // What apps may do alone, and which text an app wrote reaches the others as a skill.
+  ...AGENT_ACTIONS_STEP_UP,
 ];
 
 /**
@@ -430,6 +465,33 @@ function parseTokenTtl(raw: unknown): number | null {
   return n;
 }
 
+const jobErrorCode = (kind: string, text: string): string => (kind === VOICENOTES_WEBHOOK_JOB_KIND ? voicenotesErrorCode(text) : null) ?? classifyJobError(text);
+
+interface JobsDay { kind: string; worked: number; failed: number; reasons: Array<{ error_code: string; n: number }> }
+
+/** How the runs that ended in the last 24 hours went, per kind, the most failed first. The reasons are fixed codes, never an error's text. */
+async function jobsLastDay(engine: Engine, kind: string | null): Promise<JobsDay[]> {
+  // updated_at is never before finished_at, and the index (status, updated_at) needs it.
+  const r = await engine.query<{ kind: string; status: string; error: string | null; n: number }>(
+    `SELECT kind, status, CASE WHEN status = 'failed' THEN left(last_error, 500) END AS error, count(*)::int AS n FROM jobs
+      WHERE status IN ('succeeded', 'failed') AND updated_at > now() - interval '24 hours' AND finished_at > now() - interval '24 hours'
+        AND ($1::text IS NULL OR kind = $1)
+      GROUP BY 1, 2, 3`, [kind]);
+  const days = new Map<string, JobsDay>();
+  for (const row of r.rows) {
+    const d = days.get(row.kind) ?? { kind: row.kind, worked: 0, failed: 0, reasons: [] };
+    days.set(row.kind, d);
+    if (row.status === "succeeded") { d.worked += row.n; continue; }
+    d.failed += row.n;
+    const error_code = jobErrorCode(row.kind, row.error ?? "");
+    const reason = d.reasons.find((x) => x.error_code === error_code);
+    if (reason) reason.n += row.n;
+    else d.reasons.push({ error_code, n: row.n });
+  }
+  for (const d of days.values()) d.reasons.sort((a, b) => b.n - a.n || a.error_code.localeCompare(b.error_code));
+  return [...days.values()].sort((a, b) => b.failed - a.failed || b.worked - a.worked || a.kind.localeCompare(b.kind));
+}
+
 /**
  * Dispatch an `/admin/api/*` data route. Returns a Response, or null when the
  * path is not a data route (so the caller can fall through to 404).
@@ -565,6 +627,21 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
     if (r) return r;
   }
 
+  if (p.startsWith("/admin/api/kinds")) {
+    const r = await handleAdminKinds(req, url, deps.storage).catch((e: unknown) => serverError("kinds", e));
+    if (r) return r;
+  }
+
+  if (p.startsWith("/admin/api/purged")) {
+    const r = await handlePurgedItems(req, url, "/admin/api/purged", engine).catch((e: unknown) => serverError("purged", e));
+    if (r) return r;
+  }
+
+  if (p === "/admin/api/predictions" || p.startsWith("/admin/api/predictions/")) {
+    const r = await handlePredictions(req, url, "/admin/api/predictions", deps.storage).catch((e: unknown) => serverError("predictions", e));
+    if (r) return r;
+  }
+
   if (p.startsWith("/admin/api/loops/promises")) {
     const r = await handlePromises(req, url, "/admin/api/loops/promises", engine).catch((e: unknown) => serverError("promises", e));
     if (r) return r;
@@ -582,6 +659,11 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
 
   if (p.startsWith("/admin/api/eval/")) {
     const r = await handleAdminEval(req, url, { storage: deps.storage, ...(deps.embedQuery ? { embedQuery: deps.embedQuery } : {}) });
+    if (r) return r;
+  }
+
+  if (isAgentActionsPath(p)) {
+    const r = await handleAdminAgentActions(req, url, engine, async () => (await deps.sessionFresh?.(req)) ?? false).catch((e: unknown) => serverError("agent-actions", e));
     if (r) return r;
   }
 
@@ -810,11 +892,14 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
         await holdGrantSources(tx, grant.sourceGrant);
         const inserted = await tx.query<{ id: number | string }>(
           // A re-minted name keeps its predecessor's daily cap (spend is booked
-          // under the name).
-          `INSERT INTO access_tokens (name, token_hash, scopes, permissions, display_name, budget_usd_per_day)
+          // under the name) and the tool list it was shown first.
+          `INSERT INTO access_tokens (name, token_hash, scopes, permissions, display_name, budget_usd_per_day, tool_list)
            VALUES ($1, $2, $3::text[], $4::jsonb, $5,
                    (SELECT p.budget_usd_per_day FROM access_tokens p
-                   WHERE p.name = $1 ORDER BY p.id DESC LIMIT 1)) RETURNING id`,
+                   WHERE p.name = $1 ORDER BY p.id DESC LIMIT 1),
+                   CASE WHEN EXISTS (SELECT 1 FROM access_tokens p WHERE p.name = $1)
+                        THEN (SELECT p.tool_list FROM access_tokens p WHERE p.name = $1 ORDER BY p.id DESC LIMIT 1)
+                        ELSE $6 END) RETURNING id`,
           [
             name,
             sha256Hex(token),
@@ -824,6 +909,7 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
               ...(grant.sourceGrant !== undefined ? { source_id: grant.sourceGrant } : {}),
             },
             label,
+            NEW_KEY_TOOL_LIST,
           ],
         );
         const scope = grant.sourceGrant === undefined
@@ -1465,16 +1551,14 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
       const status = url.searchParams.get("status");
       if (status) { filters.push(status); clauses.push(`status = $${filters.length}`); }
       const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
-      // On a team brain a member's call parameters (search text, slugs) are its
-      // own: the panel shows them only for the owner's credentials and keys
-      // bound to nobody, unless access.owner_reads_members is on.
-      const panel = await chatOwnerAccess(engine, OPERATOR_CHAT_OWNER);
-      const hideMembers = panel.isolation !== null && panel.isolation.closed.length > 0;
-      const brain = hideMembers ? await readBrainAccess(engine) : null;
-      const othersCall = `EXISTS (
-            SELECT 1 FROM access_tokens t WHERE t.name = mcp_request_log.token_name AND t.member_id IS DISTINCT FROM $${filters.length + 3} AND t.member_id IS NOT NULL
-            UNION ALL SELECT 1 FROM oauth_clients c WHERE c.client_id = mcp_request_log.token_name AND c.member_id IS DISTINCT FROM $${filters.length + 3} AND c.member_id IS NOT NULL
-            UNION ALL SELECT 1 FROM oauth_enrollments n WHERE n.client_id = mcp_request_log.token_name AND n.member_id IS DISTINCT FROM $${filters.length + 3} AND n.member_id IS NOT NULL)`;
+      const { hideMembers, ownerMember } = await callsHidden(engine);
+      const at = filters.length + 3;
+      const othersCall = othersCallSql(at);
+      const callers = callerLogEnabled();
+      const callerSql = !callers ? "" : !hideMembers ? "client_address, client_address_kind, client_app," : `
+                CASE WHEN ${othersAddressSql(at)} THEN NULL ELSE client_address END AS client_address,
+                CASE WHEN client_address_kind IS NOT NULL AND ${othersAddressSql(at)} THEN 'hidden' ELSE client_address_kind END AS client_address_kind,
+                CASE WHEN ${othersAddressSql(at)} THEN NULL ELSE client_app END AS client_app,`;
       const paramsSql = !hideMembers ? "params, left(error_message, 300) AS error_message"
         : `CASE WHEN ${othersCall} THEN NULL ELSE params END AS params,
            CASE WHEN ${othersCall} AND error_message IS NOT NULL THEN 'withheld: another member''s request' ELSE left(error_message, 300) END AS error_message`;
@@ -1483,13 +1567,13 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
         // upstream payload/path text; no need to ship the raw blob to the UI.
         // `params` is stored already-redacted (param-redaction.ts), so shipping
         // it lets the operator see WHAT a misbehaving agent called.
-        `SELECT id, token_name, agent_name, operation, latency_ms, status, ${paramsSql},
+        `SELECT id, token_name, agent_name, operation, latency_ms, status, ${callerSql} ${paramsSql},
                 (SELECT a.name FROM ${appNames} a WHERE a.logged = mcp_request_log.agent_name LIMIT 1) AS app_name,
                 created_at::text AS created_at
            FROM mcp_request_log ${where}
           ORDER BY created_at DESC, id DESC
           LIMIT $${filters.length + 1} OFFSET $${filters.length + 2}`,
-        hideMembers ? [...filters, PER, (page - 1) * PER, brain?.ownerMember ?? null] : [...filters, PER, (page - 1) * PER],
+        hideMembers ? [...filters, PER, (page - 1) * PER, ownerMember] : [...filters, PER, (page - 1) * PER],
       );
       const total = await engine.query<{ n: number }>(
         `SELECT count(*)::int AS n FROM mcp_request_log ${where}`,
@@ -1502,15 +1586,30 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
         rows: rows.rows,
         db_enabled: requestLogDbEnabled(),
         retention_days: requestLogRetentionDays(),
+        callers,
       });
     } catch (e) {
       return serverError("requests", e);
     }
   }
 
+  // GET /admin/api/requests/addresses?agent=<key name or client id>: where its calls came from. The calls whose details
+  // the list above keeps from the owner are only counted.
+  if (p === "/admin/api/requests/addresses" && req.method === "GET") {
+    const agent = url.searchParams.get("agent");
+    if (!agent) return badRequest("agent required");
+    try {
+      if (!callerLogEnabled()) return Response.json({ on: false, addresses: [], more: false, hidden_calls: 0 });
+      const { hideMembers, ownerMember } = await callsHidden(engine);
+      return Response.json({ on: true, ...await readCallerAddresses(engine, agent, hideMembers ? { hidden: { sql: othersAddressSql(3), params: [ownerMember] } } : {}) });
+    } catch (e) {
+      return serverError("request-addresses", e);
+    }
+  }
+
   // GET /admin/api/jobs/watch[?kind=<kind>] — job queue snapshot (JobsWatch
-  // page): status counts + the most-recent jobs, of one kind when asked, and
-  // the kinds present so the page can offer them.
+  // page): status counts + the most-recent jobs, of one kind when asked, the
+  // kinds present so the page can offer them, and how the last 24 hours went.
   if (p === "/admin/api/jobs/watch" && req.method === "GET") {
     try {
       const kindParam = url.searchParams.get("kind");
@@ -1533,23 +1632,12 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
       // reply), so the page gets a fixed code instead of the text.
       const recent = rows.rows.map(({ last_error, ...j }) => ({
         ...j,
-        error_code: last_error ? (j.kind === VOICENOTES_WEBHOOK_JOB_KIND ? voicenotesErrorCode(last_error) : classifyJobError(last_error)) : null,
+        error_code: last_error ? jobErrorCode(j.kind, last_error) : null,
       }));
       const kinds = await engine.query<{ kind: string }>("SELECT DISTINCT kind FROM jobs ORDER BY kind");
-      return Response.json({ counts: counts.rows, recent, kinds: kinds.rows.map((k) => k.kind), kind });
+      return Response.json({ counts: counts.rows, recent, kinds: kinds.rows.map((k) => k.kind), kind, day: await jobsLastDay(engine, kind) });
     } catch (e) {
       return serverError("jobs-watch", e);
-    }
-  }
-
-  // GET /admin/api/calibration/profile — the latest synthesis calibration
-  // scorecard (Calibration page). Null when no profile has been computed yet.
-  if (p === "/admin/api/calibration/profile" && req.method === "GET") {
-    try {
-      const profile = await getCalibrationProfile(engine);
-      return Response.json({ profile });
-    } catch (e) {
-      return serverError("calibration-profile", e);
     }
   }
 
@@ -1641,7 +1729,7 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
           `SELECT count(*)::int AS n FROM entity_facts f WHERE ${eligibleFactSql("f", false)} AND ($1::text[] IS NULL OR f.source_id = ANY($1::text[]))`,
           [sources ?? null],
         );
-        return { types, total: types.reduce((sum, t) => sum + t.pages, 0), facts: facts.rows[0]!.n };
+        return { types, names: await ownNames(deps.storage, types), total: types.reduce((sum, t) => sum + t.pages, 0), facts: facts.rows[0]!.n };
       }));
     } catch (e) {
       return serverError("numbers", e);

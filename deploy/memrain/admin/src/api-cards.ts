@@ -1,7 +1,9 @@
 import { ApiError, expectOk, passkeyFetch } from "./lib/passkey-fetch.ts";
 import { adminSession } from "./lib/return-to.ts";
+import type { KindChange, KindPlan, KindsReport } from "./lib/page-kinds.ts";
+import { agentWorkCalls, type AgentRule, type RuleAsked } from "./lib/agent-rules.ts";
 import type { SettingView, SettingWriteResult } from "./lib/settings.ts";
-import type { FeedEdit, FeedResult, FeedTest, StoredState, WorksReport } from "./lib/works.ts";
+import { worksQuery, type AddedWork, type FeedEdit, type FeedResult, type FeedTest, type FullTexts, type StoredState, type WorkList, type WorksReport } from "./lib/works.ts";
 
 // Calls behind the cards for publications, search ranking and the batch lane
 // (http/admin-works.ts, admin-search-lanes.ts).
@@ -14,6 +16,24 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
   return expectOk(r);
 }
 const post = (body: unknown): RequestInit => ({ method: "POST", body: JSON.stringify(body) });
+
+/** The kinds of pages: the list, what a change would do, and the change itself (http/admin-kinds.ts). */
+export const kindsApi = {
+  list: (signal?: AbortSignal) => call<KindsReport>("/admin/api/kinds", signal ? { signal } : undefined),
+  preview: (changes: KindChange[]) => call<KindPlan>("/admin/api/kinds/preview", post({ changes })),
+  change: (changes: KindChange[], plan_hash: string) => call<KindPlan>("/admin/api/kinds", post({ changes, plan_hash })),
+};
+
+const AGENTS = "/admin/api/agent-actions";
+/** What apps may do, and the owner's changes to it (http/admin-agent-actions.ts). */
+export const agentAdminApi = {
+  ...agentWorkCalls(call, AGENTS),
+  addRule: (rule: RuleAsked) =>
+    call<{ rule: AgentRule; replaced: AgentRule[]; silenced_by: AgentRule | null }>(`${AGENTS}/rules`, post({ ...rule, without_asking: rule.approval === "none" })),
+  useSet: (name: string) => call<unknown>(`${AGENTS}/rules/set`, post({ name })),
+  removeRule: (id: number) => call<unknown>(`${AGENTS}/rules/${id}/remove`, post({})),
+  confirm: (id: string, what: { undone: true } | { minutes?: number }) => call<unknown>(`${AGENTS}/actions/${id}/confirm`, post(what)),
+};
 const get = (signal?: AbortSignal): RequestInit | undefined => (signal ? { signal } : undefined);
 
 export type RerankChoice = "haiku" | "bedrock";
@@ -66,6 +86,10 @@ export const cardsApi = {
     }
     return expectOk(r) as never;
   },
+  listWorks: (q: string, offset: number, repeated: boolean, signal?: AbortSignal) => call<WorkList>(`/admin/api/works/list${worksQuery(q, offset, repeated)}`, get(signal)),
+  addWork: (url: string) => call<AddedWork>("/admin/api/works/link", post({ url })),
+  renewWork: (slug: string) => call<AddedWork>("/admin/api/works/refresh", post({ slug })),
+  fullTexts: (confirm: boolean) => call<FullTexts>("/admin/api/works/refresh", post({ all: true, confirm })),
   syncWorks: () => call<{ ok: boolean; results: FeedResult[]; catalog: number | null }>("/admin/api/works/sync", post({})),
   rerank: (signal?: AbortSignal) => call<RerankReport>("/admin/api/rerank", get(signal)),
   testRerank: (choice: RerankChoice) => call<RerankTest>("/admin/api/rerank/test", post({ choice })),

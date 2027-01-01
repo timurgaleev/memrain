@@ -33,6 +33,7 @@ import { mapVoicenotesEvent } from "../core/webhooks/voicenotes-map.ts";
 import { VOICENOTES_WEBHOOK_JOB_KIND, voicenotesClientId, voicenotesJobPayload } from "../core/webhooks/voicenotes-job.ts";
 import { readBodyWithCap } from "./body_limit.ts";
 import { handleTelegramHook } from "./telegram-hook.ts";
+import { writeRequestLog } from "../mcp/request-log-db.ts";
 import type { TelegramInbound } from "../core/telegram/inbound.ts";
 
 export const HOOKS_PREFIX = "/hooks/";
@@ -161,14 +162,15 @@ export async function handleHookRoute(req: Request, url: URL, deps: HookRouteDep
       source_id: sourceId,
     }).catch(() => {});
     void auditSecrets(engine, findings, ref, sourceId).catch(() => {});
-    void engine
-      .query(
-        `INSERT INTO mcp_request_log (token_name, agent_name, operation, latency_ms, status, params)
-         VALUES ($1, $2, $3, $4, $5, $6::text::jsonb)`,
-        [clientId, clientId, "webhook_voicenotes", 0, "success",
-          JSON.stringify({ event: page.event, bytes: read.buf.byteLength, job_id: job.id })],
-      )
-      .catch(() => {});
+    writeRequestLog(engine, {
+      tokenName: clientId,
+      agentName: clientId,
+      operation: "webhook_voicenotes",
+      latencyMs: 0,
+      ok: true,
+      params: { event: page.event, bytes: read.buf.byteLength, job_id: job.id },
+      memberId,
+    });
     return reply({ ok: true, accepted: true, job_id: job.id }, 202);
   } catch (e) {
     // A fixed line: the error could quote the request, and the request's URL is the credential.

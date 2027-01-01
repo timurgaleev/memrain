@@ -214,10 +214,10 @@ export async function adminCChecks(check: Check, shots: string, settings: Settin
     for (let i = 0; i < 100 && saves.length < 1; i++) await Bun.sleep(20);
     assert.deepEqual(saves[0]?.changes.map((c) => [c.key, c.value]), [["MEMRAIN_DAEMONS", "1"]]);
   }, { before: () => { saves = settings(true, true); automation.reset(scenario()); } });
-  await check("Features: the whole card opens the feature; Best match first has its choice of model there", "app#features", async (page) => {
-    await card(page, "Best match first").locator(".feature-purpose").click();
-    await page.waitForURL("**#features/rerank");
-    await page.getByRole("heading", { name: "Search result ranking" }).waitFor();
+  await check("Features: the whole card opens the feature; Search quality has its levels there", "app#features", async (page) => {
+    await card(page, "Search quality").locator(".feature-purpose").click();
+    await page.waitForURL("**#features/search-mode");
+    await page.getByRole("heading", { name: /^Level/ }).waitFor();
     await page.getByRole("radio", { name: /recommended/ }).waitFor();
     assert.equal(await page.getByRole("link", { name: "Choose the model" }).count(), 0);
     await both(page, "feature-rerank");

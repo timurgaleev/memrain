@@ -6,7 +6,7 @@
  * page cannot describe a tool the server does not have.
  */
 import { OPERATIONS, operationAnnotations, type Operation, type ParamDef } from "./operations.ts";
-import { OPERATOR_ONLY_TOOLS } from "./visibility.ts";
+import { OPERATOR_ONLY_TOOLS, OWNER_HEALTH_TOOLS } from "./visibility.ts";
 import { CORE_TOOLS, packForOp, TOOL_PACK_NAMES, TOOL_PACKS, UNLISTED_TOOLS } from "./packs.ts";
 
 type Scope = NonNullable<Operation["scope"]>;
@@ -71,7 +71,7 @@ function toolSection(op: Operation): string[] {
     "",
     `### ${op.name}`,
     "",
-    `Scope: ${scopeOf(op)}. Effect: ${effect(op)}. Pack: ${packOf(op)}.${OPERATOR_ONLY_TOOLS.has(op.name) ? " Operator only." : ""}`,
+    `Scope: ${scopeOf(op)}. Effect: ${effect(op)}. Pack: ${packOf(op)}.${OPERATOR_ONLY_TOOLS.has(op.name) ? ` Operator only${OWNER_HEALTH_TOOLS.has(op.name) ? ", and the brain owner's own app with the `admin` scope" : ""}.` : ""}`,
     "",
     cell(op.description),
   ];
@@ -106,7 +106,8 @@ export function renderToolCatalog(): string {
     "  can overwrite or delete; `idempotent` means repeating the same call changes",
     "  nothing more.",
     "- **Operator only** tools expose brain-wide state and are refused to tenant",
-    "  credentials.",
+    "  credentials. The brain owner's own app, with the `admin` scope and no folder",
+    `  rules on, may read ${[...OWNER_HEALTH_TOOLS].map((n) => `\`${n}\``).join(", ")}.`,
     "- **Pack** is where `tools/list` shows the tool: `core` on every connection,",
     "  or a tool pack loaded with `request_tools` (see [Tool packs](#tool-packs)).",
     "",

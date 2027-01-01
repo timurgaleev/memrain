@@ -598,7 +598,8 @@ sudo docker exec deploy-memrain-1 bun run src/cli.ts reindex --source vault --va
 
 It is incremental (unchanged files are skipped); add `--all` to force a full
 pass and `--reconcile-deletes` to drop pages whose files were removed. Code
-roots (`MEMRAIN_CODE_PATHS`) are swept at serve boot; `reindex --source code`
+roots (`MEMRAIN_CODE_PATHS`) are swept by a background job queued at each serve start, a few minutes after
+it, which starts over when a restart cuts it off; `reindex --source code`
 re-sweeps them after a `git pull`. A deploy moves the checkout to the deployed
 commit; when it stands on a commit the deploying checkout does not have, for
 example because that one is shallow, the deploy warns and leaves it as it is.
@@ -623,6 +624,12 @@ is indexed without vectors unless you set it). Run it once after upgrading
 past the release that stopped the entity re-extract from deleting code symbol
 mentions, or whenever an empty `code_def` reports readiness `no_symbols` while
 code documents exist.
+
+Readiness `unknown` means that the last sweep did not read everything: a folder
+of `MEMRAIN_CODE_PATHS` is missing, is empty although files were indexed from
+it, or could not be opened. The boot log and the hint the command line gets name
+the folder. The sweep looks again every hour; `memrain reindex --source code`
+looks at once. A folder that is gone for good goes out of `MEMRAIN_CODE_PATHS`.
 
 Code chunks indexed with embedding off, or past that cap, have no vector
 until you fill them. Price it first, then run it under an explicit cap:

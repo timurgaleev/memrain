@@ -21,6 +21,10 @@ export interface FakeIssue {
   body?: string;
   updated_at: string;
   pull?: boolean;
+  /** What people wrote under it, as GitHub's three lists hold it. */
+  comments?: unknown[];
+  reviews?: unknown[];
+  lineComments?: unknown[];
 }
 
 export interface FakeToken {
@@ -49,6 +53,10 @@ export interface GithubWorld {
   left?: Record<string, 301 | 410>;
   /** Repositories (owner/repo) that answer a redirect for themselves and all they hold: renamed. */
   renamed?: string[];
+  /** Status a comment or review list answers with, by `owner/repo#n/<comments|reviews|lines>`, or from its page 2 on with `@2` after it. */
+  talkStatus?: Record<string, number>;
+  /** The Retry-After those answers carry. */
+  retryAfter?: string;
 }
 
 function issueJson(owner: string, repo: string, i: FakeIssue) {
@@ -62,6 +70,7 @@ function issueJson(owner: string, repo: string, i: FakeIssue) {
     created_at: "2026-01-01T00:00:00Z",
     updated_at: i.updated_at,
     closed_at: null,
+    comments: i.comments?.length ?? 0,
     ...(i.pull ? { pull_request: { merged_at: null } } : {}),
   };
 }
@@ -107,6 +116,21 @@ function answerOf(world: GithubWorld): FetchFn {
         slice.map((full) => ({ full_name: full, private: full.includes("private"), archived: false })),
         more ? { headers: { link: `<${next.toString()}>; rel="next"` } } : {},
       );
+    }
+
+    const talk = /^\/repos\/([^/]+\/[^/]+)\/(issues|pulls)\/(\d+)\/(comments|reviews)$/.exec(url.pathname);
+    if (talk) {
+      const list = talk[4] === "reviews" ? "reviews" : talk[2] === "pulls" ? "lines" : "comments";
+      const item = who.repos[talk[1]!]?.find((i) => i.number === Number(talk[3]));
+      const key = `${talk[1]}#${talk[3]}/${list}`;
+      const status = item === undefined ? 404 : world.talkStatus?.[key] ?? world.talkStatus?.[`${key}@${url.searchParams.get("page") ?? "1"}`];
+      if (status !== undefined) return Response.json({ message: "no" }, { status, headers: world.retryAfter === undefined ? {} : { "retry-after": world.retryAfter } });
+      const all = (list === "reviews" ? item!.reviews : list === "lines" ? item!.lineComments : item!.comments) ?? [];
+      const per = Number(url.searchParams.get("per_page") ?? "30");
+      const page = Number(url.searchParams.get("page") ?? "1");
+      const next = new URL(url);
+      next.searchParams.set("page", String(page + 1));
+      return Response.json(all.slice((page - 1) * per, page * per), page * per < all.length ? { headers: { link: `<${next.toString()}>; rel="next"` } } : {});
     }
 
     const one = /^\/repos\/([^/]+\/[^/]+)(?:\/issues\/(\d+))?$/.exec(url.pathname);

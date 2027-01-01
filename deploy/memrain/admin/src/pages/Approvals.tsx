@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { automationApi } from "../api-automation.ts";
 import { useAsync, useDebounced, useNow, usePagedList } from "../hooks.ts";
 import { DecisionQueue } from "../components/DecisionQueue.tsx";
+import { WrittenOvernight } from "../components/WrittenOvernight.tsx";
 import { PageIntro } from "../components/PageIntro.tsx";
 import { Tabs } from "../components/Tabs.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
@@ -13,13 +14,13 @@ import {
 } from "../lib/automation.ts";
 import { FEATURE_TEXT } from "../lib/feature-text.ts";
 import { documentDecided, DocumentText, ItemHead, KIND_LABEL, plainName, proposalName, rowDecided, rowName, RowText, trustDecided, TrustText } from "../components/ReviewCards.tsx";
-import { LinksQueue, PeopleQueue } from "./ApprovalsReview.tsx";
+import { LinksQueue, PeopleQueue, StatementsQueue } from "./ApprovalsReview.tsx";
 
 const VIEWS = ["open", "all"] as const;
 
-const TABS = ["Waiting for you", FEATURE_TEXT["people-pages"].name, FEATURE_TEXT.contradictions.name] as const;
-// Features links to the tab that holds what it found: #approvals/people, #approvals/links.
-const TAB_PARAMS = [null, "people", "links"];
+const TABS = ["Waiting for you", FEATURE_TEXT["people-pages"].name, FEATURE_TEXT.contradictions.name, "Written overnight"] as const;
+// Features links to the tab that holds what it found: #approvals/people, #approvals/links, #approvals/night.
+const TAB_PARAMS = [null, "people", "links", "night"];
 const tabFromHash = () => Math.max(0, TAB_PARAMS.indexOf(parseHash(window.location.hash).param));
 
 /** Who decided and when, for a line under a decided item. */
@@ -59,7 +60,8 @@ export function ApprovalsPage() {
       </div>
       {tab === 0 && <WaitingQueues view={view} />}
       {tab === 1 && <PeopleQueue />}
-      {tab === 2 && <LinksQueue />}
+      {tab === 2 && <><StatementsQueue /><LinksQueue /></>}
+      {tab === 3 && <WrittenOvernight load={automationApi.nightList} answer={automationApi.answerNight} />}
     </Tabs>
   );
 }

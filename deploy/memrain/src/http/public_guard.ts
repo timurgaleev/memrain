@@ -100,6 +100,7 @@ const FORBIDDEN_PATHS_FROM_PUBLIC = new Set([
 const PUBLIC_WRITE_TOOLS: ReadonlySet<string> = new Set([
   "index",
   "page_put",
+  "page_put_many",
   "page_append",
   "page_edit",
   "add_fact",
@@ -125,6 +126,8 @@ const FORBIDDEN_MCP_TOOLS_FROM_PUBLIC: ReadonlySet<string> = new Set([
   // get_chunks returns raw chunk CONTENT — the public ingress redacts content
   // everywhere else, so it must be internal-only (a read, but a content read).
   "get_chunks",
+  // The whole text of a page, in the shape of a search + fetch pair; page_get serves the public entry, redacted.
+  "fetch",
   "search_exact",
   // get_tags returns author-authored tag labels (can encode private terms, e.g.
   // a client name) — a new free-text class on the public path; internal-only,
@@ -188,6 +191,7 @@ const FORBIDDEN_MCP_TOOLS_FROM_PUBLIC: ReadonlySet<string> = new Set([
   "takes_search",
   "takes_add",
   "takes_update",
+  "takes_supersede",
   "takes_resolve",
   "set_take_status",
   "get_calibration_profile",
@@ -270,6 +274,10 @@ const FORBIDDEN_MCP_TOOLS_FROM_PUBLIC: ReadonlySet<string> = new Set([
   "ontology_propose",
   "ontology_dimensions",
   "ontology_conflicts",
+  // Counts, titles and words of the owner's pages.
+  "page_kinds",
+  "page_kind_explain",
+  "page_kinds_change",
   "volunteer_chronicle",
   "chronicle_backfill",
 ]);

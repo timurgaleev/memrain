@@ -65,9 +65,11 @@ export const MODE_BUNDLES: Readonly<Record<SearchMode, Readonly<ModeBundle>>> =
       relationalArm: true,
       tokenBudget: 12_000,
     }),
-    // Power-user ceiling: everything on, no cap.
+    // Power-user ceiling: every ranking stage on, no cap. Rewriting the question
+    // stays out of every level: it costs a model call per search for no
+    // measured gain. MEMRAIN_QUERY_EXPANSION=1 or `expand: true` still asks for it.
     tokenmax: Object.freeze({
-      expansion: true,
+      expansion: false,
       rerank: true,
       graphSignals: true,
       cosineRescore: true,
@@ -110,16 +112,4 @@ export function resolveKnob(
   if (envValue === "1") return true;
   if (envValue === "0") return false;
   return bundleValue;
-}
-
-/**
- * Is LLM query expansion active for the current configuration?
- *
- * Two of the three bundles leave it off, so a set-shaped question answered by
- * `search` returns a plausible non-empty result the caller has no reason to
- * doubt. Surfaces that steer the caller elsewhere need to know whether that is
- * actually the case right now, rather than assuming the default.
- */
-export function expansionActive(env: NodeJS.ProcessEnv = process.env): boolean {
-  return resolveKnob(undefined, env["MEMRAIN_QUERY_EXPANSION"], activeModeBundle().expansion);
 }

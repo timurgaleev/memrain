@@ -34,6 +34,7 @@ describe("OperationError envelope", () => {
       error: "invalid_params",
       error_class: "invalid_request",
       retryable: false,
+      next_step: "fix_call",
       message: "search: `k` must be an integer in [1, 100]",
       suggestion: "Pass `k` between 1 and 100.",
       docs: "docs/search.md",
@@ -46,6 +47,7 @@ describe("OperationError envelope", () => {
       error: "invalid_params",
       error_class: "invalid_request",
       retryable: false,
+      next_step: "fix_call",
       suggestion: "Pass `k` between 1 and 100.",
       docs: "docs/search.md",
     });
@@ -62,8 +64,8 @@ describe("OperationError envelope", () => {
 
   it("omits undefined optional fields", () => {
     const bare = new OperationError("not_found", "nope");
-    expect(bare.toEnvelope(false)).toEqual({ error: "not_found", error_class: "not_found", retryable: false, message: "nope" });
-    expect(bare.toEnvelope(true)).toEqual({ error: "not_found", error_class: "not_found", retryable: false });
+    expect(bare.toEnvelope(false)).toEqual({ error: "not_found", error_class: "not_found", retryable: false, next_step: "fix_call", message: "nope" });
+    expect(bare.toEnvelope(true)).toEqual({ error: "not_found", error_class: "not_found", retryable: false, next_step: "fix_call" });
   });
 
   it("isOperationError discriminates", () => {
@@ -85,7 +87,7 @@ describe("OperationError class and retryable", () => {
   it("marks transient failures retryable on both boundaries", () => {
     for (const code of ["db_busy", "db_timeout", "storage_error", "rate_limited", "request_in_progress"] as const) {
       const e = new OperationError(code, "secret detail");
-      expect(e.toEnvelope(false)).toMatchObject({ error: code, retryable: true });
+      expect(e.toEnvelope(false)).toMatchObject({ error: code, retryable: true, next_step: "wait" });
       const pub = e.toEnvelope(true);
       expect(pub).toMatchObject({ error: code, retryable: true });
       expect("message" in pub).toBe(false);
@@ -94,17 +96,17 @@ describe("OperationError class and retryable", () => {
 
   it("marks permanent failures not retryable, with their class", () => {
     const cases = [
-      ["invalid_params", "invalid_request"],
-      ["permission_denied", "permission"],
-      ["insufficient_scope", "permission"],
-      ["not_found", "not_found"],
-      ["version_conflict", "conflict"],
-      ["budget_exhausted", "limit"],
-      ["page_shrink_refused", "refused"],
+      ["invalid_params", "invalid_request", "fix_call"],
+      ["permission_denied", "permission", "ask_user"],
+      ["insufficient_scope", "permission", "ask_user"],
+      ["not_found", "not_found", "fix_call"],
+      ["version_conflict", "conflict", "read_again"],
+      ["budget_exhausted", "limit", "ask_user"],
+      ["page_shrink_refused", "refused", "read_again"],
     ] as const;
-    for (const [code, errorClass] of cases) {
+    for (const [code, errorClass, nextStep] of cases) {
       const pub = new OperationError(code, "secret detail").toEnvelope(true);
-      expect(pub).toEqual({ error: code, error_class: errorClass, retryable: false });
+      expect(pub).toEqual({ error: code, error_class: errorClass, retryable: false, next_step: nextStep });
     }
   });
 

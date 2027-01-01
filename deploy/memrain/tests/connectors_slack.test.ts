@@ -352,6 +352,30 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
+  // Value: protects=days stored before an update (embedding cost); fails_when=a forward an older release left out is written into an unchanged day.
+  it("leaves a day stored without its forward as it is until somebody writes or edits on it", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const w = world();
+      const account = await pasteToken(db.storage, w, [GENERAL]);
+      await run(db.storage, w, account.id);
+      const slug = daySlug(GENERAL, "2026-11-14");
+      const before = await body(e, slug);
+      // What an older release did not read.
+      const parent = { ...w.messages[GENERAL]![0]!, attachments: [{ is_share: true, author_name: "cara", text: "The budget is approved.", ts: slackTs("2026-11-13T08:00:00Z") }] };
+      w.messages[GENERAL]![0] = parent;
+
+      for (const at of [T0 + HOUR, T0 + 24 * HOUR, T0 + 25 * HOUR]) expect((await run(db.storage, w, account.id, at)).counts.pages_written).toBe(0);
+      expect(await body(e, slug)).toBe(before);
+      expect(await count(e, "SELECT COUNT(*)::int AS n FROM page_versions WHERE slug = $1", [slug])).toBe(1);
+
+      w.messages[GENERAL]![0] = { ...parent, text: "Ship it today?", edited: { ts: slackTs("2026-11-17T13:30:00Z") } };
+      expect((await run(db.storage, w, account.id, T0 + 26 * HOUR)).counts.pages_written).toBe(1);
+      expect(await body(e, slug)).toContain("The budget is approved.");
+    } finally { await db.close(); }
+  });
+
   it("picks up an edited thread reply inside the lookback by the next UTC day, without reading threads every run", async () => {
     const db = await open();
     try {

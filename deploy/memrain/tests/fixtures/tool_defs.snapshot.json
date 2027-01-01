@@ -1,13 +1,13 @@
 [
   {
     "name": "search_exact",
-    "description": "Find literal substrings in live page bodies and compiled truth, without ranking or embeddings. Returns slug, title, source_id and one snippet per matching page. complete:true means every match was returned; false means limit or a 2-second timeout. scanned counts eligible pages examined (null on timeout). Scoped to your sources; excludes hidden pages. Internal-only.",
+    "description": "Find pages that contain an exact phrase: a name, number, code or quote that search by meaning may miss. One snippet per page. complete:false means the limit or a 2-second timeout was reached.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "phrase": {
           "type": "string",
-          "description": "Literal phrase, 1 to 500 characters. %, _ and backslash have no special meaning."
+          "description": "1 to 500 characters, taken literally."
         },
         "case_sensitive": {
           "type": "boolean"
@@ -22,7 +22,7 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 200,
-          "description": "Maximum matching pages; default 100."
+          "description": "Most pages returned (default 100)."
         }
       },
       "required": [
@@ -37,7 +37,7 @@
   },
   {
     "name": "search",
-    "description": "Ranked vector+keyword chunks, paths and titles. Language/symbol/date/type/slug-prefix filters precede limits and bypass cache. Broad concept/set questions can use query expand:true (paid, default-off); search has no expand. Hits are not exhaustive. meta exposes vectorEnabled/degraded; intent/mode/cache/counts are operator-only. missing_from_results lists query words no hit holds (operator: missing_term_pages counts pages holding each); filter_hint suggests since/until. source_url links a hit to its original where you may have it. Empty results include a recovery hint.",
+    "description": "Find pages by meaning and words. Use it first for a question about the user's people, projects, mail or past work. Each hit has the passages that match ([…] marks text left out) and its date. Hits are not exhaustive: raise k or use offset for a whole set. If `more` is there, call again with more.next.arguments. missing_from_results: query words no hit holds. source_url opens the original.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -46,14 +46,14 @@
           "items": {
             "type": "string"
           },
-          "description": "≤100 exact source IDs within your grant (omitted: whole grant). [] reads nothing; a forbidden ID refuses."
+          "description": "Exact source ids, at most 100. Omit: all you may read; [] reads nothing."
         },
         "types": {
           "type": "array",
           "items": {
             "type": "string"
           },
-          "description": "≤20 lower-case page types; matches live pages and their mirrors/file twins, never non-page documents. Empty: no filter."
+          "description": "Page types, lower case, at most 20."
         },
         "kind": {
           "type": "string",
@@ -61,21 +61,21 @@
             "meeting",
             "other"
           ],
-          "description": "meeting: every meeting, whatever recorded it (VoiceNotes, Teams, Fireflies, by hand); other: the rest."
+          "description": "meeting: every meeting, whatever recorded it; other: the rest."
         },
         "slug_prefix": {
           "type": "string",
-          "description": "Literal canonical slug prefix (e.g. projects/x/), no wildcards; applied before limits."
+          "description": "Pages under this address, e.g. projects/x/."
         },
         "q": {
           "type": "string",
-          "description": "Natural-language query. -word or -\"a phrase\" drops rows whose title or text holds it."
+          "description": "The question in plain words. -word or -\"a phrase\" drops hits with it."
         },
         "k": {
           "type": "integer",
           "minimum": 1,
           "maximum": 100,
-          "description": "Number of hits to return. Default 20."
+          "description": "Hits to return (default 20)."
         },
         "min_trust": {
           "type": "string",
@@ -85,50 +85,54 @@
             "agent",
             "external"
           ],
-          "description": "Lowest tier kept: owner>member>agent>external. Hits report trust_tier."
+          "description": "Lowest writer kept: owner > member > agent > external."
         },
         "token_budget": {
           "type": "integer",
           "minimum": 1,
           "maximum": 200000,
-          "description": "Cap returned title + content (~chars/4 tokens), including trust frames. Keep whole hits in rank order; stop before the first that overflows. Omitted: mode default."
+          "description": "Most text to return, in tokens; whole hits only."
         },
         "lang": {
           "type": "string",
           "maxLength": 64,
-          "description": "Code chunks of this language only (e.g. 'typescript')."
+          "description": "Code in this language, e.g. typescript."
         },
         "symbol_kind": {
           "type": "string",
-          "description": "Chunks of this symbol kind (e.g. 'function', 'class')."
+          "description": "Code symbols of this kind, e.g. function."
         },
         "since": {
           "type": "string",
-          "description": "Keep hits whose content date (effective, else updated) is >= this: ISO-8601 date/datetime or a duration back from now (7d/2w/6m/1y)."
+          "description": "Dated on or after: ISO date, or 7d/2w/6m/1y back."
         },
         "until": {
           "type": "string",
-          "description": "Upper bound on the content date: ISO date/time (YYYY-MM-DD includes the whole day), or duration back from now: 7d/2w/6m/1y."
+          "description": "Dated on or before; same forms."
         },
         "near_symbol": {
           "type": "string",
-          "description": "Anchor retrieval at this qualified symbol (e.g. 'BrainEngine::searchKeyword'); its chunks join the candidates and seed the code-graph walk. Code corpora only."
+          "description": "Code: start near this qualified symbol."
         },
         "walk_depth": {
           "type": "integer",
           "minimum": 0,
           "maximum": 2,
-          "description": "Code-graph walk depth (default 0 = off); score decays per hop. Code corpora only; bypasses the query cache."
+          "description": "Code: steps along the call graph (default 0)."
         },
         "explain": {
           "type": "boolean",
-          "description": "Stamp each hit with per-signal ranking attribution (base, boosts, rerank delta). Bypasses the query cache."
+          "description": "Show why each hit ranks where it does."
         },
         "offset": {
           "type": "integer",
           "minimum": 0,
           "maximum": 1000,
-          "description": "Skip the first N ranked hits (pagination), after ranking."
+          "description": "Skip the first N hits."
+        },
+        "cursor": {
+          "type": "string",
+          "description": "From `more.next`: the hits that did not fit."
         },
         "mode": {
           "type": "string",
@@ -137,7 +141,7 @@
             "balanced",
             "tokenmax"
           ],
-          "description": "Per-call search mode bundle. Operator only; a tenant token's mode is silently ignored."
+          "description": "Owner only; ignored for others."
         }
       },
       "required": [
@@ -177,12 +181,13 @@
   },
   {
     "name": "backlinks",
-    "description": "Find what links to a target. Default type `wikilink`: `name` (a page name or slug, any script) is resolved to its canonical page slug, redirects and declared aliases included, and the pages linking to it are returned (`sourcePath` is the page's `page://` path, `surfaceForm` the target slug). Type `tag` / `date`: documents whose chunks mention that tag or date.",
+    "description": "Pages that link to a page (type wikilink, the default), or documents that mention a tag or a date.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "name": {
-          "type": "string"
+          "type": "string",
+          "description": "Page name or slug, tag, or date."
         },
         "type": {
           "type": "string",
@@ -210,7 +215,7 @@
   },
   {
     "name": "stats",
-    "description": "Counts of indexed documents / chunks / embeddings. Cheap; no Bedrock calls.",
+    "description": "How much is indexed: documents, pieces of text, embeddings.",
     "inputSchema": {
       "type": "object",
       "properties": {},
@@ -223,7 +228,7 @@
   },
   {
     "name": "source_health",
-    "description": "Source-scoped document/chunk counts, embeddable coverage (excluding code), and staleness lag. Only local/unscoped callers see the NULL-source (unclassified) bucket and whole-brain health roll-up. Read-only, cheap, no Bedrock.",
+    "description": "How much of each source is indexed and how far it is behind. Only the owner sees text that belongs to no source, and the total for the whole brain.",
     "inputSchema": {
       "type": "object",
       "properties": {},
@@ -236,7 +241,7 @@
   },
   {
     "name": "log_friction",
-    "description": "Record a friction event: retrieval missed, an answer felt wrong, a tool errored, OR a recall was unexpectedly good (`delight`). From a skill, include extra.skill = '<skill-slug>' so `memrain friction propose-fix` groups it with that skill. Set severity on negative kinds for triage.",
+    "description": "Report a problem with the memory: a search miss, a wrong answer, a tool error. Use delight for a surprisingly good result.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -269,10 +274,12 @@
             "error",
             "blocker",
             "nit"
-          ]
+          ],
+          "description": "For problems."
         },
         "extra": {
-          "type": "object"
+          "type": "object",
+          "description": "From a skill, pass {skill: \"<slug>\"}."
         }
       },
       "required": [
@@ -288,67 +295,68 @@
   },
   {
     "name": "page_put",
-    "description": "Create/replace a DB-canonical page; identical content is a no-op, changes append history. Prefer page_edit for partial changes. Mirrors normally return search_indexed; queued ones return search_pending + search_job_id; wait_for_index waits. MEMRAIN_REQUIRE_WRITE_PRECONDITION makes missing expected_version/force warn or refuse with precondition_required + current_version. Public writes need MEMRAIN_PUBLIC_WRITE=1.",
+    "description": "Save a whole page: create it, or replace its full body. Use it for a text worth keeping: notes, a decision, a summary. For one claim use add_fact; for a small change page_edit; to add at the end page_append. Saving the same content again changes nothing. search_pending: search finds it in a few seconds.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "reason": {
           "type": "string",
-          "description": "Optional one-line reason, ≤500 code points, trimmed and secret-scanned; stored only with a new version."
+          "description": "Why, in one line (at most 500 characters)."
         },
         "slug": {
           "type": "string",
-          "description": "kebab-case identifier with optional `/` namespaces (e.g. people/alice, journal/2026/05/2026-05-18). New slugs cannot have repeated or trailing hyphens in any segment; existing slugs remain writable."
+          "description": "Address in kebab-case, e.g. people/alice or projects/x/plan."
         },
         "type": {
           "type": "string",
-          "description": "Optional: concept/person/company/meeting/idea/journal/note/email/event/decision/task/source. Inferred from slug prefix (people/→person), else note. Other types require allowAdHocType:true."
+          "description": "concept, person, company, meeting, idea, journal, note, email, event, decision, task, source or one from page_kinds. Omit: taken from the slug. Others need allowAdHocType."
         },
         "title": {
           "type": "string"
         },
         "compiled_truth": {
           "type": "object",
-          "description": "Editable jsonb header (tags, related slugs, tier, enriched_at, …)."
+          "description": "Page fields as an object: tags, email, status, …"
         },
         "markdown_body": {
-          "type": "string"
+          "type": "string",
+          "description": "The whole body. Omit: the body stays."
         },
         "written_by": {
           "type": "string",
-          "description": "Optional caller id for the audit trail (skill slug, recipe, …)."
+          "description": "Typed by you or a skill: who wrote it, for the history."
         },
         "allowAdHocType": {
           "type": "boolean"
         },
         "allow_empty_body": {
           "type": "boolean",
-          "description": "Clear the page's body on purpose. Without it an empty markdown_body over a page that has one is refused; an OMITTED markdown_body keeps the current body."
+          "description": "Needed to clear a body on purpose."
         },
         "allow_shrink": {
           "type": "boolean",
-          "description": "Needed to replace a page over 256 KiB with any shorter body, one over 128 KiB with a piece of itself, or, under the write-precondition policy, one over 32 KiB with less than half. For a partial change use page_edit or page_append."
+          "description": "Needed to replace a very large page with a much shorter text."
         },
         "wait_for_index": {
           "type": "boolean",
-          "description": "Index before returning even when mirrors are queued, so the page is searchable on return. Slower."
+          "description": "Wait until search can find it. Slower."
         },
         "expected_version": {
           "type": "integer",
           "minimum": 0,
-          "description": "page_get version or page_versions version_n; 0 requires absence (deleted pages keep versions: use current_version from a failed 0). Mismatch writes nothing, returns current_version. Omit: unconditional, subject to precondition policy."
+          "description": "`version` from page_get; 0: the page must not exist yet. If it changed meanwhile nothing is written."
         },
         "force": {
           "type": "boolean",
-          "description": "Deliberate unconditional overwrite; not with expected_version."
+          "description": "Overwrite whatever is there."
         },
         "refuse_lowering": {
           "type": "boolean",
-          "description": "Refuse with trust_lowering_refused, writing nothing, if this write would lower the page's trust tier."
+          "description": "Refuse if this would lower the page's trust."
         },
         "request_id": {
           "type": "string",
-          "description": "Optional retry id (1-128 chars), retained 7 days. Same id+args replays the first result (replayed:true) without writing; changed args refused."
+          "description": "Your id for this call; a retry with the same id does not write twice."
         }
       },
       "required": [
@@ -358,14 +366,60 @@
     },
     "annotations": {
       "readOnlyHint": false,
-      "destructiveHint": true,
+      "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false
     }
   },
   {
+    "name": "page_put_many",
+    "description": "Save up to 50 whole pages in one call, each as page_put would. The answer says for every page whether it was saved, or why not; a refused page does not stop the others.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "pages": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "slug": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "markdown_body": {
+                "type": "string"
+              },
+              "expected_version": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "slug"
+            ]
+          },
+          "description": "Each as page_put takes it, all its fields allowed."
+        },
+        "request_id": {
+          "type": "string",
+          "description": "Your id for this call; sent again with the same id, a saved page is not written twice."
+        }
+      },
+      "required": [
+        "pages"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "page_append",
-    "description": "Append to an existing page body and add a version; use page_put to create. Search readiness returns search_indexed, or search_pending + search_job_id for queued mirrors (normally seconds). wait_for_index:true waits for search readiness. Public writes require MEMRAIN_PUBLIC_WRITE=1.",
+    "description": "Add text to the end of an existing page. page_put creates a page.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -380,15 +434,15 @@
         },
         "wait_for_index": {
           "type": "boolean",
-          "description": "Index before returning even when mirrors are queued, so the page is searchable on return. Slower."
+          "description": "Wait until search can find it. Slower."
         },
         "refuse_lowering": {
           "type": "boolean",
-          "description": "Refuse with trust_lowering_refused, writing nothing, if this write would lower the page's trust tier."
+          "description": "Refuse if this would lower the page's trust."
         },
         "request_id": {
           "type": "string",
-          "description": "Optional retry id (1-128 chars), retained 7 days. Same id+args replays the first result (replayed:true) without writing; changed args refused."
+          "description": "Your id for this call; a retry with the same id does not write twice."
         }
       },
       "required": [
@@ -405,22 +459,21 @@
   },
   {
     "name": "page_edit",
-    "description": "Atomically apply 1..50 ordered exact-text or heading-section body replacements, keeping title/frontmatter. Copy unique old_text from page_get; misses/duplicates give edit_no_match/edit_ambiguous_match. Facts/takes fences are protected (edit_protected_span). Requires expected_version; a conflict returns current_version. Returns version and a diff capped at 8 KB (diff_truncated). Indexing as page_put; wait_for_index waits. Public writes need MEMRAIN_PUBLIC_WRITE=1.",
+    "description": "Change parts of an existing page: replace exact text, or the section under a heading. All edits apply or none. Copy old_text from page_get. Fact and take tables are protected. Returns the new version and a diff.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "reason": {
           "type": "string",
-          "description": "Optional one-line reason, ≤500 code points, trimmed and secret-scanned; stored only with a new version."
+          "description": "Why, in one line (at most 500 characters)."
         },
         "slug": {
-          "type": "string",
-          "description": "The page to edit; it must exist."
+          "type": "string"
         },
         "expected_version": {
           "type": "integer",
           "minimum": 1,
-          "description": "The page's current version (`version` from page_get). On a mismatch nothing is written and the error names the current version."
+          "description": "`version` from page_get."
         },
         "edits": {
           "type": "array",
@@ -430,22 +483,22 @@
               "old_text": {
                 "type": "string",
                 "minLength": 1,
-                "description": "Exact text to replace; must occur exactly once."
+                "description": "Exact text, found once in the page."
               },
               "heading": {
                 "type": "string",
                 "minLength": 1,
-                "description": "Instead of old_text: replace this section's body (to the next same-or-higher heading)."
+                "description": "Or: replace the text under this heading."
               },
               "expect_matches": {
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 50,
-                "description": "With heading: sections it must match (default 1)."
+                "description": "Sections the heading matches (default 1)."
               },
               "new_text": {
                 "type": "string",
-                "description": "Replacement text; empty deletes old_text."
+                "description": "New text; empty deletes."
               }
             },
             "required": [
@@ -453,23 +506,23 @@
             ],
             "additionalProperties": false
           },
-          "description": "1 to 50 replacements, applied in order, all or nothing."
+          "description": "1 to 50 edits, in order."
         },
         "written_by": {
           "type": "string",
-          "description": "Optional caller id for the audit trail (skill slug, recipe, …)."
+          "description": "Typed by you or a skill: who wrote it, for the history."
         },
         "wait_for_index": {
           "type": "boolean",
-          "description": "Index before returning even when mirrors are queued, so the change is searchable on return. Slower."
+          "description": "Wait until search can find it. Slower."
         },
         "refuse_lowering": {
           "type": "boolean",
-          "description": "Refuse with trust_lowering_refused, writing nothing, if this write would lower the page's trust tier."
+          "description": "Refuse if this would lower the page's trust."
         },
         "request_id": {
           "type": "string",
-          "description": "Optional retry id (1-128 chars), retained 7 days. Same id+args replays the first result (replayed:true) without writing; changed args refused."
+          "description": "Your id for this call; a retry with the same id does not write twice."
         }
       },
       "required": [
@@ -481,13 +534,13 @@
     },
     "annotations": {
       "readOnlyHint": false,
-      "destructiveHint": true,
+      "destructiveHint": false,
       "openWorldHint": false
     }
   },
   {
     "name": "page_rename",
-    "description": "Rename a page, carrying its history, facts, links and timeline and redirecting the old slug. Requires expected_version from page_get. Refuses imported pages; rename them upstream. Old search mirrors are removed immediately; the next cycle indexes the new slug. Both slugs must be within your write grant. Static public bearer: forbidden.",
+    "description": "Move a page to a new address. History, facts and links move with it and the old address redirects. Imported pages are renamed where they come from.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -517,13 +570,13 @@
   },
   {
     "name": "page_delete",
-    "description": "Idempotent soft-delete: sets deleted_at, retains page and version history. Requires source-scoped write or internal token; static public bearer forbidden.",
+    "description": "Delete a page. page_restore brings it back.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "reason": {
           "type": "string",
-          "description": "Optional one-line reason, ≤500 code points, trimmed and secret-scanned; stored only with a new version."
+          "description": "Why, in one line (at most 500 characters)."
         },
         "slug": {
           "type": "string"
@@ -534,11 +587,11 @@
         "expected_version": {
           "type": "integer",
           "minimum": 0,
-          "description": "page_get version or page_versions version_n; 0 requires absence (deleted pages keep versions: use current_version from a failed 0). Mismatch writes nothing, returns current_version. Omit: unconditional, subject to precondition policy."
+          "description": "`version` from page_get; 0: the page must not exist yet. If it changed meanwhile nothing is written."
         },
         "force": {
           "type": "boolean",
-          "description": "Deliberate unconditional overwrite; not with expected_version."
+          "description": "Overwrite whatever is there."
         }
       },
       "required": [
@@ -555,7 +608,7 @@
   },
   {
     "name": "page_restore",
-    "description": "Undelete a soft-deleted page (clears deleted_at). The inverse of page_delete; no-op if the page is missing or already live. Requires source-scoped write or internal token; static public bearer forbidden.",
+    "description": "Bring back a deleted page.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -580,20 +633,21 @@
   },
   {
     "name": "page_revert",
-    "description": "Restore a prior body snapshot as a NEW version, retaining history. version names the target version_n from page_versions. Requires source-scoped write or internal token; static public bearer forbidden. Refused where a folder rule in that source is closed to you.",
+    "description": "Put an older body back as a new version. Facts and events saved since stay (listed in saved_since). Refused where a folder is closed to you.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "reason": {
           "type": "string",
-          "description": "Optional one-line reason, ≤500 code points, trimmed and secret-scanned; stored only with a new version."
+          "description": "Why, in one line (at most 500 characters)."
         },
         "slug": {
           "type": "string"
         },
         "version": {
           "type": "integer",
-          "minimum": 1
+          "minimum": 1,
+          "description": "version_n from page_versions."
         },
         "written_by": {
           "type": "string"
@@ -601,11 +655,11 @@
         "expected_version": {
           "type": "integer",
           "minimum": 0,
-          "description": "page_get version or page_versions version_n; 0 requires absence (deleted pages keep versions: use current_version from a failed 0). Mismatch writes nothing, returns current_version. Omit: unconditional, subject to precondition policy."
+          "description": "`version` from page_get; 0: the page must not exist yet. If it changed meanwhile nothing is written."
         },
         "force": {
           "type": "boolean",
-          "description": "Deliberate unconditional overwrite; not with expected_version."
+          "description": "Overwrite whatever is there."
         }
       },
       "required": [
@@ -622,83 +676,115 @@
   },
   {
     "name": "page_get",
-    "description": "Read a page or error on absence. fuzzy:true resolves a unique fuzzy miss; multiple candidates return ambiguous_slug + candidates. include_deleted:true exposes soft-deleted pages with deleted_at for restoration. Pass returned version as expected_version on later writes to guard races. source_url links to the original (mail, event, chat, file, pull request) where you may have it.",
+    "description": "Read one page in full, or a part of it. Use it after search, before you quote or change a page. Keep `version`: writes ask for it as expected_version. source_url opens the original.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "slug": {
-          "type": "string"
+          "type": "string",
+          "description": "One page; or give slugs."
+        },
+        "slugs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Several pages, or a folder as projects/x/*, in one answer; `more` reads on."
         },
         "source_id": {
           "type": "string",
-          "description": "Owning source from a search result; narrows the caller's read grant, never expands it."
+          "description": "Source from the search hit, when a slug exists in several."
         },
         "version": {
           "type": "integer",
           "minimum": 1,
           "maximum": 2147483647,
-          "description": "Read stored body/truth/hash plus written_at; version differs from current_version. Identity/title stay current. Missing snapshot: version_not_found. Only for the owner, or a page in a source you hold or write with no folder closed to you."
+          "description": "Read this older version instead (own pages only)."
         },
         "offset": {
           "type": "integer",
           "minimum": 0,
           "maximum": 9007199254740991,
-          "description": "UTF-8 byte offset for a body window; use the returned next_offset to continue."
+          "description": "Byte to start at: next_offset from the last part."
         },
         "max_bytes": {
           "type": "integer",
           "minimum": 4,
           "maximum": 262144,
-          "description": "Body window size in UTF-8 bytes (default 256 KiB). Windows return body_window instead of markdown_body; use page_edit or page_append to change a page."
+          "description": "Size of one part in bytes. Returns body_window."
         },
         "lines": {
           "type": "string",
-          "description": "Body lines \"N-M\" (1-based, \"N-\" to the end); returns numbered body_lines and total_lines instead of the body."
+          "description": "Lines \"N-M\" or \"N-\"."
         },
         "grep": {
           "type": "string",
-          "description": "Only body lines containing this text (case-insensitive substring, not a regex; \"a|b\" matches either), numbered, with total_matches."
+          "description": "Only lines with this text; \"a|b\" matches either."
         },
         "context": {
           "type": "integer",
           "minimum": 0,
           "maximum": 5,
-          "description": "Lines either side of each grep match (default 0)."
+          "description": "Lines around each grep match."
         },
         "section": {
           "type": "string",
-          "description": "Only the sections under this heading (to the next same-or-higher heading)."
+          "description": "Only the text under this heading."
         },
         "known_as_of": {
           "type": "string",
-          "description": "ISO time: the page as stored then (latest version written by that time)."
+          "description": "ISO time: the page as it was then."
         },
         "fuzzy": {
           "type": "boolean",
-          "description": "Fuzzy slug resolution on a miss (default false)."
+          "description": "Accept a near-miss slug."
         },
         "include_deleted": {
           "type": "boolean",
-          "description": "Surface soft-deleted pages (default false)."
+          "description": "Also deleted pages."
         },
         "include_quarantined": {
           "type": "boolean",
-          "description": "Admin-only quarantined body access. Others receive metadata, quarantined and notice:page_quarantined, without body."
+          "description": "Admin only."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    },
+    "_meta": {
+      "anthropic/maxResultSizeChars": 500000
+    }
+  },
+  {
+    "name": "fetch",
+    "description": "For apps that read with a search and fetch pair, such as ChatGPT: the text of one search hit as {id, title, text, url, metadata}. metadata.next_id reads a long page on. Other apps: page_get.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "The hit's slug."
         }
       },
       "required": [
-        "slug"
+        "id"
       ],
       "additionalProperties": false
     },
     "annotations": {
       "readOnlyHint": true,
       "openWorldHint": false
+    },
+    "_meta": {
+      "anthropic/maxResultSizeChars": 500000
     }
   },
   {
     "name": "page_list",
-    "description": "List pages; sort defaults to updated_desc (newest first). tag is normalized; since is an ISO timestamp; limit default 50. include_deleted:true adds soft-deleted pages with deleted_at.",
+    "description": "List pages by type, date, tag or folder, newest first. Use it for \"all my…\" and \"latest…\"; use search for a topic. next_cursor continues.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -707,7 +793,7 @@
           "items": {
             "type": "string"
           },
-          "description": "≤100 exact source IDs within your grant (omitted: whole grant). [] reads nothing; a forbidden ID refuses."
+          "description": "Exact source ids, at most 100. Omit: all you may read; [] reads nothing."
         },
         "type": {
           "type": "string"
@@ -718,7 +804,7 @@
             "meeting",
             "other"
           ],
-          "description": "meeting: every meeting, whatever recorded it, newest meeting first, with held_at and recorded_by; other: the rest."
+          "description": "meeting: every meeting, newest first; other: the rest."
         },
         "group": {
           "type": "string",
@@ -729,7 +815,7 @@
             "chats",
             "notes"
           ],
-          "description": "Every page of a group, whatever its type; notes: all in no other group. Meetings: use kind."
+          "description": "All files, emails, calendar entries, chats or notes."
         },
         "recorded_by": {
           "type": "string",
@@ -739,14 +825,14 @@
             "fireflies",
             "hand"
           ],
-          "description": "Only meetings this service recorded; hand: written by a person."
+          "description": "Meetings this service recorded; hand: written by a person."
         },
         "since": {
-          "type": "string"
+          "type": "string",
+          "description": "ISO time of the last change."
         },
         "tag": {
-          "type": "string",
-          "description": "Filter to pages carrying this tag."
+          "type": "string"
         },
         "sort": {
           "type": "string",
@@ -759,24 +845,33 @@
         },
         "include_deleted": {
           "type": "boolean",
-          "description": "Include soft-deleted pages (default false)."
+          "description": "Also deleted pages."
         },
         "include_body": {
           "type": "boolean",
-          "description": "Include markdown_body and compiled_truth (default true). Set false for metadata-only listing."
+          "description": "Default true; false is much shorter."
         },
         "slug_prefix": {
           "type": "string",
-          "description": "Literal slug prefix, e.g. projects/x/ for a subtree. No wildcards or relative paths."
+          "description": "Pages under this address, e.g. projects/x/."
+        },
+        "name": {
+          "type": "string",
+          "description": "Part of the title or address, or a pattern: people/*berg."
+        },
+        "where": {
+          "type": "object",
+          "description": "By page fields: {status: \"active\"}; a list matches any."
         },
         "cursor": {
           "type": "string",
-          "description": "Opaque next_cursor from a previous page with the same filters, sort and source access. Limit and include_body may change. complete:true means no more rows at read time."
+          "description": "next_cursor, with the same filters."
         },
         "limit": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 100
+          "maximum": 100,
+          "description": "Default 50."
         }
       },
       "additionalProperties": false
@@ -788,7 +883,7 @@
   },
   {
     "name": "page_versions",
-    "description": "Version history, newest first. Metadata by default; include_body:true adds body/truth snapshots, for the owner or a page in a source you hold or write with no folder closed to you. Operator/admin callers also receive written_by_principal (null for legacy/internal versions).",
+    "description": "History of a page, newest first.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -802,7 +897,7 @@
         },
         "include_body": {
           "type": "boolean",
-          "description": "Include body_snapshot and compiled_truth_snapshot (default false). Quarantine and public redaction still apply."
+          "description": "With the text of each version (own pages only)."
         }
       },
       "required": [
@@ -817,35 +912,35 @@
   },
   {
     "name": "link",
-    "description": "Assert a typed source→target link; repeating (source,target,type) updates confidence/chunk_id. Confidence defaults 1. works_at/located_at hold one value at a time: a new dated value closes the open one; an overlap, or no valid_from once dated, is refused (link_interval_conflict). Public writes require MEMRAIN_PUBLIC_WRITE=1.",
+    "description": "Connect two pages with a typed link, e.g. a person works_at a company. Saving it again updates it. works_at and located_at hold one value at a time: give valid_from, and the old one ends.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "valid_from": {
           "type": "string",
-          "description": "Optional inclusive start YYYY-MM-DD. Omission preserves the stored bound; an existing bound cannot change."
+          "description": "First day, YYYY-MM-DD."
         },
         "valid_until": {
           "type": "string",
-          "description": "Optional exclusive end YYYY-MM-DD. Must follow valid_from; an existing bound cannot change."
+          "description": "Day after the last, YYYY-MM-DD."
         },
         "source_slug": {
           "type": "string",
-          "description": "The source page slug. Must reference an existing page (FK constraint)."
+          "description": "An existing page."
         },
         "target_slug": {
           "type": "string",
-          "description": "The target slug (soft reference; the page may or may not yet exist). Loose names like `Alice Smith` are normalised to `alice-smith`."
+          "description": "The other page; it need not exist yet."
         },
         "type": {
           "type": "string",
-          "description": "One of: wikilink, mentions, works_at, attended, founded, advises, invested_in, knows, met, located_at, related_to, supersedes, contradicts. Pass allowAdHocType=true to accept other types."
+          "description": "wikilink, mentions, works_at, attended, founded, advises, invested_in, knows, met, located_at, related_to, supersedes or contradicts. Others need allowAdHocType."
         },
         "confidence": {
           "type": "number",
           "minimum": 0,
           "maximum": 1,
-          "description": "Default 1.0 for agent-asserted edges. Use <1.0 only for deterministic-extractor outputs whose surface form was ambiguous."
+          "description": "Default 1."
         },
         "source_chunk_id": {
           "type": "string"
@@ -870,7 +965,7 @@
   },
   {
     "name": "unlink",
-    "description": "Remove a manually created typed link. Returns removed and derived_from_text for edges still supplied by markdown/frontmatter/mentions; edit the source page with page_edit to remove those. Idempotent. Requires source-scoped write or internal token; static public bearer forbidden.",
+    "description": "Remove a typed link. A link that comes from the page's text stays (derived_from_text): change the text.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1052,13 +1147,13 @@
   },
   {
     "name": "add_fact",
-    "description": "Record an entity claim; corrections create new facts. An identical entity/source/writer claim refreshes (inserted:false). A withdrawn claim stays withdrawn across case/whitespace (withdrawn:true,id:null). private (default) is operator-only; tenants use world to recall writes. Provenance: source_slug/source_chunk_id/written_by, else caller; public cannot set written_by. replaces supersedes a live fact. Batch ≤20 items inherits top-level defaults; all validate first. Returns saved/failed/outcomes; all-failed is a tool error, mixed is status:partial. Public: no items/replaces; writes need MEMRAIN_PUBLIC_WRITE=1.",
+    "description": "Save one claim about a person, company or project, in one sentence: a preference, date, role, promise. Use it when the user says \"remember that…\". To correct a fact pass replaces. items saves up to 20 at once. The same claim again is not doubled; withdrawn:true means it was removed before and stays out.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "valid_from": {
           "type": "string",
-          "description": "Date the claim became true (YYYY-MM-DD or ISO timestamp, stored as its UTC date)."
+          "description": "Since when it is true (YYYY-MM-DD)."
         },
         "kind": {
           "type": "string",
@@ -1080,11 +1175,11 @@
         },
         "claim_metric": {
           "type": "string",
-          "description": "Metric name; normalized to lower-case snake_case."
+          "description": "For a number: its name, e.g. revenue."
         },
         "claim_value": {
           "type": "number",
-          "description": "Finite numeric value; put the unit in claim_unit."
+          "description": "The number; unit in claim_unit."
         },
         "claim_unit": {
           "type": "string"
@@ -1094,11 +1189,11 @@
         },
         "entity_slug": {
           "type": "string",
-          "description": "Entity (e.g. people/alice); required unless every batch item names one. A bare name resolves uniquely within your write source (entity_resolved_from), else stays unchanged with entity_unresolved and ≤5 candidates. Qualified slugs need not exist."
+          "description": "Whom it is about, e.g. people/alice, or a name. Needed unless each item has one."
         },
         "fact": {
           "type": "string",
-          "description": "Short claim, one sentence. Required unless `items` is given."
+          "description": "One short sentence."
         },
         "confidence": {
           "type": "number",
@@ -1107,7 +1202,7 @@
         },
         "source_slug": {
           "type": "string",
-          "description": "Page the fact was extracted from."
+          "description": "Page it comes from."
         },
         "source_chunk_id": {
           "type": "string"
@@ -1121,24 +1216,24 @@
             "private",
             "world"
           ],
-          "description": "Who may read it back: private (default) is operator-only; world also tenant-scoped and public callers. Public ingress always writes private."
+          "description": "private (default): only the owner of this memory can read it back; world: everyone with access here. Not the owner? Use world."
         },
         "request_id": {
           "type": "string",
-          "description": "Optional retry id (1-128 chars), retained 7 days. Same id+args replays the first result (replayed:true) without writing; changed args refused."
+          "description": "Your id for this call; a retry with the same id does not write twice."
         },
         "facet": {
           "type": "string",
-          "description": "Save a profile fact about yourself: size.<item>, brand, diet, allergy, style, constraint, schedule, household, instruction or other. Sets claim_metric; entity_slug defaults to your profile."
+          "description": "A fact about the user: size.<item>, brand, diet, allergy, style, constraint, schedule, household, instruction or other."
         },
         "replaces": {
           "type": "integer",
           "minimum": 1,
-          "description": "Id of a live fact in your own source that this fact replaces. Not combinable with `items` (put it on the item instead)."
+          "description": "Id of the fact this one corrects."
         },
         "items": {
           "type": "array",
-          "description": "Batch 1..20 {fact,entity_slug?,confidence?,visibility?,replaces?}, instead of fact. Items override top-level valid_from/kind/notability/claim_metric/value/unit/period defaults."
+          "description": "1 to 20 {fact, entity_slug?, confidence?, visibility?, replaces?}; other fields are shared."
         }
       },
       "additionalProperties": false
@@ -1151,17 +1246,17 @@
   },
   {
     "name": "add_timeline_event",
-    "description": "Append a timeline event to an existing page. Returns the stored row (the original on a duplicate), read-redacted. Correct a mistake with a new event describing the correction; the original remains. Idempotent on (slug, occurred_at, source_chunk_id) when source_chunk_id is given. Refused on public ingress unless MEMRAIN_PUBLIC_WRITE=1.",
+    "description": "Add a dated event to an existing page: a meeting held, a move, a release. Correct a mistake with a new event.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "slug": {
           "type": "string",
-          "description": "The page the event is attached to. Must reference an existing page (FK CASCADE)."
+          "description": "An existing page."
         },
         "occurred_at": {
           "type": "string",
-          "description": "When the event happened (ISO-8601). Not when it was recorded."
+          "description": "When it happened (ISO)."
         },
         "event": {
           "type": "string"
@@ -1171,7 +1266,7 @@
         },
         "request_id": {
           "type": "string",
-          "description": "Optional retry id (1-128 chars), retained 7 days. Same id+args replays the first result (replayed:true) without writing; changed args refused."
+          "description": "Your id for this call; a retry with the same id does not write twice."
         }
       },
       "required": [
@@ -1189,20 +1284,20 @@
   },
   {
     "name": "entity_facts",
-    "description": "Entity facts by confidence (default) or recency; omit entity_slug for cross-entity recall. Filters: since (written_at), source_slug, session, grep, visibility. include_forgotten adds tombstones (internal only). A newer location/employer/role value ends the older one (`slot`).",
+    "description": "List facts, most certain first. Give entity_slug for one person or project; omit it to look across all.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "entity_slug": {
-          "type": "string",
-          "description": "Entity to scope to. Omit for a cross-entity recall."
+          "type": "string"
         },
         "query": {
           "type": "string",
-          "description": "Semantic focus: one Titan embedding of first 512 characters, cosine ≥0.35; also facts_groups without entity_slug. Public ignores it; unavailable embedding returns normal order + hint."
+          "description": "Rank by closeness to this text."
         },
         "since": {
-          "type": "string"
+          "type": "string",
+          "description": "Saved on or after (ISO)."
         },
         "source_slug": {
           "type": "string"
@@ -1215,12 +1310,11 @@
           ]
         },
         "session": {
-          "type": "string",
-          "description": "Capture session id."
+          "type": "string"
         },
         "grep": {
           "type": "string",
-          "description": "Case-insensitive substring of the fact."
+          "description": "Only facts with this text."
         },
         "visibility": {
           "type": "string",
@@ -1230,15 +1324,16 @@
           ]
         },
         "include_forgotten": {
-          "type": "boolean"
+          "type": "boolean",
+          "description": "Also withdrawn facts."
         },
         "include_ended": {
           "type": "boolean",
-          "description": "Keep ended slot values, marked."
+          "description": "Also values that have ended."
         },
         "known_as_of": {
           "type": "string",
-          "description": "ISO time: what the brain knew then."
+          "description": "ISO time: what was known then."
         },
         "limit": {
           "type": "integer",
@@ -1255,17 +1350,16 @@
   },
   {
     "name": "fact_supersessions",
-    "description": "Supersession audit log: facts retired WITH a replacement pointer (forgotten_at + superseded_by both set), newest retirement first. Each row is the RETIRED fact; superseded_by points at its replacement. limit default 50. Tenant-scoped. Read-only; no LLM.",
+    "description": "Facts that were replaced, newest first, each with the id of its replacement.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "entity_slug": {
-          "type": "string",
-          "description": "Confine to one entity's ledger."
+          "type": "string"
         },
         "since": {
           "type": "string",
-          "description": "ISO lower bound on forgotten_at."
+          "description": "Replaced on or after (ISO)."
         },
         "limit": {
           "type": "integer",
@@ -1282,7 +1376,7 @@
   },
   {
     "name": "entity_timeline",
-    "description": "Chronological event log for a page. Newest-first. Optional `since` / `until` date bounds.",
+    "description": "Dated events on a page, newest first.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1290,10 +1384,12 @@
           "type": "string"
         },
         "since": {
-          "type": "string"
+          "type": "string",
+          "description": "ISO date."
         },
         "until": {
-          "type": "string"
+          "type": "string",
+          "description": "ISO date."
         },
         "limit": {
           "type": "integer",
@@ -1313,7 +1409,7 @@
   },
   {
     "name": "entity_recall",
-    "description": "One-shot 'what do I know about X?': the entity's page (compiled_truth + body), top-confidence facts and the latest timeline events in one call. The page is null when the entity is only a soft-stub (facts and timeline, page not yet promoted). A fact conflicting with another visible typed claim lists the peer ids in contested_with.",
+    "description": "Everything known about one person, company or project in one call: page, top facts, latest events. Use it for \"what do I know about X?\". page:null: no page yet, or it did not fit (see budget). contested_with lists facts that disagree.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1322,7 +1418,7 @@
         },
         "query": {
           "type": "string",
-          "description": "Optional semantic fact focus (e.g. funding history), replacing confidence order; falls back to confidence when embedding is unavailable."
+          "description": "Put facts on this subject first."
         },
         "fact_limit": {
           "type": "integer",
@@ -1336,16 +1432,16 @@
         },
         "redact_body": {
           "type": "boolean",
-          "description": "Strip markdown_body from the page row. Forced on for the public bearer; default false otherwise."
+          "description": "Leave out the page text."
         },
         "token_budget": {
           "type": "integer",
           "minimum": 1,
-          "description": "Approximate whole-response token cap over serialized visible rows after redaction; unused page/facts/timeline shares are reallocated and the body truncated. budget reports facts_dropped, timeline_dropped, page_truncated, page_dropped; page:null with page_dropped means it did not fit, not absence."
+          "description": "Most text to return, in tokens; budget says what was left out."
         },
         "include_pending": {
           "type": "boolean",
-          "description": "Add `pending_consolidation_count` (live facts not yet folded into a consolidated take); omitted when false."
+          "description": "Count facts not yet summed up."
         }
       },
       "required": [
@@ -1360,7 +1456,7 @@
   },
   {
     "name": "jobs_submit",
-    "description": "Submit a durable job; `kind` must be a registered handler kind. Idempotent when `idempotency_key` is provided (re-submit returns the existing row). Optional `parent_job_id` records a fan-out edge so the parent can detect fan-in via the child-done inbox. WRITE — refused on public ingress.",
+    "description": "Queue a background job; `kind` is one the server knows. The same idempotency_key returns the job already there. parent_job_id ties it to a parent, which is told when it ends.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1408,7 +1504,7 @@
   },
   {
     "name": "jobs_cancel",
-    "description": "Cancel a pending or running job; a running one stops at its next lease renewal. By default cascades to all pending descendants. WRITE — refused on public ingress.",
+    "description": "Cancel a waiting or running job, and by default every waiting job under it. A running one stops at its next check-in.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1506,7 +1602,7 @@
   },
   {
     "name": "daemons_status",
-    "description": "Daemons: schedule, pauses, last run, failure streak, next window, scheduler leader. Operator only.",
+    "description": "Daemons: schedule, pauses, last run, failure streak, next window, scheduler leader. Owner only.",
     "inputSchema": {
       "type": "object",
       "properties": {},
@@ -1519,7 +1615,7 @@
   },
   {
     "name": "loops_list",
-    "description": "Open loops in your mail, chats, meetings, calendar, notes and documents: replies owed or awaited, your promises, unanswered invites. No LLM. Summaries are outside text; stale=true: no sync in 24h.",
+    "description": "To-dos found in mail, chats, meetings, calendar and documents: replies owed or awaited, promises, unanswered invites. Use it for \"what do I owe?\" and \"who owes me?\". Summaries quote other people's text. stale:true: not synced for 24 hours.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1531,7 +1627,8 @@
             "dropped",
             "stale",
             "all"
-          ]
+          ],
+          "description": "Default open."
         },
         "type": {
           "type": "string",
@@ -1543,6 +1640,15 @@
             "rsvp_owed",
             "decision_pending"
           ]
+        },
+        "person": {
+          "type": "string",
+          "description": "Only with this person: page, name or e-mail."
+        },
+        "id": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "One to-do, whatever its status."
         },
         "limit": {
           "type": "integer",
@@ -1559,7 +1665,7 @@
   },
   {
     "name": "loops_update",
-    "description": "Change a loop from loops_list in your write source. done/dropped closes it. reopen puts back a loop the reply judge closed (closed_by not_reply_needed) or the owner closed (owner_not_needed, owner_done), or postponed, and keeps the judge off it until a newer message. later hides an open loop from the digest until the start of day until; keep leaves it on the list. mute_* stops new loops for that sender/thread and closes its open reply-owed loops (closed); unmute_* re-judges those from stored replies: reopened, answered, stayed_muted, unverifiable. dry_run previews. Unknown or closed id: not_found.",
+    "description": "Change a to-do from loops_list: done or dropped closes it, later hides it until a day, reopen brings it back. mute_* stops to-dos from that sender or thread.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1583,10 +1689,11 @@
         },
         "until": {
           "type": "string",
-          "description": "later: YYYY-MM-DD, at most a year ahead."
+          "description": "With later: YYYY-MM-DD."
         },
         "dry_run": {
-          "type": "boolean"
+          "type": "boolean",
+          "description": "Show, change nothing."
         }
       },
       "required": [
@@ -1650,12 +1757,13 @@
   },
   {
     "name": "get_chunks",
-    "description": "Return a page's (or document's) content chunks in order. Pass `slug` (resolved through the page's page://<slug> search mirror) or `source_path` (a raw document). At least one is required. Returns at most limit chunks (default 200), ordered by chunk_index with an id tie-break; truncated:true means more remain. Continue with from_index increased by the number returned.",
+    "description": "The indexed pieces of a page or document, in order. To read a page use page_get. truncated:true: raise from_index by the number returned.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "slug": {
-          "type": "string"
+          "type": "string",
+          "description": "Page, or give source_path."
         },
         "source_path": {
           "type": "string"
@@ -1664,12 +1772,13 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 9007199254740991,
-          "description": "Zero-based position in the ordered, source-filtered result (default 0)."
+          "description": "First piece to return."
         },
         "limit": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 200
+          "maximum": 200,
+          "description": "Default 200."
         }
       },
       "additionalProperties": false
@@ -1677,11 +1786,14 @@
     "annotations": {
       "readOnlyHint": true,
       "openWorldHint": false
+    },
+    "_meta": {
+      "anthropic/maxResultSizeChars": 500000
     }
   },
   {
     "name": "resolve_slugs",
-    "description": "Resolve names to live slugs: exact slug, then fuzzy title/slug. exact:true matches only slug/title/basename/declared alias/email (compiled_truth.email or identity.email; email needs body access). Reports ambiguity even at limit:1. Hits: slug,title,score,referenced_by_count (distinct visible referring pages in scope).",
+    "description": "Find the page address for a name, e-mail or phone number. Several close matches: ask the user which one.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1689,7 +1801,8 @@
           "type": "string"
         },
         "exact": {
-          "type": "boolean"
+          "type": "boolean",
+          "description": "Only the exact slug, title, alias, e-mail or phone."
         },
         "limit": {
           "type": "integer",
@@ -1709,7 +1822,7 @@
   },
   {
     "name": "add_tag",
-    "description": "Add a tag to a page (normalized: trim + lowercase). Idempotent. The page must exist. WRITE — refused on public ingress unless the operator sets MEMRAIN_PUBLIC_WRITE=1.",
+    "description": "Add a tag to a page.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1735,7 +1848,7 @@
   },
   {
     "name": "remove_tag",
-    "description": "Remove a tag from a page. Idempotent (removing an absent tag is a no-op). Requires source-scoped write or internal token; static public bearer forbidden.",
+    "description": "Remove a tag from a page.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1761,7 +1874,7 @@
   },
   {
     "name": "get_tags",
-    "description": "List a page's tags in lexical order. Empty list for an unknown or untagged page.",
+    "description": "List a page's tags.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1812,7 +1925,7 @@
   },
   {
     "name": "get_links",
-    "description": "Edges touching slug, grouped by type and outbound/inbound direction (source/target respectively). Groups sort by type, outbound first; edges newest first. limit caps each direction; default 1000.",
+    "description": "Links to and from a page, by type and direction.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1824,11 +1937,11 @@
             "expired",
             "future"
           ],
-          "description": "Manual link validity; default all; end date exclusive."
+          "description": "By dates on the link (default all)."
         },
         "as_of": {
           "type": "string",
-          "description": "YYYY-MM-DD for a status other than all; default today UTC."
+          "description": "With status: YYYY-MM-DD (default today)."
         },
         "slug": {
           "type": "string"
@@ -1836,7 +1949,8 @@
         "limit": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 1000
+          "maximum": 1000,
+          "description": "Per direction (default 1000)."
         }
       },
       "required": [
@@ -1864,7 +1978,7 @@
   },
   {
     "name": "find_orphans",
-    "description": "Pages with zero inbound links — nothing in the graph references them. The natural enrichment targets (a page nobody links to is new or forgotten). Newest-first; limit default 50. Deterministic, no LLM.",
+    "description": "Pages no other page links to, newest first (default 50): new or forgotten ones worth connecting.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1895,7 +2009,7 @@
   },
   {
     "name": "wanted_pages",
-    "description": "Unresolved targets linked by live visible pages in your sources, most-referenced first. Returns target_slug,referenced_by,sample_from (≤3 slugs),surface,first_seen. Hidden pages never count. Limit default 50. Deterministic, no LLM.",
+    "description": "Pages that are linked to but do not exist yet, most wanted first (default 50), each with up to 3 pages that name it.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1914,7 +2028,7 @@
   },
   {
     "name": "find_experts",
-    "description": "With topic: person/company expertise from hybrid search × relationship recency (6-month half-life) × salience. Without topic: graph hubs by distinct live in/out neighbours, excluding unresolved stubs. type overrides topic candidates or filters hubs. Limit default 5; deterministic, no LLM.",
+    "description": "Who knows about a topic: people and companies, by how much you have on them and how recent the contact is. Without topic: the best connected pages.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1945,7 +2059,7 @@
   },
   {
     "name": "find_contradictions",
-    "description": "Read conflicts without an LLM call. Default returns explicit contradicts page edges and cached opt-in probe findings (severity/axis/confidence/resolution_command; empty before probing). slug filters either edge endpoint; limit default 20. mode:typed finds overlapping numeric disagreements; use entity_slug, not slug/severity.",
+    "description": "Statements in this memory that disagree; costs nothing. With entity_slug: all of one person, company or project, newest first, with the facts that say so; read it before you state a disputed fact. Without: pages marked as contradicting each other, and what the last check found. mode typed: numbers that differ for the same time.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1954,15 +2068,15 @@
           "enum": [
             "typed"
           ],
-          "description": "typed: deterministic overlapping numeric conflicts in the same unit/period/month/source. Omit for asserted/probed findings."
+          "description": "typed: only numbers of the same unit, period and month."
         },
         "entity_slug": {
           "type": "string",
-          "description": "Exact entity filter for typed mode only."
+          "description": "One person, company or project: everything kept about it that disagrees."
         },
         "slug": {
           "type": "string",
-          "description": "Substring filter; matches either side of the pair (case-insensitive)."
+          "description": "Pairs with this in either address."
         },
         "severity": {
           "type": "string",
@@ -1971,7 +2085,7 @@
             "medium",
             "high"
           ],
-          "description": "Filter the probed findings by severity (edges have no severity axis)."
+          "description": "Only findings of the last check this serious."
         },
         "limit": {
           "type": "integer",
@@ -1988,7 +2102,7 @@
   },
   {
     "name": "find_trajectory",
-    "description": "Chronological 'how did this entity change?' log for one slug — the merged, oldest-first view of its entity_facts ledger and its timeline_events. Each fact anchors at its valid_from (else written_at); each event at occurred_at. since/until bound that anchor; limit default 100. Deterministic, no LLM.",
+    "description": "How a person, company or project changed over time: its facts and events in one list, oldest first (default 100).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2035,7 +2149,7 @@
   },
   {
     "name": "get_recent_salience",
-    "description": "Live pages ranked by the deterministic `salience` score (high-emotion tags + graph link-degree, recomputed each cycle) — the 'what matters' read. No LLM, no Bedrock. Surfaces page slugs/titles — hidden from public ingress.",
+    "description": "The pages that matter most now, by strong feelings in them and by how many pages link to them.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2076,7 +2190,7 @@
   },
   {
     "name": "find_anomalies",
-    "description": "Live-graph outliers: degree_outlier (degree ≥ mean + sigma·stddev) and stale_salient (high salience, updated_at older than staleDays). Uses structural signals, not retrieval/access counters. No LLM; public forbidden (page slugs/titles).",
+    "description": "Pages that stand out: linked far more than the rest (degree_outlier), or important but not touched for staleDays (stale_salient).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2112,14 +2226,14 @@
   },
   {
     "name": "recall",
-    "description": "Read ONE known numeric fact id: claim, confidence, source and metadata. Unknown/forgotten ids error. For discovery use entity_facts (entity facts), entity_recall (entity context) or search (corpus); this is neither search nor listing.",
+    "description": "Read one fact by its id, with its source. To look for facts use entity_facts.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "id": {
           "type": "integer",
           "minimum": 1,
-          "description": "Fact id (entity_facts.id)."
+          "description": "Fact id."
         }
       },
       "required": [
@@ -2134,23 +2248,23 @@
   },
   {
     "name": "forget_fact",
-    "description": "Durably withdraw by id within entity/source/visibility, retiring identical live copies (withdrawn_duplicates). Re-add/extraction/import cannot revive it; no undo, audit kept. Repeats no-op; unknown id: found:false. Optional reason. Returns ≤5 similar_active rewordings to confirm separately. Needs owning-source write; static public forbidden.",
+    "description": "Withdraw a wrong or unwanted fact for good: it is not learned again. To correct it, use add_fact with replaces. similar_active lists close rewordings; ask the user about those.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "id": {
           "type": "integer",
           "minimum": 1,
-          "description": "Fact id to forget (entity_facts.id); id or fact_id is required."
+          "description": "Fact id; or give fact_id."
         },
         "fact_id": {
           "type": "integer",
           "minimum": 1,
-          "description": "Alias of id: the fact_id other tools return."
+          "description": "Same as id."
         },
         "reason": {
           "type": "string",
-          "description": "Optional audit note stored on the forgotten row."
+          "description": "Why, for the history."
         }
       },
       "additionalProperties": false
@@ -2164,18 +2278,18 @@
   },
   {
     "name": "correct",
-    "description": "Only when the user states a standing rule (rule, their words): saves rules/me/<name> and replaces (corrected_fact) or withdraws fact_id in one call. The brain owner's rule is active at once; anyone else's stays proposed, fact unchanged, until the owner approves (next says so). A fact fix with no rule: add_fact with replaces. {rule_id} reads a rule; the owner passes decision approve/reject/retire. dry_run previews. No LLM.",
+    "description": "Save a standing rule the user states (\"never…\", \"always…\") and, in the same call, replace or withdraw the fact it makes wrong. A fact fix without a rule: add_fact with replaces. The owner's rule works at once; anyone else's waits for the owner (see next).",
     "inputSchema": {
       "type": "object",
       "properties": {
         "rule": {
           "type": "string",
-          "description": "The standing rule in the user's words, at most 300 characters."
+          "description": "The rule in the user's words, at most 300 characters."
         },
         "fact_id": {
           "type": "integer",
           "minimum": 1,
-          "description": "The wrong fact (entity_facts id)."
+          "description": "The wrong fact."
         },
         "corrected_fact": {
           "type": "string",
@@ -2183,11 +2297,11 @@
         },
         "entity": {
           "type": "string",
-          "description": "The page the fact is about; defaults to the fact's own."
+          "description": "Page the fact is about."
         },
         "rule_id": {
           "type": "string",
-          "description": "rules/me/<name>: read that rule, or decide it."
+          "description": "rules/me/<name>: read or decide this rule."
         },
         "decision": {
           "type": "string",
@@ -2200,21 +2314,21 @@
         },
         "dry_run": {
           "type": "boolean",
-          "description": "Preview the rule and the fact change; writes nothing."
+          "description": "Show, change nothing."
         }
       },
       "additionalProperties": false
     },
     "annotations": {
       "readOnlyHint": false,
-      "destructiveHint": true,
+      "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false
     }
   },
   {
     "name": "learned",
-    "description": "Brain owner only: what the background runs learned since `since` (default the last 24 h): facts extractors saved, conflicting claims, proposed takes, pages the enrichment pass filled, possible duplicate people. Each item has a stable id; questions first. keep marks items (a take is accepted); undo goes through the owning path: fact withdrawn, take rejected, page reverted (refused if edited since), newer conflicting fact withdrawn, duplicate pair recorded as different. dry_run previews undo. No LLM.",
+    "description": "Brain owner only: what the background runs learned since `since`: facts saved, conflicting claims, proposed takes, pages filled in or written overnight, promises found, possible duplicate people; questions first. Each has a stable id; new: true until a list showed it. keep marks items; keep with all only on the user's word, and never for a question. undo takes the change back (a page edited since is refused). days counts per day.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2223,9 +2337,10 @@
           "enum": [
             "list",
             "keep",
-            "undo"
+            "undo",
+            "days"
           ],
-          "description": "list (default), keep or undo."
+          "description": "list (default), keep, undo, or days (counts per day, default 30 days)."
         },
         "ids": {
           "type": "array",
@@ -2234,9 +2349,17 @@
           },
           "description": "Item ids from list, at most 100 (keep/undo)."
         },
+        "versions": {
+          "type": "object",
+          "description": "With undo of a night_page: {id: target.version as listed}; without it the undo is refused."
+        },
+        "all": {
+          "type": "boolean",
+          "description": "With keep, instead of ids: every change already listed."
+        },
         "since": {
           "type": "string",
-          "description": "ISO date or timestamp, within 30 days; default 24 hours ago."
+          "description": "ISO date or timestamp, within 30 days; default 7 days ago."
         },
         "limit": {
           "type": "integer",
@@ -2253,7 +2376,9 @@
               "conflict_found",
               "take_proposed",
               "page_filled",
-              "duplicate_to_confirm"
+              "duplicate_to_confirm",
+              "night_page",
+              "promise_found"
             ]
           },
           "description": "Only these kinds."
@@ -2277,7 +2402,7 @@
   },
   {
     "name": "check_claims",
-    "description": "Check the numbers in a draft before stating them, against allowed-claims pages you can read (frontmatter claims: allowed; dated lines like `- 2026-03-01: ARR is $2.1M`). Per sentence: supported (with the cited line), conflicts (lines with another number) or not_found, which means no allowed claim covers it, not that it is false. Pages written by an agent or from outside text are skipped. No LLM.",
+    "description": "Check the numbers in a draft BEFORE you state them, against pages marked claims: allowed. Per sentence: supported (with the line), conflicts (another number) or not_found: no allowed claim covers it, which does not make it false.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2298,7 +2423,7 @@
   },
   {
     "name": "propose_jobs",
-    "description": "Brain owner only: up to three jobs your agent could take on, from open loops already in the brain (no LLM): things waiting on the owner, replies owed, replies to chase. Each has a rank, count, page slugs, a sentence (counts only), an estimate with its arithmetic (an assumption; never add across jobs), the skill that does it and an offer id. Offer one job at a time and ask before acting; accept or decline records the user's answer (accept needs the offer id and refuses a job that changed since). Declined jobs are not offered again.",
+    "description": "Brain owner only: up to three jobs you could take on, from the open to-dos: waiting on the owner, replies owed, replies to chase. Offer one at a time and ask before acting; the time saved is an assumption, never add it up. accept or decline records the user's answer; a declined job is not offered again.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2364,7 +2489,7 @@
   },
   {
     "name": "policy_check",
-    "description": "Before an outside action for the user (send, spend, publish, delete, sign up, book...), ask whether the owner's agent policy allows it: allow, ask, deny or none (no rule: ask). Ask the user first whenever requires_approval is true. Without verb: the rules that apply to you. To hold money before a spend, call policy_reserve. No LLM.",
+    "description": "BEFORE you send, spend, publish, delete, sign up or book something for the user, ask here whether the owner's rules allow it: allow, ask, deny or none. Ask the user first whenever requires_approval is true; with none, your app's own approvals decide. Without verb: the rules that apply to you. To hold money, call policy_reserve.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2379,8 +2504,12 @@
             "call",
             "book",
             "cancel",
+            "dispute",
             "submit",
+            "return",
+            "use",
             "renew",
+            "remind",
             "other"
           ],
           "description": "The outside action; omit to list the rules."
@@ -2388,7 +2517,7 @@
         "amount": {
           "type": "number",
           "minimum": 0,
-          "description": "Money involved."
+          "description": "Money involved; a rule with a limit asks without it. 0 if it costs nothing."
         },
         "currency": {
           "type": "string",
@@ -2433,8 +2562,12 @@
             "call",
             "book",
             "cancel",
+            "dispute",
             "submit",
+            "return",
+            "use",
             "renew",
+            "remind",
             "other"
           ],
           "description": "The outside action."
@@ -2485,7 +2618,7 @@
   },
   {
     "name": "log_action",
-    "description": "Record an outside action you took for the user, or settle a policy_reserve hold (action_id). An amount needs evidence (a page slug you can read) or estimated: true; saved goes with saved_period, never annualized. minutes_saved is an estimate until the owner confirms it. Reuse request_id only to replay.",
+    "description": "Record an outside action you took for the user, or settle a policy_reserve hold (action_id). An amount needs evidence (a page slug you can read) or estimated: true; saved goes with saved_period, never annualized. minutes_saved is an estimate until the owner confirms it. Refunded or undone in full: action_id with status reversed; to correct an action, log the right one with supersedes. Reuse request_id only to replay.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2500,8 +2633,12 @@
             "call",
             "book",
             "cancel",
+            "dispute",
             "submit",
+            "return",
+            "use",
             "renew",
+            "remind",
             "other"
           ],
           "description": "The outside action."
@@ -2516,9 +2653,10 @@
             "proposed",
             "done",
             "failed",
-            "cancelled"
+            "cancelled",
+            "reversed"
           ],
-          "description": "Default done."
+          "description": "Default done; reversed undoes a done action_id."
         },
         "counterparty": {
           "type": "string",
@@ -2558,7 +2696,7 @@
         "minutes_saved": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 100000,
+          "maximum": 480,
           "description": "Minutes saved."
         },
         "evidence": {
@@ -2570,11 +2708,15 @@
         },
         "action_id": {
           "type": "string",
-          "description": "The hold or proposed action to settle."
+          "description": "The hold or proposed action to settle, or the done one to reverse."
+        },
+        "supersedes": {
+          "type": "string",
+          "description": "The action_id this new action corrects."
         },
         "request_id": {
           "type": "string",
-          "description": "A UUID; reuse it only to replay."
+          "description": "A UUID for a new action, not with action_id; reuse it only to replay."
         }
       },
       "additionalProperties": false
@@ -2587,7 +2729,7 @@
   },
   {
     "name": "ledger",
-    "description": "The outside actions you can read: totals for a window (minutes saved confirmed vs estimated; spent and saved per currency split by claim basis; live holds; never added into one figure), or with entries: true the actions newest first, or one action by action_id or request_id (after a lost response, read it instead of acting again). No LLM.",
+    "description": "The outside actions on record. Totals for a window, minutes confirmed and estimated apart, money per currency; never add them into one figure. entries: true lists the actions, newest first; action_id or request_id reads one. After a lost response read it here instead of acting again.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2610,8 +2752,12 @@
             "call",
             "book",
             "cancel",
+            "dispute",
             "submit",
+            "return",
+            "use",
             "renew",
+            "remind",
             "other"
           ],
           "description": "Only this verb (entries)."
@@ -2623,15 +2769,24 @@
             "proposed",
             "done",
             "failed",
-            "cancelled"
+            "cancelled",
+            "reversed"
           ],
           "description": "Only this status (entries)."
+        },
+        "counterparty": {
+          "type": "string",
+          "description": "Only this merchant, service or person."
         },
         "limit": {
           "type": "integer",
           "minimum": 1,
           "maximum": 200,
           "description": "Most entries (default 50)."
+        },
+        "before": {
+          "type": "string",
+          "description": "next_before of the last page, for older entries."
         },
         "action_id": {
           "type": "string",
@@ -2651,7 +2806,7 @@
   },
   {
     "name": "skills_manage",
-    "description": "Skills you write for recurring work, kept in the brain: draft (SKILL.md text with frontmatter) -> check (pack lint: tools and commands exist; no shadowing a shipped skill or trigger; no secrets; no text steering the agent past its user; private names listed). Show the user the report: the owner puts a checked, unchanged version live on the brain host with memrain skills enable; you cannot. Then it is served by list_skills/get_skill, labelled agent-written. rollback (to a version that was live before), retire, diff, list. Yours or the owner's only. No LLM.",
+    "description": "Skills you write for recurring work, kept in the brain. draft (SKILL.md text) -> check -> show the user the report. Only the owner puts a checked version live, on the brain host with memrain skills enable; you cannot. Then list_skills and get_skill serve it, marked as written by an agent. rollback goes back to a version that was live; also retire, diff, list. Yours or the owner's only.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2691,7 +2846,7 @@
   },
   {
     "name": "get_brain_identity",
-    "description": "Brain identity + counters for a thin-client banner. Returns the running version, the storage engine kind, and corpus counts (documents / chunks / embeddings / pages / sources) plus the brain's earliest created_at. Counts only — no slugs, titles, or bodies. Cheap; no Bedrock.",
+    "description": "Version and counts of this memory: pages, documents, sources.",
     "inputSchema": {
       "type": "object",
       "properties": {},
@@ -2704,7 +2859,7 @@
   },
   {
     "name": "whoami",
-    "description": "Show the calling identity and grant: client_id, scopes, write_source, read_sources, is_public, operator, bound_slug_prefixes, takes_holders, budget_usd_per_day, spent_today_usd, spend_id, callable_tools and tool_packs. Unscoped read_sources is null; absent grant fields are null. callable_tools is every tool you may call, listed or in an unloaded pack. explain names tools: each comes back callable or not, with reason and fix. Reveals only the caller's auth context, no corpus or Bedrock call.",
+    "description": "Who you are here and what you may do: scopes, sources, daily budget, callable_tools. Use explain when a tool is refused.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2713,7 +2868,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Tool names (at most 20) to explain: callable, reason, fix."
+          "description": "Up to 20 tool names: may you call each, why not, and how to fix it."
         }
       },
       "additionalProperties": false
@@ -2725,13 +2880,14 @@
   },
   {
     "name": "request_tools",
-    "description": "Load more tools. tools/list shows the core tools; the rest are in packs. {} lists each pack and the tools in it you may call; {pack} adds a pack to your tools/list and returns its schemas; {tools} returns schemas by name. Never adds a tool your grant refuses, and a granted tool is callable whether listed or not. A host that does not reload tools/list mid-session lists the pack from its next session. Read-only; no LLM.",
+    "description": "Get more tools than tools/list shows: pages, links and tags, code, opinions, link graph, events, jobs, agent rules. {} lists them by pack, one line each; {tools} adds tools by name to your list; {pack} adds a whole pack. The schemas come back at once, and you may call a tool you were shown here even if your app does not list it yet.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "pack": {
           "type": "string",
           "enum": [
+            "core",
             "code",
             "takes",
             "graph",
@@ -2741,14 +2897,14 @@
             "review",
             "agent"
           ],
-          "description": "Pack to add."
+          "description": "A whole pack."
         },
         "tools": {
           "type": "array",
           "items": {
             "type": "string"
           },
-          "description": "Tool names, at most 20."
+          "description": "Tools to add by name, at most 20."
         }
       },
       "additionalProperties": false
@@ -2760,7 +2916,7 @@
   },
   {
     "name": "purge_deleted_pages",
-    "description": "HARD-delete pages soft-deleted over older_than_hours ago (default 720) with versions, aliases, links, raw_data, tags, redirects, facts on them, synthesis output and secret originals only they held. Returns slugs, count, ttl_hours, per-table counts. Admin scope in the owning source or internal token; never the public bearer.",
+    "description": "Delete for good the pages deleted more than older_than_hours ago (default 720), with their versions, facts, links and tags. Cannot be undone. Needs admin rights in the source.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2774,7 +2930,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Only these slugs, and only those soft-deleted past the cutoff; their text is tombstoned so no later write brings it back (memrain unpurge clears it). Omit to reap every expired page."
+          "description": "Only these pages, if deleted long enough ago. Their text is blocked from coming back with a later write or import. Omit: every page past the limit."
         },
         "dry_run": {
           "type": "boolean",
@@ -2795,7 +2951,7 @@
   },
   {
     "name": "query",
-    "description": "Hybrid retrieval with detail, salience/recency, date/code filters, offset and adaptive_return. expand is paid (mode default); mode overrides are operator-only. refine+weights uses deterministic two-query RRF. Otherwise returns search meta; counts are operator-only. token_budget without k considers 100 hits; explicit k wins. Adds ≤3 lexical ledger facts within budget, respecting source/visibility/diary fences; chunk filters affect hits. missing_from_results, filter_hint and source_url as in search. Empty results include a recovery hint.",
+    "description": "Like search, for broad or vague questions: also adds up to 3 matching facts, and can favour recent or important pages. Use search for a plain lookup.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2804,14 +2960,14 @@
           "items": {
             "type": "string"
           },
-          "description": "≤100 exact source IDs within your grant (omitted: whole grant). [] reads nothing; a forbidden ID refuses."
+          "description": "As in search."
         },
         "types": {
           "type": "array",
           "items": {
             "type": "string"
           },
-          "description": "≤20 lower-case page types; matches live pages and their mirrors/file twins, never non-page documents. Empty: no filter."
+          "description": "As in search."
         },
         "kind": {
           "type": "string",
@@ -2819,21 +2975,21 @@
             "meeting",
             "other"
           ],
-          "description": "meeting: every meeting, whatever recorded it (VoiceNotes, Teams, Fireflies, by hand); other: the rest."
+          "description": "As in search."
         },
         "slug_prefix": {
           "type": "string",
-          "description": "Literal canonical slug prefix (e.g. projects/x/), no wildcards; applied before limits."
+          "description": "As in search."
         },
         "q": {
           "type": "string",
-          "description": "Natural-language query. -word or -\"a phrase\" drops rows whose title or text holds it."
+          "description": "The question in plain words; -word excludes."
         },
         "k": {
           "type": "integer",
           "minimum": 1,
           "maximum": 100,
-          "description": "Number of hits to return. Default 20; without refine, token_budget and no k uses up to 100 candidates."
+          "description": "Hits to return (default 20)."
         },
         "min_trust": {
           "type": "string",
@@ -2843,17 +2999,21 @@
             "agent",
             "external"
           ],
-          "description": "Lowest tier kept, as in search; also filters ledger facts."
+          "description": "As in search."
         },
         "offset": {
           "type": "integer",
           "minimum": 0,
           "maximum": 1000,
-          "description": "Skip the first N ranked hits (pagination)."
+          "description": "Skip the first N hits."
+        },
+        "cursor": {
+          "type": "string",
+          "description": "From `more.next`."
         },
         "expand": {
           "type": "boolean",
-          "description": "Force paid LLM query expansion (Haiku) on/off. Omit = mode-bundle default (OFF in conservative/balanced)."
+          "description": "Reword the question with a paid model call first. Off by default."
         },
         "detail": {
           "type": "string",
@@ -2862,7 +3022,7 @@
             "medium",
             "high"
           ],
-          "description": "low = 1 chunk per page (compiled-truth brevity), medium (default) = per-page dedup, high = all chunks, no temporal source-boost."
+          "description": "low: one passage per page; medium (default); high: every passage."
         },
         "mode": {
           "type": "string",
@@ -2871,7 +3031,7 @@
             "balanced",
             "tokenmax"
           ],
-          "description": "Search mode bundle for this call. Operator-only; a tenant token's mode is silently ignored."
+          "description": "Owner only; ignored for others."
         },
         "salience": {
           "type": "string",
@@ -2880,7 +3040,7 @@
             "on",
             "strong"
           ],
-          "description": "Mattering bias (pages.salience: emotional weight, link degree, takes). Omit = auto-detect from phrasing."
+          "description": "Favour important pages. Omit: decided from the question."
         },
         "recency": {
           "type": "string",
@@ -2889,68 +3049,68 @@
             "on",
             "strong"
           ],
-          "description": "Recency boost (per-prefix hyperbolic freshness lift). 'strong' for 'today / right now'. Omit = auto-detect."
+          "description": "Favour recent pages; strong for 'today'. Omit: decided from the question."
         },
         "since": {
           "type": "string",
-          "description": "Keep only hits whose content date is >= this ISO-8601 date."
+          "description": "ISO date."
         },
         "until": {
           "type": "string",
-          "description": "Keep only hits whose content date is <= this ISO-8601 date."
+          "description": "ISO date."
         },
         "lang": {
           "type": "string",
           "maxLength": 64,
-          "description": "Filter to chunks of a source language (code corpora)."
+          "description": "Code only, as in search."
         },
         "symbol_kind": {
           "type": "string",
-          "description": "Filter to chunks of a symbol kind (code corpora)."
+          "description": "Code only."
         },
         "near_symbol": {
           "type": "string",
-          "description": "Anchor retrieval at this qualified symbol name (code corpora)."
+          "description": "Code only."
         },
         "walk_depth": {
           "type": "integer",
           "minimum": 0,
           "maximum": 2,
-          "description": "Structural walk depth (code corpora)."
+          "description": "Code only."
         },
         "token_budget": {
           "type": "integer",
           "minimum": 1,
           "maximum": 200000,
-          "description": "Cap total returned content size (~chars/4 tokens)."
+          "description": "Most text to return, in tokens."
         },
         "adaptive_return": {
           "type": "boolean",
-          "description": "Return a TIGHT intent-sized set instead of the full top-K (never empty when matches exist; first page only)."
+          "description": "Return a short set sized to the question."
         },
         "explain": {
           "type": "boolean",
-          "description": "Stamp per-hit ranking attribution. Bypasses the query cache."
+          "description": "Show why each hit ranks there."
         },
         "window": {
           "type": "integer",
           "minimum": 0,
           "maximum": 2,
-          "description": "Neighbour chunks per side of each hit."
+          "description": "Passages to add on each side of a hit."
         },
         "refine": {
           "type": "string",
-          "description": "LEGACY refinement: second term for the deterministic weighted-RRF blend. When set, only k/weights apply."
+          "description": "Old form: a second query blended by weight."
         },
         "primary_weight": {
           "type": "number",
           "minimum": 0,
-          "description": "RRF weight for the primary query (refine mode). Default 1."
+          "description": "With refine (default 1)."
         },
         "refine_weight": {
           "type": "number",
           "minimum": 0,
-          "description": "RRF weight for the refine term (refine mode). Default 1."
+          "description": "With refine (default 1)."
         }
       },
       "required": [
@@ -2965,7 +3125,7 @@
   },
   {
     "name": "code_callers",
-    "description": "Call sites for symbol name (surface,chunk,path), with language/kind/line bounds and authorized opening snippets. Empty reads carry scoped readiness {state,code_documents,symbols}: not_built/indexing/no_symbols/ready; only ready proves absence. Limit default 200. Deterministic, no LLM.",
+    "description": "BEFORE you change a function's signature or behaviour, run this: every place that calls it, with file, line and snippet. An empty answer proves nothing unless readiness.state is ready.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2996,7 +3156,7 @@
   },
   {
     "name": "code_callees",
-    "description": "Callees of target path:line (innermost definition) or symbol; qualified names restrict sites. resolved_symbol is definition or null. Returns language/kind/line bounds and authorized opening snippets. Empty reads carry scoped readiness; only ready proves absence. Limit default 200. Deterministic, no LLM.",
+    "description": "BEFORE you rewrite or move a function, run this: what it calls, by symbol or path:line. An empty answer proves nothing unless readiness.state is ready.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -3027,7 +3187,7 @@
   },
   {
     "name": "code_def",
-    "description": "Find code-def mentions for symbol name across indexed code: surface form, chunk, source path, language, kind, line bounds and an authorized opening snippet. Empty reads carry scoped readiness: not_built, indexing, no_symbols or ready. Only ready proves absence. Deterministic, no LLM; limit default 200.",
+    "description": "Find where a symbol is defined: file, line and snippet. Use it instead of a text search for a name. An empty answer proves nothing unless readiness.state is ready.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -3058,7 +3218,7 @@
   },
   {
     "name": "code_refs",
-    "description": "Non-call code-ref mentions for symbol name (imports/type uses/other references); complements code_callers. Includes language/kind/line bounds and authorized opening snippets. Empty reads carry scoped readiness {state,code_documents,symbols}: not_built/indexing/no_symbols/ready; only ready proves absence. Limit default 200. Deterministic, no LLM.",
+    "description": "Where a symbol is imported, used as a type or named without a call. Run it with code_callers BEFORE you rename or delete it. An empty answer proves nothing unless readiness.state is ready.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -3089,7 +3249,7 @@
   },
   {
     "name": "code_blast",
-    "description": "Transitive callers by BFS depth for change-impact checks. Defaults: depth 5, max_nodes 200. Returns result (ok/not_found/ambiguous), depth_groups, cycles_detected, truncation and optional candidates/did_you_mean. Nodes: symbol,chunk_id,def_chunk_id,resolved (definition-backed vs by-name). Empty reads carry scoped readiness; only ready proves absence. No LLM.",
+    "description": "BEFORE you edit a shared function, run this to see what can break: its callers, their callers, by distance. result: ok, not_found or ambiguous (see candidates). An empty answer proves nothing unless readiness.state is ready.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -3131,7 +3291,7 @@
   },
   {
     "name": "code_flow",
-    "description": "Transitive callees by BFS depth; code_blast envelope plus terminal_nodes [{symbol,sink_kind:db_call/http_call/file_io/process_exec}]. Defaults: depth 8, max_nodes 200. Language-specific names detect sinks; generic get/put/read/write do not. Empty reads carry readiness; only ready proves absence. No LLM.",
+    "description": "Follow a function down to where it ends: database, network, file or process calls (terminal_nodes). Use it to learn what an entry point does. An empty answer proves nothing unless readiness.state is ready.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -3173,48 +3333,48 @@
   },
   {
     "name": "volunteer_context",
-    "description": "Resolve rolling-window entity mentions to page pointers: alias .9/title .8/slug-suffix .6, +.05 for newest-turn or ≥2-turn mentions; confidence gate and cap N. Returns [{slug,title,display,confidence,arm,rationale,synopsis}]. Deterministic, no Bedrock. Public forbidden (slugs/titles/synopses). stats:true gives approximate per-arm used/volunteered precision from last_retrieved_at.",
+    "description": "Give the last turns of the conversation; get the pages of the people and projects named in them. Use it when the talk moves to a new subject.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "window": {
           "type": "string",
-          "description": "Conversation window text. 'user:'/'assistant:' line prefixes set the role; unprefixed input is one user turn. Required unless stats:true."
+          "description": "The last turns; 'user:' and 'assistant:' mark who spoke."
         },
         "prior_context": {
           "type": "string",
-          "description": "Already-surfaced context (pointer blocks / opened page bodies). Pages whose slug appears here are not re-volunteered."
+          "description": "Text you already have; its pages are left out."
         },
         "max_pages": {
           "type": "integer",
           "minimum": 1,
           "maximum": 5,
-          "description": "Max pages volunteered (default 3)."
+          "description": "Default 3."
         },
         "min_confidence": {
           "type": "number",
           "minimum": 0,
           "maximum": 1,
-          "description": "Confidence gate (default 0.7). At the default, slug-suffix matches never volunteer."
+          "description": "Default 0.7."
         },
         "session_id": {
           "type": "string",
-          "description": "Opaque session id stamped on each logged volunteer event."
+          "description": "For the usage log."
         },
         "turn": {
           "type": "integer",
           "minimum": 0,
-          "description": "Turn number stamped on each logged volunteer event."
+          "description": "For the usage log."
         },
         "stats": {
           "type": "boolean",
-          "description": "Return per-arm used/volunteered precision stats instead of volunteering."
+          "description": "Return usage counts instead."
         },
         "days": {
           "type": "integer",
           "minimum": 1,
           "maximum": 3650,
-          "description": "Stats window in days (default 30; stats mode only)."
+          "description": "With stats (default 30)."
         }
       },
       "additionalProperties": false
@@ -3226,26 +3386,26 @@
   },
   {
     "name": "context_delta",
-    "description": "Bounded recent pages (metadata), facts and events since a date/UTC timestamp; each section has truncated and time_basis. Not a complete change log/snapshot. Read-only, no retrieval touch/inference; internal-only.",
+    "description": "What changed since a date: recent pages, facts and events. Use it to catch up.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "since": {
           "type": "string",
-          "description": "YYYY-MM-DD or UTC ISO timestamp."
+          "description": "YYYY-MM-DD or ISO time."
         },
         "limit": {
           "type": "integer",
           "minimum": 1,
           "maximum": 100,
-          "description": "Maximum items per section; default 20."
+          "description": "Per part (default 20)."
         },
         "source_ids": {
           "type": "array",
           "items": {
             "type": "string"
           },
-          "description": "Narrow within your source grant; [] reads nothing."
+          "description": "As in search."
         }
       },
       "required": [
@@ -3339,35 +3499,35 @@
   },
   {
     "name": "context_pack",
-    "description": "Budgeted entity cards (title,type,facts,events; no body), up to 8: explicit slugs first, then window entities at the volunteer gate. Adds top decayed facts across the grant, minus card duplicates. token_budget prioritizes cards; budget reports drops. Hidden and missing slugs both yield no card. Conflicting facts carry contested_with. Pages pinned by MEMRAIN_CONTEXT_CORE_SLUGS come first as core. Stateless, no LLM; internal-only.",
+    "description": "Short cards (facts, events) for the people and projects in play, plus the top facts. Call it at the start of a session. An entity without a card is missing or not visible to you.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "slugs": {
           "type": "array",
-          "description": "Entity page slugs to build cards for, in priority order (array of strings)."
+          "description": "Pages to make cards for, first ones first (list of text)."
         },
         "window": {
           "type": "string",
-          "description": "Conversation window text; entities it names fill the card slots left after `slugs`. 'user:'/'assistant:' line prefixes set the role."
+          "description": "Conversation text; people and projects in it get cards too."
         },
         "max_entities": {
           "type": "integer",
           "minimum": 1,
           "maximum": 8,
-          "description": "Max entity cards (default 5)."
+          "description": "Cards (default 5)."
         },
         "facts_limit": {
           "type": "integer",
           "minimum": 1,
           "maximum": 25,
-          "description": "Max brain facts after the cards (default 10)."
+          "description": "Facts after the cards (default 10)."
         },
         "token_budget": {
           "type": "integer",
           "minimum": 200,
           "maximum": 8000,
-          "description": "Token budget for cards + facts (default 1500)."
+          "description": "Default 1500."
         },
         "min_trust": {
           "type": "string",
@@ -3377,19 +3537,19 @@
             "agent",
             "external"
           ],
-          "description": "Lowest tier kept for cards, facts, core."
+          "description": "As in search."
         },
         "include_rules": {
           "type": "boolean",
-          "description": "Add your active standing rules (saved with correct) as a labelled rules section."
+          "description": "Add the user's standing rules."
         },
         "profile": {
           "type": "boolean",
-          "description": "Add your own profile (facts saved with add_fact facet) as a labelled profile block."
+          "description": "Add the user's own profile."
         },
         "session_start": {
           "type": "boolean",
-          "description": "Session start (the plugin hook): adds rules and profile, the first-session suggestion for the owner, and `text`, the whole pack as labelled plain text (at most 6000 chars)."
+          "description": "For the start of a session: adds rules, profile and news, and `text`, the whole pack as plain text."
         }
       },
       "additionalProperties": false
@@ -3401,7 +3561,7 @@
   },
   {
     "name": "advisor",
-    "description": "Ranked, read-only \"what to do next\" for this brain: pending migrations, version drift, stalled/failed jobs, low embedding coverage, and setup smells. Each finding has a severity (high/medium/low/info), a why-it-matters, and the exact fix command. Never mutates, never calls an LLM. Tell the user; ask before running any fix. Internal-only.",
+    "description": "What to do next to keep this brain healthy: open migrations, old versions, failed jobs, missing embeddings, setup faults. Each has a severity, the reason and the command that fixes it. Tell the user, and ask before you run a fix.",
     "inputSchema": {
       "type": "object",
       "properties": {},
@@ -3414,7 +3574,7 @@
   },
   {
     "name": "list_brain_skillpack",
-    "description": "Read the served deploy/skills catalog (also list_skills): slug, description, triggers, mutating flag, usable_tools/unavailable_tools for your grant. Retrieve with get_skill; listing does not install skills. Host CLI: memrain skillpack builds a tarball + SHA-256 manifest; skillpack lint checks actual tools/commands.",
+    "description": "List every skill with its triggers and the tools it uses. To find one for a task use list_skills.",
     "inputSchema": {
       "type": "object",
       "properties": {},
@@ -3427,7 +3587,7 @@
   },
   {
     "name": "list_concepts",
-    "description": "List synthesized concept pages (LLM-derived from the corpus by the synthesize-concepts cycle phase): concept_slug, title, tier (T1/T2/T3), atom_count, narrative. Ordered by atom_count DESC. Read-only; internal-only (derived over private notes).",
+    "description": "Themes found across the notes, the biggest first, each with a short text and how many notes support it.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -3447,7 +3607,7 @@
   },
   {
     "name": "list_takes",
-    "description": "List synthesized 'takes' (opinionated claims the propose-takes phase derived, optionally graded): take_key, claim_text, kind, weight, domain, status (queued/accepted/rejected). Advisory only — never mutates notes. Read-only; internal-only.",
+    "description": "Opinions found in the notes, with weight, domain and status (queued, accepted, rejected). They are proposals; the notes are not changed.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -3460,6 +3620,16 @@
             "graded"
           ],
           "description": "Filter by review status."
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "open",
+            "overdue",
+            "undated",
+            "resolved"
+          ],
+          "description": "Filter by deadline and result: open (deadline ahead), overdue (passed, no result yet), undated, resolved."
         },
         "kind": {
           "type": "string",
@@ -3503,7 +3673,7 @@
   },
   {
     "name": "set_take_status",
-    "description": "Set a synthesized take's review status: mark it 'accepted' or 'rejected' by take_key. Advisory only — never mutates notes, only the take's own review flag. Tenant-scoped: a take_key that isn't yours is a no-op. Internal-only.",
+    "description": "Mark a proposed take (an opinion found in the notes) accepted or rejected. The notes themselves do not change.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -3535,7 +3705,7 @@
   },
   {
     "name": "takes_add",
-    "description": "Append a canonical takes-fence row; retain other rows/history. Requires owned page, current version and permitted holder; records authenticated actor. dry_run previews; optional plan_hash pins it. Static public forbidden.",
+    "description": "Add an opinion with its weight and reasons to a page's takes table. Needs your own page and its current version. dry_run shows the result; pass its plan_hash to save exactly that.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -3618,7 +3788,7 @@
   },
   {
     "name": "takes_update",
-    "description": "Patch a canonical takes row at the required page version; retain unrelated bytes/rows and holder. Changed claims clear old resolution. dry_run previews; plan_hash pins it. Static public forbidden.",
+    "description": "Change an opinion in a page's takes table. A changed claim loses its old result. dry_run shows the result; pass its plan_hash to save exactly that.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -3698,13 +3868,101 @@
     },
     "annotations": {
       "readOnlyHint": false,
-      "destructiveHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "takes_supersede",
+    "description": "Replace an opinion with a new one when somebody changed their mind: the old row is struck and kept, the new one is added. To fix the wording use takes_update, to record a result takes_resolve. dry_run shows the result; pass its plan_hash to save exactly that.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "slug": {
+          "type": "string",
+          "description": "Owning live page slug."
+        },
+        "expected_version": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Required current page version."
+        },
+        "dry_run": {
+          "type": "boolean",
+          "description": "Preview the bounded row diff without writes or model calls."
+        },
+        "plan_hash": {
+          "type": "string",
+          "description": "Optional SHA-256 from the matching preview."
+        },
+        "reason": {
+          "type": "string",
+          "description": "Optional version reason, up to 500 Unicode code points."
+        },
+        "wait_for_index": {
+          "type": "boolean",
+          "description": "Wait for the search mirror after applying."
+        },
+        "row_num": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        },
+        "claim": {
+          "type": "string",
+          "description": "Single-line claim, up to 4000 Unicode code points."
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "fact",
+            "take",
+            "bet",
+            "hunch",
+            "prediction",
+            "judgment"
+          ]
+        },
+        "weight": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Default: the old weight minus 0.1."
+        },
+        "since": {
+          "type": "string",
+          "description": "Start date, YYYY-MM-DD."
+        },
+        "until": {
+          "type": "string",
+          "description": "End date, YYYY-MM-DD; requires since."
+        },
+        "source": {
+          "type": "string",
+          "description": "Single-line citation, up to 4000 Unicode code points."
+        },
+        "holder": {
+          "type": "string",
+          "description": "Default: who held the old one. world, brain, people/<slug> or companies/<slug>."
+        }
+      },
+      "required": [
+        "slug",
+        "expected_version",
+        "row_num",
+        "claim"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
       "openWorldHint": false
     }
   },
   {
     "name": "takes_resolve",
-    "description": "Resolve an active take atomically in its page/ledger. Requires current version and holder permission; actor/time are server-set. dry_run previews; plan_hash pins the request, but apply's timestamp may change after_hash. Static public forbidden.",
+    "description": "Record how an opinion turned out. Needs the page's current version. dry_run shows the result; pass its plan_hash to save it.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -3769,13 +4027,13 @@
     },
     "annotations": {
       "readOnlyHint": false,
-      "destructiveHint": true,
+      "destructiveHint": false,
       "openWorldHint": false
     }
   },
   {
     "name": "takes_search",
-    "description": "Fuzzy-search synthesized 'takes' by claim text (pg_trgm similarity + substring fallback), ranked best-match first: take_key, claim_text, kind, weight, domain, status. Read-only; internal-only.",
+    "description": "Find opinions (takes) by the words of the claim, best match first, with weight, domain and status.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -3802,7 +4060,7 @@
   },
   {
     "name": "get_calibration_profile",
-    "description": "The latest narrative calibration/bias profile (from the calibration-profile phase): grade tallies, accuracy, pattern statements, bias tags. Read-only; internal-only. Null when no profile has been generated yet.",
+    "description": "How well past opinions held up, in words: accuracy, patterns, biases. Null until it has been made.",
     "inputSchema": {
       "type": "object",
       "properties": {},
@@ -3815,7 +4073,7 @@
   },
   {
     "name": "takes_scorecard",
-    "description": "Read latest grades of synthesized takes: total/graded/resolved, verdict counts, accuracy=correct/(correct+incorrect), partial_rate, Brier score over correct/incorrect bets versus stated weight. Zero before opt-in grading. Filter domain/holder and generated since/until; source and holder grants apply. Internal-only, no LLM.",
+    "description": "How good past opinions were: right, wrong, accuracy and Brier score. Without a filter also by_holder and by_source, the twelve with most results each. `few` marks a score from fewer than 10 results: do not lean on it.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -3845,7 +4103,7 @@
   },
   {
     "name": "takes_calibration",
-    "description": "Reliability buckets for latest correct/incorrect take grades: observed hit-rate vs mean stated weight. bucket_size in (0,1], default .1. Empty before grading. Filter domain/holder within source/holder grants. Internal-only, read-only, no LLM.",
+    "description": "Whether stated confidence matched the results: hit rate against weight, in steps of bucket_size (default 0.1). Empty until opinions have results.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -3873,29 +4131,28 @@
   },
   {
     "name": "extract_facts",
-    "description": "Extract events, preferences, commitments and beliefs from text OR a source_ref page in your grant. Preview by default; persist:true needs write scope and stores rows in your source. entity_hints steer; session_id and visibility stamp stored facts. Input is sanitized and DATA-fenced. Paid, budget-guarded Bedrock; enabled:false unless MEMRAIN_FACTS_EXTRACTION=1. Internal-only.",
+    "description": "Pull events, preferences, promises and beliefs out of a text or a page with a paid model. Shows them only; persist:true saves them. To save a claim you already know use add_fact.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "text": {
           "type": "string",
-          "description": "Raw conversation/transcript text to extract from. Provide this OR `source_ref`."
+          "description": "Text, or give source_ref."
         },
         "source_ref": {
           "type": "string",
-          "description": "A page slug whose markdown_body is extracted (tenant-scoped). Provide this OR `text`."
+          "description": "Page slug."
         },
         "persist": {
           "type": "boolean",
-          "description": "Write the extracted facts to the ledger (default false = preview only). Requires a write grant."
+          "description": "Save what is found (default false)."
         },
         "entity_hints": {
           "type": "string",
-          "description": "Comma/space-separated canonical entity slugs to steer the extractor."
+          "description": "Slugs it is likely about, by comma."
         },
         "session_id": {
-          "type": "string",
-          "description": "Capture-session id stamped on persisted facts."
+          "type": "string"
         },
         "visibility": {
           "type": "string",
@@ -3903,7 +4160,7 @@
             "private",
             "world"
           ],
-          "description": "Default visibility for persisted facts (default private)."
+          "description": "Default private."
         }
       },
       "additionalProperties": false
@@ -3916,19 +4173,19 @@
   },
   {
     "name": "list_skills",
-    "description": "Find skills in this brain's local pack by task. With query, rank by slug, description and triggers (exact slug first), returning up to 5 by default. Without arguments, return the full byte-ordered catalog. Each entry includes triggers, tools split into usable_tools/unavailable_tools for your grant, mutating, requires and writes_to. Fetch a match with get_skill. Read-only; no LLM.",
+    "description": "Find a procedure kept in this memory for the task at hand. Read the match with get_skill.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "query": {
           "type": "string",
-          "description": "Task or skill name, at most 200 characters."
+          "description": "The task in a few words."
         },
         "limit": {
           "type": "integer",
           "minimum": 1,
           "maximum": 50,
-          "description": "Maximum skills; default 5 with query, otherwise all."
+          "description": "Default 5 with query, else all."
         }
       },
       "additionalProperties": false
@@ -3940,13 +4197,13 @@
   },
   {
     "name": "get_skill",
-    "description": "Fetch one brain-resident skill's full markdown body by slug (as returned by list_skills). Returns {slug, description, body, frontmatter, usable_tools, unavailable_tools, needs_pack when a usable tool is in an unloaded pack}, or an error when the slug is unknown. Read-only; no LLM.",
+    "description": "Read one skill: its steps and the tools you may use.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "name": {
           "type": "string",
-          "description": "Skill slug exactly as returned by list_skills."
+          "description": "Slug from list_skills."
         }
       },
       "required": [
@@ -3961,24 +4218,24 @@
   },
   {
     "name": "get_recent_transcripts",
-    "description": "Recently-ingested conversation transcript pages (types: meeting, email, journal, note), newest-first, within a day window. Returns each page's slug/type/title/updated_at plus a summary or the body (see summary). Tenant-scoped. Surfaces page bodies — hidden from public ingress. Read-only; no LLM.",
+    "description": "Latest meetings, mails, journal entries and notes, newest first. Use it to catch up on recent days.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "days": {
           "type": "integer",
           "minimum": 0,
-          "description": "Only pages updated within the last N days. Default 30."
+          "description": "Default 30."
         },
         "summary": {
           "type": "boolean",
-          "description": "true (default) returns a ~300-char summary; false returns the body capped at 100 KB."
+          "description": "true (default): about 300 characters each; false: the text."
         },
         "limit": {
           "type": "integer",
           "minimum": 1,
           "maximum": 200,
-          "description": "Max rows (default 50)."
+          "description": "Default 50."
         }
       },
       "additionalProperties": false
@@ -3990,63 +4247,62 @@
   },
   {
     "name": "think",
-    "description": "Multi-hop cited synthesis from pages, takes, graph and trajectories, with conflicts/gaps. Paid, budget-guarded Sonnet; off unless MEMRAIN_THINK=1 (ran:false). save writes synthesis/<slug> + evidence; take queues its anchor-pinned headline; both operator-only, else ignored. rounds 1..3 feeds gaps into scoped retrieval. synthesis_status: ok/empty_answer/not_json/output_truncated/no_llm/search_failed/model_unusable/llm_error. A failed composition keeps synthesis:null and adds a cited extractive fallback (no model call, never saved).",
+    "description": "A reasoned answer with citations across many pages, made by a paid model. Use it for a hard question search cannot settle. ran:false: it is turned off here; use search.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "question": {
-          "type": "string",
-          "description": "The question to think about."
+          "type": "string"
         },
         "anchor": {
           "type": "string",
-          "description": "Pull the entity subgraph + trajectory around this slug (required for take:true)."
+          "description": "Start from this page."
         },
         "rounds": {
           "type": "integer",
           "minimum": 1,
           "maximum": 3,
-          "description": "Gather/synthesize rounds; each extra round is a fresh paid call under the run budget. Default 1."
+          "description": "Default 1; each more is another paid call."
         },
         "save": {
           "type": "boolean",
-          "description": "Persist the synthesis as a page + evidence rows. Operator-only; ignored otherwise."
+          "description": "Owner only: keep the answer as a page."
         },
         "take": {
           "type": "boolean",
-          "description": "Queue the answer's headline claim as a synth_take on `anchor`. Operator-only; ignored otherwise."
+          "description": "Owner only: keep the main claim; needs anchor."
         },
         "model": {
           "type": "string",
-          "description": "Model id override for the synthesis call."
+          "description": "Another model id."
         },
         "since": {
           "type": "string",
-          "description": "Only gather pages whose content date is >= this ISO date."
+          "description": "ISO date."
         },
         "until": {
           "type": "string",
-          "description": "Only gather pages whose content date is <= this ISO date."
+          "description": "ISO date."
         },
         "with_calibration": {
           "type": "boolean",
-          "description": "Inject the calibration anti-bias block (opt-in)."
+          "description": "Add how past opinions turned out."
         },
         "k": {
           "type": "integer",
           "minimum": 1,
           "maximum": 50,
-          "description": "Page hits to gather (default 12)."
+          "description": "Pages to read (default 12)."
         },
         "max_takes": {
           "type": "integer",
           "minimum": 1,
           "maximum": 100,
-          "description": "Take rows to gather (default 20)."
+          "description": "Opinions to read (default 20)."
         },
         "reference_date": {
           "type": "string",
-          "description": "The day to treat as today when reading relative dates in the question (YYYY-MM-DD, not in the future). Default: today in the brain's time zone."
+          "description": "The day to treat as today (YYYY-MM-DD)."
         }
       },
       "required": [
@@ -4062,7 +4318,7 @@
   },
   {
     "name": "put_raw_data",
-    "description": "Upsert a page payload keyed by (slug,source), REPLACING the prior payload, not keeping history; max 1 MB. source is a data-provider/importer label, not tenant ownership. Requires a live page (else not_found) in the caller’s write source. Write; public forbidden.",
+    "description": "Keep the raw data an importer got for a page (at most 1 MB). It replaces what this source label saved before; no history. The page must exist.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -4095,7 +4351,7 @@
   },
   {
     "name": "get_raw_data",
-    "description": "Read a page's raw_data sidecar rows, newest first. limit default 50. Tenant-scoped via the owning page. Read-only; no LLM.",
+    "description": "Read the raw data importers saved for a page, newest first (default 50).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -4159,7 +4415,7 @@
   },
   {
     "name": "get_ingest_log",
-    "description": "Recent ingestion-log entries, newest first, scoped to the caller's read set. limit default 20. Read-only; no LLM.",
+    "description": "What was brought in lately, newest first (default 20).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -4182,7 +4438,7 @@
   },
   {
     "name": "retry_job",
-    "description": "Re-queue a failed or cancelled job for another attempt (status -> pending, next_attempt_at = now). Returns the refreshed row, or found:false when the id is unknown or the job is not in a retryable state. Operator-only. WRITE — refused on public ingress.",
+    "description": "Owner only: put a failed or cancelled job back in the queue. found:false: unknown id, or nothing to retry.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -4225,7 +4481,7 @@
   },
   {
     "name": "sources_list",
-    "description": "List registered sources (id, kind, path_prefix, policies, boost weight). A scoped caller sees ONLY the sources its grant covers; the operator sees all. Read-only; no LLM.",
+    "description": "List the sources you may read (mail accounts, folders, apps) with their ids.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -4243,7 +4499,7 @@
   },
   {
     "name": "sources_status",
-    "description": "Per-source diagnostic: the source row plus its live health (document/chunk counts, embed coverage, staleness lag, failed jobs). A scoped caller may only query a source inside its grant. Read-only; no LLM.",
+    "description": "State of one source: how much is indexed, how far it is behind, failed jobs.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -4264,7 +4520,7 @@
   },
   {
     "name": "get_status_snapshot",
-    "description": "One-shot operational snapshot for thin-client status: version, corpus stats, brain health (embed coverage, staleness, job queue), query-cache state, and the active job worker lock. Operator-only (exposes whole-brain operational state); read-only; no Bedrock.",
+    "description": "Owner only: one look at the whole brain: version, counts, health, job queue and the running job.",
     "inputSchema": {
       "type": "object",
       "properties": {},
@@ -4277,7 +4533,7 @@
   },
   {
     "name": "run_doctor",
-    "description": "Run the thin-client brain health checks and return a structured report: config-free engine checks only (stats, embed coverage/staleness, tenancy/federation health, OAuth client hygiene, source routing, job worker liveness). Operator-only; read-only; never mutates; no LLM.",
+    "description": "Owner only: run the health checks and return a report: index, sources, connected apps, jobs. Changes nothing.",
     "inputSchema": {
       "type": "object",
       "properties": {},
@@ -4290,7 +4546,7 @@
   },
   {
     "name": "chronicle_day",
-    "description": "Life-chronicle timeline for one UTC calendar day (or the ISO week containing it, with `week:true`). Returns the projected events — each a summary/detail joined to its depth page and, for an event projection, the event kind. `narrative:true` also returns a day-by-day prose rendering. Tenant-scoped. Read-only; no LLM.",
+    "description": "What happened on one day, or in its week with week:true. narrative:true adds it as prose. Days are in UTC.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -4329,7 +4585,7 @@
   },
   {
     "name": "chronicle_since",
-    "description": "Life-chronicle events on or after a date, oldest-first. Returns the projected timeline rows. Tenant-scoped. Read-only; no LLM.",
+    "description": "What happened since a date, oldest first.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -4360,7 +4616,7 @@
   },
   {
     "name": "chronicle_on_this_day",
-    "description": "Life-chronicle 'on this day': events from the same month+day in prior years, most-recent-first. `date` defaults to today (UTC). Tenant-scoped. Read-only; no LLM.",
+    "description": "What happened on this day in earlier years, latest year first. date defaults to today (UTC).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -4384,7 +4640,7 @@
   },
   {
     "name": "chronicle_last_seen",
-    "description": "When an entity last appeared in the life chronicle — the most recent timeline day its own page or an event's `who` array references it, plus days_ago. Tenant-scoped. Read-only; no LLM.",
+    "description": "When a person, company or project last came up in the events, and how many days ago.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -4405,27 +4661,27 @@
   },
   {
     "name": "ontology_get",
-    "description": "An entity's live per-dimension ontology: the current value on each axis (role, employer, location, …), confidence, provenance, bi-temporal validity. `asof` time-travels; `min_confidence` floors rows; `include_quarantined` adds unconfirmed dimensions. Non-operators see world rows only, never diary values. Tenant-scoped, read-only, no LLM.",
+    "description": "What is true of one person or company: role, employer, location and other traits, each with its source and dates. asof asks about an earlier day. learned_from_notes is what was read out of notes and nobody confirmed.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "entity": {
           "type": "string",
-          "description": "Entity slug (e.g. people/alice)."
+          "description": "Page of the person or company, e.g. people/alice, or its name."
         },
         "asof": {
           "type": "string",
-          "description": "Resolve the ontology as of this YYYY-MM-DD (valid-time travel)."
+          "description": "What was true on this day, YYYY-MM-DD."
         },
         "min_confidence": {
           "type": "number",
           "minimum": 0,
           "maximum": 1,
-          "description": "Drop rows below this confidence."
+          "description": "Leave out values less certain than this."
         },
         "include_quarantined": {
           "type": "boolean",
-          "description": "Include quarantined (novel/unconfirmed) dimensions."
+          "description": "Add values that wait for confirmation."
         }
       },
       "required": [
@@ -4440,25 +4696,25 @@
   },
   {
     "name": "ontology_propose",
-    "description": "Record a dimensional observation about an entity (entity has dimension=value, e.g. role=advisor). Sourced, confidence-weighted, and bi-temporal: a novel dimension lands quarantined, a same-value re-observation corroborates, a different value supersedes forward (or closes a backdated interval). WRITE — refused on public ingress.",
+    "description": "Save what is true of a person or company, e.g. role = advisor. A newer value ends the older ones. An older-dated value that says otherwise waits for the user to choose, so give valid_to for what is over: worked there 2020 to 2024.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "entity": {
           "type": "string",
-          "description": "Entity slug the claim is about (e.g. people/alice)."
+          "description": "Page of the person or company, e.g. people/alice, or its name."
         },
         "dimension": {
           "type": "string",
-          "description": "Axis name (e.g. role, employer, location)."
+          "description": "The trait, e.g. role, employer, location."
         },
         "value": {
           "type": "string",
-          "description": "The value on that axis."
+          "description": "What it is, e.g. advisor."
         },
         "source": {
           "type": "string",
-          "description": "Provenance page slug (source_slug); omit for a manual claim."
+          "description": "Page it was read on. Omit when the user said it."
         },
         "confidence": {
           "type": "number",
@@ -4468,7 +4724,15 @@
         },
         "valid_from": {
           "type": "string",
-          "description": "Start of validity, YYYY-MM-DD. Default today; null = -infinity."
+          "description": "True since, YYYY-MM-DD. Default today."
+        },
+        "valid_to": {
+          "type": "string",
+          "description": "No longer true from, YYYY-MM-DD. Alone it ends the value that stands now."
+        },
+        "confirmed": {
+          "type": "boolean",
+          "description": "The user said this value is the right one: the others that stand now end."
         },
         "visibility": {
           "type": "string",
@@ -4476,7 +4740,7 @@
             "private",
             "world"
           ],
-          "description": "Row visibility (default private)."
+          "description": "Who may read it. Default private."
         }
       },
       "required": [
@@ -4494,7 +4758,7 @@
   },
   {
     "name": "ontology_dimensions",
-    "description": "Which dimension axes exist across the (scoped) corpus and how heavily each is used — [{dimension, entities, observations}], busiest first. Tenant-scoped. Read-only; no LLM.",
+    "description": "Which traits are kept (role, employer, location, …) and how often each is used.",
     "inputSchema": {
       "type": "object",
       "properties": {},
@@ -4507,7 +4771,7 @@
   },
   {
     "name": "ontology_conflicts",
-    "description": "Entities whose currently-open observations on one dimension disagree — at least two distinct values from at least two distinct sources. For non-operator callers, diary-sourced values are stripped and a conflict that no longer disagrees after that stripping is dropped. Tenant-scoped. Read-only; no LLM.",
+    "description": "People and companies for whom two sources give different values of one trait.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -4515,7 +4779,7 @@
           "type": "number",
           "minimum": 0,
           "maximum": 1,
-          "description": "Floor the observations considered."
+          "description": "Leave out values less certain than this."
         }
       },
       "additionalProperties": false
@@ -4526,8 +4790,132 @@
     }
   },
   {
+    "name": "page_kinds",
+    "description": "The kinds a page can have (person, meeting, contract, …), how many pages each has, and words on pages that are no kind. For the owner also folders worth a kind of their own.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "page_kind_explain",
+    "description": "One kind of page: its other words, what follows from it, how many pages it has and the newest ones.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "description": "Its name or another of its words, e.g. contract."
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "page_kinds_change",
+    "description": "Brain owner only: add, change or remove kinds of pages. Without plan_hash it shows what would change and which pages would move. Show that to the user; after their yes send the same changes with plan_hash. All of it is done or nothing. No text changes and nothing is paid.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "changes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "op": {
+                "type": "string",
+                "enum": [
+                  "add",
+                  "change",
+                  "remove"
+                ]
+              },
+              "name": {
+                "type": "string",
+                "description": "Its short name, e.g. contract. Omit with add: made from one."
+              },
+              "one": {
+                "type": "string",
+                "description": "What one is called, e.g. Contract."
+              },
+              "many": {
+                "type": "string",
+                "description": "What several are called."
+              },
+              "nature": {
+                "type": "string",
+                "enum": [
+                  "person",
+                  "company",
+                  "thing",
+                  "page"
+                ],
+                "description": "thing: has a name people mention, e.g. a project. Default page."
+              },
+              "expert": {
+                "type": "boolean",
+                "description": "Can answer who knows about a topic. Default: for person and company."
+              },
+              "folders": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "New pages in them get this kind."
+              },
+              "aliases": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Other words for it."
+              },
+              "move_pages": {
+                "type": "boolean",
+                "description": "Also give it to the plain notes in its folders."
+              },
+              "move_words": {
+                "type": "boolean",
+                "description": "Also give it to the pages saved with its other words."
+              }
+            },
+            "required": [
+              "op"
+            ]
+          },
+          "description": "At most 20."
+        },
+        "plan_hash": {
+          "type": "string",
+          "description": "From the preview the user said yes to."
+        }
+      },
+      "required": [
+        "changes"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "volunteer_chronicle",
-    "description": "Push-based chronicle context: the recent timeline plus the validity-resolved ontology for the named entities, composed with zero LLM. Non-operator callers get a redacted view (diary-sourced + private-visibility ontology stripped). Tenant-scoped. Read-only; no LLM.",
+    "description": "Recent events and current traits of the people and projects you name. Use it before a meeting or a call.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -4551,7 +4939,7 @@
   },
   {
     "name": "chronicle_backfill",
-    "description": "Enqueue one paid chronicle-extract job per eligible scoped conversation page, excluding diary/events. Returns pages_enqueued and per-page MEMRAIN_CHRONICLE_WRITE_BUDGET_USD for worst-case spend. dry_run:true counts only. Operator-only write; public forbidden.",
+    "description": "Owner only: queue one PAID model job per older conversation page to find its events. Run dry_run:true first and tell the user the number of pages and the most it can cost.",
     "inputSchema": {
       "type": "object",
       "properties": {

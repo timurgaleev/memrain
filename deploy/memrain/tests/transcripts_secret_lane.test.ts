@@ -112,7 +112,7 @@ describe("transcript push", () => {
     const user = JSON.stringify({ type: "user", sessionId: "push-cookie", uuid: "u1", message: { role: "user", content: `Cookie: sid=${SID}` } });
     const reply = JSON.stringify({ type: "assistant", sessionId: "push-cookie", uuid: "a1", message: { id: "m1", role: "assistant", content: [{ type: "text", text: "ok" }] } });
     const { auth } = await mintIngestPat(storage.engine(), { name: "laptop-1" });
-    const deps = { storage, authInfo: auth, allowRequest: () => true, clientIp: "1.2.3.4" };
+    const deps = { storage, authInfo: auth, allowRequest: () => true };
     const res = await handleIngestRoute(new Request("http://test/ingest", { method: "POST", headers: { "content-type": CT }, body: `${user}\n${reply}\n` }), deps);
     expect(res.status).toBe(202);
     const jobId = String(((await res.json()) as Record<string, unknown>).job_id);

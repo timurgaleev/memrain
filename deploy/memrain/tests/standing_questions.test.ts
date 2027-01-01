@@ -1,9 +1,9 @@
 /**
- * The owner's standing questions and pinned answers in deep synthesis.
+ * Saved questions and pinned answers beside deep synthesis.
  *
- * Value: protects=the owner's own standing questions are asked first, inside the same deep-synth budget, and an
- * answer the owner pinned is neither asked again (no spend) nor overwritten, also when pinned mid-run;
- * fails_when=only concept titles are asked, a pinned question is paid for, or its page is rewritten.
+ * Value: protects=the summaries of topics answer no saved question and give no place to one, and an answer the
+ * owner pinned is neither asked again (no spend) nor overwritten, also when pinned mid-run;
+ * fails_when=a saved question is paid for from the topics' limit, crowds topics out, or a pinned page is rewritten.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -57,7 +57,7 @@ afterEach(async () => {
 describe("standing questions", () => {
   it("adds, lists, removes, and refuses an empty question", async () => {
     const q = await addStandingQuestion(engine, "  Who owns   billing? ");
-    expect(q).toEqual({ slug: "synthesis/who-owns-billing", question: "Who owns billing?", pinned: false, answered: false });
+    expect(q).toEqual({ slug: "synthesis/who-owns-billing", question: "Who owns billing?", pinned: false, answered: false, removed: false, answered_at: null, quiet: false });
     expect((await listStandingQuestions(engine)).map((x) => x.slug)).toEqual(["synthesis/who-owns-billing"]);
     await expect(addStandingQuestion(engine, "???")).rejects.toBeInstanceOf(StandingQuestionError);
     expect(await removeStandingQuestion(engine, "Who owns billing?")).toBe(true);
@@ -77,14 +77,15 @@ describe("standing questions", () => {
     } finally {
       console.log = log;
     }
-    expect(JSON.parse(out[2]!).questions).toEqual([{ slug: "synthesis/who-owns-billing", question: "Who owns billing?", pinned: true, answered: false }]);
+    expect(JSON.parse(out[2]!).questions).toEqual([{ slug: "synthesis/who-owns-billing", question: "Who owns billing?", pinned: true, answered: false, removed: false, answered_at: null, quiet: false }]);
   });
 
-  it("asks the owner's questions before concept titles", async () => {
-    await addStandingQuestion(engine, "Who owns billing?");
-    const r = await runDeepSynthPhase(storage, { sonnetFn: sonnet, pagesFn, maxQuestions: 5, persistSourceId: "default" });
-    expect(r.syntheses.map((s) => s.question)).toEqual(["Who owns billing?", "Hiring"]);
-    expect(r.saved).toEqual(["synthesis/who-owns-billing", "synthesis/hiring"]);
+  it("leaves every saved question to the step that answers them, a topic of the same name too, and keeps the topics' places", async () => {
+    await engine.query(`INSERT INTO synth_concepts (concept_slug, title, tier, atom_count, narrative, model_id) VALUES ('office', 'Office', 'theme', 12, 'n', 'm')`);
+    for (const q of ["Office", "Who owns billing?", "Q two", "Q three"]) await addStandingQuestion(engine, q);
+    const r = await runDeepSynthPhase(storage, { sonnetFn: sonnet, pagesFn, maxQuestions: 1, persistSourceId: "default" });
+    expect(asked).toEqual(["Hiring"]);
+    expect(r.saved).toEqual(["synthesis/hiring"]);
   });
 
   it("never asks or rewrites a pinned answer, derived questions included", async () => {
@@ -96,6 +97,8 @@ describe("standing questions", () => {
     expect((await getPage(storage, "synthesis/hiring"))?.markdown_body).toBe("The owner's kept answer.");
     expect((await pinStandingAnswer(engine, "Hiring", false))?.pinned).toBe(false);
     expect(await pinStandingAnswer(engine, "Never listed", false)).toBeNull();
+    // Off the list, it is a topic like the others.
+    await removeStandingQuestion(engine, "Hiring");
     const again = await runDeepSynthPhase(storage, { sonnetFn: sonnet, pagesFn, maxQuestions: 5, persistSourceId: "default" });
     expect(again.saved).toEqual(["synthesis/hiring"]);
   });

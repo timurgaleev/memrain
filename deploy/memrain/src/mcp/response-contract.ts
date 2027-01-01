@@ -18,7 +18,7 @@
  * cannot ignore — a removed or renamed key, not an added optional one.
  *
  * SCOPE, stated plainly because a version that implies more than it covers is
- * worse than none: this pins the REGISTERED shapes below, not all 91 tools. A
+ * worse than none: this pins the REGISTERED shapes below, not every tool. A
  * breaking change to an unregistered tool will not force a bump, so a client
  * reading the version is entitled to rely on these tools and nothing else.
  * Registering a tool is what brings it under the version — and the conformance

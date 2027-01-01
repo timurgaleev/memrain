@@ -12,6 +12,7 @@ brain to 0.27.0? Read [0.26.x → 0.27.0](#026x--0270).
 Moving from 0.44.x to 0.45.0? Read [0.44.x → 0.45.0](#044x--0450).
 Moving from 0.48.x to 0.49.0? Read [0.48.x → 0.49.0](#048x--0490).
 Moving from 0.51 to 0.52? Read [From 0.51 to 0.52](#from-051-to-052).
+Moving from 0.60 to 0.61? Read [From 0.60 to 0.61](#from-060-to-061).
 
 Memrain was called memex before 0.1.0. This guide takes an install of a
 pre-rename release (tags `memex-v1.x`) to Memrain 0.1.x without losing data.
@@ -1224,3 +1225,37 @@ Undoing 280 also deletes the stored copies of VoiceNotes links. The links keep w
 Then stop the server and run all the `--down` steps one after the other, from the highest number to the lowest.
 `apply-migrations` refuses while one of the separate switches is set; the down file run with `psql` does not see the
 environment. Set `MEMRAIN_LOOPS_EXTRACT` back once the older release runs.
+
+## From 0.60 to 0.61
+
+**Overnight steps.** Each overnight step now has a switch of its own and no longer needs
+`MEMRAIN_DREAM_SYNTHESIS`. No paid step starts because of the update: where that setting was
+off, the first start saves the main switch of Overnight insights as off, and also the switches
+of Pages about people and Contradictions to check if they were on. Your choice for each step
+is kept. Summaries of the main topics did run without that setting and stop there too. To
+start the steps you want, switch Overnight insights on under Features. A start with
+`MEMRAIN_NO_DB_CONFIG=1` runs none of them, unless the server environment sets
+`MEMRAIN_DREAM_SYNTHESIS=1` or `MEMRAIN_OVERNIGHT=1`.
+
+**Saved questions.** They are answered only while Answers to saved questions is on. Summaries
+of the main topics no longer answers them. Questions you saved earlier that no step answered
+so far are not asked because of the update: choose Answer again at a question, or save it
+again, to have it answered.
+
+**Going back.** Undoing migration 294 deletes your Keep and Undo decisions on pages and promises
+found overnight. Two statements you called both right are shown again. Make a backup first.
+
+Undoing 290 turns rules that allowed an app to spend or cancel, but asked you each time, into
+"ask". The undo files of 288 and 291 stop, and say what to do, while you added kinds of pages,
+or while a refund an app reported is not confirmed.
+
+**Sign-in.** This update signs every admin out of the panel once. Later restarts do not.
+
+**Apps and scripts.** `/admin/api/calibration/profile` is gone: use
+`/admin/api/predictions/summary`. `log_action` refuses `request_id` together with `action_id`.
+Apps limited to the holder `world` see fewer new opinions, because a found opinion now names who
+holds it. An app of yours with the `admin` scope can read the server's health from now on: take
+"Change settings and read server health" away under its permissions if you do not want that.
+
+**Behind a proxy.** With `MEMRAIN_HTTP_TRUST_PROXY=1` the call log believes the proxy's header only
+from the same machine or container network. Calls through a proxy elsewhere show "Not certain".

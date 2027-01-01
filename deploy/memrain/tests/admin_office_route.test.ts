@@ -173,6 +173,16 @@ describe("GET /admin/api/office", () => {
     for (const leak of ["token_hash", "TOKEN-OLD", "TOKEN-NEW"]) expect(text).not.toContain(leak);
   });
 
+  // Value: protects=an app that works all day on one sign-in keeps its figure; fails_when=only the newest token dates an app.
+  it("dates an app by its last call when that is newer than its sign-in", async () => {
+    const e = storage.engine();
+    await e.query(`INSERT INTO oauth_clients (client_id, client_name) VALUES ('cid-long', 'Long sign-in')`);
+    await e.query(`INSERT INTO oauth_tokens (token_hash, token_type, client_id, created_at) VALUES ('t-long', 'access', 'cid-long', NOW() - INTERVAL '3 days')`);
+    await e.query(`INSERT INTO mcp_request_log (token_name, agent_name, operation, status, created_at) VALUES ('cid-long', 'cid-long', 'search', 'success', NOW() - INTERVAL '1 hour')`);
+    const seen = (await snapshot()).clients.find((c) => c.id === "cid-long")!.last_seen!;
+    expect(Math.abs(Date.now() - 3_600_000 - Date.parse(seen))).toBeLessThan(60_000);
+  });
+
   it("lists each client id once, OAuth and the shared key winning over a same-named PAT", async () => {
     const e = storage.engine();
     await e.query(`INSERT INTO oauth_clients (client_id, client_name) VALUES ('shared-name', 'Real client')`);

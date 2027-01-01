@@ -3,7 +3,7 @@ import { validateSlug } from "./pages.ts";
 import { pageSourcePath, pageTruthSourcePath } from "./page-index.ts";
 import { withdrawLockKey } from "./fact-withdrawals.ts";
 import { deadlockSafeTransaction } from "./retry.ts";
-import { bumpClock, bumpDocumentClock } from "./generation.ts";
+import { bumpDocumentClock } from "./generation.ts";
 import { erasureHash, erasureSchema, erasureForeignKeys, readErasureCensus, sqlName, type ErasureCensus, type ErasureRow } from "./forgotten-erasure-census.ts";
 
 export interface ErasureTargets { source: string; factIds?: number[]; deletedPages?: string[] }
@@ -178,7 +178,6 @@ export async function applyForgottenErasure(engine: Engine, targets: ErasureTarg
       if (removed.rows.length !== selected.length) throw new Error("Erasure closure changed during deletion");
     }
     checkTime();
-    await bumpClock(tx);
     if ((current.closure.get("documents") ?? []).length) await bumpDocumentClock(tx);
     return { ...current.plan, applied: true, deleted_rows: current.plan.deletions.reduce((sum, item) => sum + item.count, 0) };
   });

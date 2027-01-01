@@ -42,7 +42,7 @@ describe("read floor classification", () => {
     expect(dispatchRefusal("page_put", auth("owner"))).toBeNull();
     expect(dispatchRefusal("think", auth("owner"))?.kind).toBe("trust_floor");
     // Writes whose reply quotes stored rows: a dry run's before, an edit diff, a duplicate event.
-    for (const name of ["takes_add", "takes_update", "takes_resolve", "page_edit", "add_timeline_event"])
+    for (const name of ["takes_add", "takes_update", "takes_supersede", "takes_resolve", "page_edit", "add_timeline_event"])
       expect([name, dispatchRefusal(name, auth("owner"))?.kind]).toEqual([name, "trust_floor"]);
     const listed = visibleToolDefs({ isPublic: false, authInfo: auth("owner") }, () => false).map(t => t.name);
     expect(listed).toContain("search");

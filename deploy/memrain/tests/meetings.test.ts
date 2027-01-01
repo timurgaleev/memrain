@@ -17,7 +17,7 @@ import { storageEngines } from "./helpers/storage-engines.ts";
 import type { Engine } from "../src/core/engine/interface.ts";
 import { registerSource } from "../src/core/sources.ts";
 import { setSourceOwnerOnly } from "../src/core/owner-only.ts";
-import { groupNumbers } from "../admin/src/lib/page-types.ts";
+import { groupNumbers, learnNames, pageName, typeName, typeNames } from "../admin/src/lib/page-types.ts";
 import { countPagesByType, deletePage, listPages, listPagesPage, putPage, restorePage, type PageRow } from "../src/core/pages.ts";
 import { hybridSearch } from "../src/core/search/hybrid.ts";
 import { mirrorPage } from "../src/core/page-index.ts";
@@ -431,4 +431,13 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect([await found("alice", "meeting"), await found("alice", "other")]).toEqual([true, false]);
     expect([await found("bob", "meeting"), await found("bob", "other")]).toEqual([false, true]);
   }));
+});
+
+describe("what the owner calls a kind of page", () => {
+  it("takes the place of the usual name everywhere a page is named, until the next numbers", () => {
+    learnNames({ contract: ["Deal", "Deals"], meeting: ["Visit", "Visits"] });
+    expect([typeName("contract"), typeNames("contract"), typeName("person"), pageName({ type: "note", slug: "voicenotes/x" })]).toEqual(["Deal", "Deals", "Person", "Visit"]);
+    learnNames(undefined);
+    expect([typeNames("contract"), pageName({ type: "meeting", slug: "x" })]).toEqual(["Contracts", "Meeting"]);
+  });
 });

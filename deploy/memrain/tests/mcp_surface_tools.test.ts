@@ -122,6 +122,21 @@ describe("takes_scorecard dispatch", () => {
     expect(p.scorecard.total_takes).toBe(1); // only tenant A's take
     expect(p.scorecard.correct).toBe(1);
   });
+
+  it("says who was right how often, by person and source, and marks what rests on too few results", async () => {
+    const row = { known: 2, right: 2, wrong: 0, partly: 0, accuracy: 1, few: true };
+    const all = payload(await call("takes_scorecard", {}));
+    expect(all.scorecard.few).toBe(true);
+    expect(all.by_holder).toEqual([{ name: "world", ...row }]);
+    expect(all.by_source.map((r: { name: string }) => r.name).sort()).toEqual([A, B].sort());
+    const mine = payload(await call("takes_scorecard", {}, auth(A)));
+    expect(mine.by_holder).toEqual([{ name: "world", ...row, known: 1, right: 1 }]);
+    expect(mine.by_source.map((r: { name: string }) => r.name)).toEqual([A]);
+    const closed = payload(await call("takes_scorecard", {}, { ...auth(A), takesHolders: ["people/someone"] }));
+    expect([closed.by_holder, closed.by_source]).toEqual([[], []]);
+    // One person asked for: the card itself is the answer.
+    expect(payload(await call("takes_scorecard", { holder: "world" })).by_holder).toBeUndefined();
+  });
 });
 
 describe("takes_calibration dispatch", () => {

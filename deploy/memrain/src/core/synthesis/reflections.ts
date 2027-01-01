@@ -36,7 +36,7 @@ import { sanitizeForPrompt } from "../llm/sanitize.ts";
 import { BudgetTracker, BudgetExhausted } from "../budget.ts";
 import { nightSources, slugInSource } from "./over-sources.ts";
 import { callWithTruncationRetry } from "../llm/truncation.ts";
-import { filterWorthwhile, worthGateEnabled } from "./worth-gate.ts";
+import { filterWorthwhile, sortsBeforeTakeaways } from "./worth-gate.ts";
 import { quarantineFilterFragment } from "../quarantine.ts";
 import { modelReadablePageSql } from "../model-read-opt-out.ts";
 import { PAGE_MIRROR_PATH_SQL } from "../page-index.ts";
@@ -69,7 +69,7 @@ export interface ReflectionsPhaseOptions {
   budget?: BudgetTracker;
   /**
    * Pre-screen transcripts with the cached Haiku worth gate before they join
-   * the paid Sonnet prompt. Default from MEMRAIN_WORTH_GATE (OFF); fail-open.
+   * the paid Sonnet prompt. On unless MEMRAIN_WORTH_GATE is 0; fail-open.
    */
   worthGate?: boolean;
   /** Haiku seam for the worth gate (tests). */
@@ -96,6 +96,9 @@ interface ReflectionDraft {
   body: string;
   evidence: string[];
 }
+
+/** How much of each transcript the prompt carries. */
+const TRANSCRIPT_CHARS = 1200;
 
 const SLUG_SEG = /^[a-z0-9][a-z0-9-]*$/;
 
@@ -209,7 +212,7 @@ async function gatherTranscripts(
 function buildPrompt(transcripts: TranscriptRef[]): string {
   const today = new Date().toISOString().slice(0, 10);
   const corpus = transcripts
-    .map((t, i) => `### ${i + 1}. [[${t.slug}]]\n${sanitizeForPrompt(t.body, 1200).text}`)
+    .map((t, i) => `### ${i + 1}. [[${t.slug}]]\n${sanitizeForPrompt(t.body, TRANSCRIPT_CHARS).text}`)
     .join("\n\n---\n\n");
   return `You distil a person's recent transcripts into durable REFLECTIONS.
 
@@ -307,23 +310,31 @@ export async function reflectionsPhase(
     return { ...base, reason: "no un-reflected transcripts in scope" };
   }
 
-  // Worth gate (opt-in): drop low-signal transcripts BEFORE they join the paid
-  // Sonnet prompt. Fail-open — gate errors keep the transcript.
-  if (opts.worthGate ?? worthGateEnabled()) {
+  const budget = opts.budget ?? new BudgetTracker(defaultBudget(), "reflections");
+  // Worth gate: drop low-signal transcripts BEFORE they join the paid Sonnet
+  // prompt. It reads what that prompt would, and pays from the same limit.
+  // Fail-open — gate errors keep the transcript.
+  // An injected Sonnet with no injected judge is a hermetic run.
+  if (opts.worthGate ?? (sortsBeforeTakeaways() && (!opts.sonnetFn || opts.worthLlmFn !== undefined))) {
     const gate = await filterWorthwhile(
       engine,
-      transcripts.map((t) => ({ ref: t.slug, content: t.body })),
-      opts.worthLlmFn ? { llmFn: opts.worthLlmFn } : {},
+      transcripts.map((t) => ({ ref: t.slug, content: t.body.slice(0, TRANSCRIPT_CHARS) })),
+      { budget, ...(opts.worthLlmFn ? { llmFn: opts.worthLlmFn } : {}) },
     );
     base.worthSkipped = gate.skipped;
     base.errors.push(...gate.errors);
+    base.spentUsd = budget.totalSpent();
+    // Settled like a transcript the model found nothing in, or it would hold its place in every next run.
+    await phaseFenceCheck();
+    for (const t of transcripts) {
+      if (!gate.kept.has(t.slug)) await recordSynthSkip(engine, { docId: t.docId, phase: "reflections", contentHash: t.contentHash, model });
+    }
     transcripts = transcripts.filter((t) => gate.kept.has(t.slug));
     if (transcripts.length === 0) {
       return { ...base, reason: "all transcripts screened out by the worth gate" };
     }
   }
 
-  const budget = opts.budget ?? new BudgetTracker(defaultBudget(), "reflections");
   const sonnetFn = resolveSonnetFn(opts.sonnetFn, { modelId: model });
   const maxTokens = REFLECTIONS_MAX_TOKENS;
 

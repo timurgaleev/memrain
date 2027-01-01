@@ -81,10 +81,10 @@ as `application/pdf`) read:
 |---|---|
 | PDF | the text layer, headed `## Page <n>` per page; scanned pages without a text layer are not read (no OCR) |
 | Word (`.docx`, `.doc`), OpenDocument text (`.odt`), RTF | body paragraphs, table rows as tab-separated cells; no headers, footers, comments or deleted tracked changes, and no field codes in a `.doc` (their results are kept) |
-| Excel (`.xlsx`, `.xls`), OpenDocument sheets (`.ods`) | each sheet headed `## Sheet: <name>`, one tab-separated line per row; cell values, not formulas |
-| PowerPoint (`.pptx`, `.ppt`), OpenDocument slides (`.odp`) | each slide headed `## Slide <n>`; no speaker notes |
+| Excel (`.xlsx`, `.xls`), OpenDocument sheets (`.ods`) | each sheet headed `## Sheet: <name>`, one tab-separated line per row; cell values, not formulas; Excel dates as `2026-03-17` and percentages as `12.5%` |
+| PowerPoint (`.pptx`, `.ppt`), OpenDocument slides (`.odp`) | each slide headed `## Slide <n>`, with the text of SmartArt diagrams (`.pptx`); no speaker notes |
 | Outlook messages (`.msg`) | `Subject`, `From`, `To`, `Cc`, `Date` and `Attachments` lines, then the plain-text body (or the HTML body read as HTML when there is no plain one); attachments are listed by name and never opened |
-| HTML, CSV, plain text and markdown | as text (HTML tags, scripts and styles dropped) |
+| HTML, CSV, plain text and markdown | as text (HTML tags, scripts and styles dropped); UTF-8, and old Windows files (Western European or Cyrillic) |
 | SVG | the text it shows: `<title>`, `<desc>` and `<text>`, one line each; scripts, styles, embedded HTML, metadata and attributes dropped |
 | Images (PNG, JPEG, GIF, WebP), folder sources only | with `MEMRAIN_IMAGE_OCR=1`, the text a vision model reads from the image (about $0.003 each, under `MEMRAIN_IMAGE_OCR_DAILY_USD` and only while `MEMRAIN_DAILY_BUDGET_USD` is set); past that cap the page holds the file name until a later sync. Off by default |
 
@@ -153,7 +153,9 @@ machine that has the folder: it walks it with the same rules, converts files
 locally, and sends each new or changed file's text to the brain's `POST
 /ingest` (the token needs the `write` scope; pages land in its write source at
 `folders/<id>/<path>`, with a first line naming the file and its mtime). The same text sent again
-keeps its job: the answer says `queued: false` and that job's `status`, and nothing new is written. A
+keeps its job: the answer says `queued: false` and that job's `status`, and nothing new is written. (A
+text sent to `/ingest` without a `slug` is a note of its day, so the same words on another UTC day are
+a new note.) A
 state file under `~/.memrain/folder-push/` remembers what was sent, so a
 repeat run sends only changes. Push does not delete: a file removed locally is
 listed in the output with its page's slug, and that page stays until someone
@@ -563,9 +565,9 @@ what its scopes allow.
 |-------|-------|
 | **Search & pages** | `search`, `search_exact`, `query`, `think`, `recall`, `volunteer_context`, `context_pack`, `context_delta`, `advisor`, `index`, `get_chunks`, `resolve_slugs`, `page_put`, `page_append`, `page_edit`, `page_rename`, `page_get`, `page_list`, `page_versions`, `page_revert`, `page_delete`, `page_restore`, `purge_deleted_pages`, `add_tag`, `remove_tag`, `get_tags`, `put_raw_data`, `get_raw_data`, `get_recent_transcripts` |
 | **Code** | `code_def`, `code_refs`, `code_callers`, `code_callees`, `code_blast`, `code_flow` |
-| **Facts, timeline & chronicle** | `add_fact`, `forget_fact`, `extract_facts`, `fact_supersessions`, `add_timeline_event`, `chronicle_day`, `chronicle_since`, `chronicle_on_this_day`, `chronicle_last_seen`, `chronicle_backfill`, `volunteer_chronicle`, `ontology_get`, `ontology_propose`, `ontology_dimensions`, `ontology_conflicts` |
+| **Facts, timeline & chronicle** | `add_fact`, `forget_fact`, `extract_facts`, `fact_supersessions`, `add_timeline_event`, `chronicle_day`, `chronicle_since`, `chronicle_on_this_day`, `chronicle_last_seen`, `chronicle_backfill`, `volunteer_chronicle`, `ontology_get`, `ontology_propose`, `ontology_dimensions`, `ontology_conflicts`, `page_kinds`, `page_kind_explain`, `page_kinds_change` |
 | **Graph & entities** | `backlinks`, `link`, `unlink`, `get_links`, `list_link_sources`, `graph_neighbors`, `graph_query`, `traverse_graph`, `relational_recall`, `entity_facts`, `entity_timeline`, `entity_recall`, `find_orphans`, `wanted_pages`, `find_experts`, `find_contradictions`, `find_trajectory`, `find_anomalies`, `get_recent_salience`, `list_concepts` |
-| **Takes** | `list_takes`, `takes_search`, `takes_add`, `takes_update`, `takes_resolve`, `set_take_status`, `takes_scorecard`, `takes_calibration`, `get_calibration_profile` |
+| **Takes** | `list_takes`, `takes_search`, `takes_add`, `takes_update`, `takes_supersede`, `takes_resolve`, `set_take_status`, `takes_scorecard`, `takes_calibration`, `get_calibration_profile` |
 | **Jobs & agents** | `jobs_submit`, `jobs_cancel`, `jobs_list`, `jobs_get`, `jobs_logs`, `retry_job`, `get_job_progress`, `submit_agent`, `get_agent_job` |
 | **Skills** | `list_skills`, `get_skill`, `list_brain_skillpack` |
 | **Connectors** | `loops_list` |
@@ -666,14 +668,22 @@ A few that are easy to miss:
   version history. A reason alone does not create a version. Reverting records
   the reason for the new operation rather than copying the old reason. Public
   history and remote quarantined history omit this field.
+- A revert brings back the older text and keeps the facts, takes and dated
+  entries saved since; `page_revert` lists them in `saved_since`. Remove one
+  with `forget_fact` or `page_edit`.
+- What you write on an imported page (a mail, chat, event, meeting or file)
+  stays when its source changes: it moves under **Notes added to this page**
+  at the end and is never read as the sender's words.
 - `page_put`, `page_edit`, `page_append` and successful `page_restore`/
   `page_revert` can return `superseded_rows`:
   bounded fact-fence row numbers whose exact claims remain superseded. The
   page text and history are retained. Suppression requires the same source,
   page, non-null row number and exact claim; a corrected number or a claim
   deliberately moved to a different row is not suppressed by that match.
-- `takes_add`, `takes_update` and `takes_resolve` change one canonical takes
-  row in its owning page and project it to the ledger in the same transaction.
+- `takes_add`, `takes_update`, `takes_supersede` and `takes_resolve` change a
+  canonical takes row in its owning page and project it to the ledger in the
+  same transaction; `takes_supersede` strikes the old row and adds its
+  replacement in one version.
   They require `expected_version`, source/prefix access and holder permission;
   the static public bearer cannot call them. `dry_run:true` previews the bounded
   row diff without writing or calling a model. Repeat the inputs with the

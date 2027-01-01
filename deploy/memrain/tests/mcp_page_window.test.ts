@@ -4,6 +4,9 @@ import { getPage, putPage } from "../src/core/pages.ts";
 import { registerSource } from "../src/core/sources.ts";
 import { dispatchTool, type DispatchOptions } from "../src/mcp/dispatch.ts";
 import type { AuthInfo } from "../src/core/auth-info.ts";
+import { junkPatternsOn } from "./helpers/junk-patterns.ts";
+
+junkPatternsOn();
 
 const body = "# First section\n" + "Useful page content.\n".repeat(16000);
 const auth: AuthInfo = { token: "test", clientId: "test", scopes: ["read", "write"],

@@ -13,6 +13,7 @@ import {
   featureById,
   featureHref,
   stopsWith,
+  partsOf,
   switchedOn,
   capReader,
   chosen,
@@ -55,7 +56,7 @@ describe("features registry", () => {
     expect(new Set(FEATURE_KEYS).size).toBe(FEATURE_KEYS.length);
   });
 
-  it("has twenty-four cards and no team feature", () => {
+  it("has twenty-three cards and no team feature", () => {
     const cards = FEATURE_GROUPS.flatMap((g) => g.features);
     expect(cards.length).toBe(24);
     for (const key of FEATURE_KEYS) expect(key).not.toMatch(/MEMBER|GROUP|TEAM|INVITE|COLLECTION|TENANT|HOSTING/);
@@ -137,6 +138,13 @@ describe("caps and the daily limit", () => {
   });
 });
 
+describe("Search quality", () => {
+  it("is where the saved links of the two features it took in lead", () => {
+    expect([featureById("rerank")?.id, featureById("contextual")?.id, featureById("search-mode")?.name]).toEqual(["search-mode", "search-mode", "Search quality"]);
+    expect(FEATURE_GROUPS.flatMap((g) => g.features).filter((f) => f.id === "search-mode")).toHaveLength(1);
+  });
+});
+
 describe("what a card says about its value", () => {
   it("names the ranking model in use with its own price, and says when the price is unknown", () => {
     const at = (value: string | null, prices: { haiku: number | null; bedrock: number | null }) =>
@@ -190,6 +198,23 @@ describe("Time and quiet hours", () => {
 
   it("the digest shows Berlin, not UTC, while neither zone is set", () => {
     expect(zoneValue(s({ key: "MEMRAIN_DIGEST_TIMEZONE", type: "string", default: "MEMRAIN_TIMEZONE, else Europe/Berlin", value: null }), [zone(null)])).toBe("Europe/Berlin");
+  });
+});
+
+// Value: protects=the main switch over the overnight parts; fails_when=it shows off while parts run on a brain that
+// never set it, forgets a choice, or starts more than Takeaways.
+describe("the main switch over parts", () => {
+  const overnight = featureById("overnight")!;
+  const rows = (on: string[], main: string | null) => overnight.items.map((i) =>
+    s({ key: i.key, default: i.key === "MEMRAIN_OVERNIGHT" ? "on (=0 off)" : "off", value: i.key === "MEMRAIN_OVERNIGHT" ? main : on.includes(i.key) ? "1" : null }));
+  const at = (on: string[], main: string | null) => { const r = partsOf(overnight, rows(on, main)); return [r.on, r.stopped, r.start.map((i) => i.key)]; };
+  const old = ["MEMRAIN_REFLECTIONS", "MEMRAIN_PATTERNS", "MEMRAIN_PROBE_CONTRADICTIONS"];
+  it("shows what runs now, keeps each choice while off, and starts only Takeaways when nothing was chosen", () => {
+    expect(at(old, null)).toEqual([true, false, old]);
+    expect(at(old, "0")).toEqual([false, true, old]);
+    expect(at([], null)).toEqual([false, false, ["MEMRAIN_REFLECTIONS"]]);
+    expect(at([], "0")).toEqual([false, true, ["MEMRAIN_REFLECTIONS"]]);
+    expect(at(["MEMRAIN_AUTO_THINK"], "0")).toEqual([false, true, ["MEMRAIN_AUTO_THINK"]]);
   });
 });
 

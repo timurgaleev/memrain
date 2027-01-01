@@ -1,12 +1,14 @@
 import { useState, type ReactNode } from "react";
+import { api } from "../api.ts";
 import { automationApi } from "../api-automation.ts";
 import { useAsync, useDebounced, useNow, usePagedList } from "../hooks.ts";
 import { DecisionQueue } from "../components/DecisionQueue.tsx";
+import { useForgetFact } from "../components/ForgetFact.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
-import { ItemHead, LinksText, plainName } from "../components/ReviewCards.tsx";
+import { conflictName, ItemHead, LinksText, plainName, StatementsText } from "../components/ReviewCards.tsx";
 import { FEATURE_TEXT, type FeatureId } from "../lib/feature-text.ts";
 import { featureHref } from "../lib/features.ts";
-import { personDecisionMessage, type LinksReview, type PeopleReview, type PersonCandidate } from "../lib/automation.ts";
+import { personDecisionMessage, type LinksReview, type PeopleReview, type PersonCandidate, type StatementsReview } from "../lib/automation.ts";
 
 const PEOPLE = FEATURE_TEXT["people-pages"].name;
 
@@ -70,6 +72,50 @@ export function PeopleQueue() {
             <strong className="hold-target">{c.name}</strong>
             <div className="muted small">In {c.mentions} messages</div>
           </div>
+        )}
+      </DecisionQueue>
+    </>
+  );
+}
+
+/** Statements that disagree: one is forgotten here, or both are right. */
+export function StatementsQueue() {
+  const now = useNow(30_000);
+  const list = useAsync<StatementsReview>(() => automationApi.statementsReview(), [], { intervalMs: 60_000 });
+  const forget = useForgetFact({ forget: api.forgetFact, onForgotten: list.reload });
+  const items = (list.data?.conflicts ?? []).filter((c) => !forget.gone.has(c.a.ref) && !forget.gone.has(c.b.ref));
+  return (
+    <>
+      {forget.ui}
+      <DecisionQueue
+        title={<>
+          Statements that disagree{(list.data?.total ?? 0) > items.length && ` (${list.data!.total})`}{" "}
+          <InfoTip label="Statements that disagree">
+            Two facts that give a different figure for the same thing and month, such as two revenues for May. Memrain compares
+            them for free. With “Statements that disagree” on under Overnight insights, an AI model finds other pairs too.
+            Forget the wrong one, or say that both are right. Memrain does not ask about that pair again.
+          </InfoTip>
+        </>}
+        noun="statements"
+        state={list}
+        items={items}
+        empty="No two statements disagree."
+        name={conflictName}
+        searchText={(c) => `${c.a.about ?? ""} ${c.a.text} ${c.b.text}`}
+        waiting={() => true}
+        safe={{
+          label: "Both are right", aria: (c) => `Both are right for ${conflictName(c)}`,
+          send: async (c) => (await automationApi.bothRight(c.id)) === "dismissed"
+            ? { ok: true, message: "Marked as checked. Nothing was changed." }
+            : { ok: false, message: "This one was already checked. The list is up to date now." },
+        }}
+        decided={() => null}
+      >
+        {(c) => (
+          <>
+            <ItemHead name={conflictName(c)} sourceId={c.source_id} at={c.created_at} now={now} />
+            <StatementsText conflict={c} forget={forget.button} />
+          </>
         )}
       </DecisionQueue>
     </>

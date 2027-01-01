@@ -12,6 +12,7 @@
  * that step (slug + content_hash + chunkable body) without pulling
  * Bedrock into this module.
  */
+import { purgedRootSql } from "./purged-root.ts";
 import { auditSecrets, guardEchoes, guardSecrets, guardSecretsDeep, guardWrite, withSecretOriginals, type EchoDictionary, type SecretFinding, type SecretOriginal, type SecretOriginalsScope } from "./secret-scan.ts";
 import { allowedSecretFingerprints, moveSecretOccurrences, sealPageOriginals } from "./secret-store.ts";
 import { createHash } from "node:crypto";
@@ -40,7 +41,9 @@ import { decodePageListCursor, encodePageListCursor, type PageListPosition } fro
 import { leaveDeletedPageRows, restorePageFacts, retirePageFacts } from "./page-facts.ts";
 import { fileKeptRows, keepTrustedRows, keptRowsNote, type GuardedWrite, type KeptRow } from "./fence-guard.ts";
 import { hasFenceMarker } from "./fence-shared.ts";
+import { revertKeepingRows, type SavedSince } from "./revert-rows.ts";
 import { carryForwardFences, FenceCarryHeldError, OUTSIDE_NEUTRALIZED, preservesOutsideText } from "./fence-carry.ts";
+import { importedPage, importsOf, importWithOwnText, notYetHere, ownTextLeft, ownTextOn, placeOwnText, sameImport, splitOwnText, TEXT_CARRIED, writtenOnSql } from "./own-text.ts";
 import { prepareTakeMutation, takeMutationSummary, type PreparedTakeMutation, type TakePageMutation } from "./synthesis/takes-write-plan.ts";
 import { assertTakeMutationHolder } from "./synthesis/takes-write.ts";
 import { storedTakeRowMax, syncTakesFromFence } from "./synthesis/takes-canon.ts";
@@ -49,70 +52,10 @@ import { atomPageMatches, lockAtomSource, tryLockAtomSlugs, type AtomPageExpecta
 import { PAGE_BODY_MAX_BYTES } from "./page-window.ts";
 import { trustRank, type TrustTier } from "./trust-tier.ts";
 import { lockLoopMutes, pageThreadRef } from "./loops/conversations.ts";
+import { inferPageType, pageKinds, withAllWords, type Kinds } from "./kinds.ts";
 
-// Catalogue of well-known page types. Not enforced at the DB level (see
-// migration 015 comment); kept here so application code can normalise +
-// validate at the boundary. New types may be passed through if the
-// caller opts in to `allowAdHocType: true`.
-export const KNOWN_PAGE_TYPES = [
-  "concept",
-  "person",
-  "company",
-  "meeting",
-  "idea",
-  "journal",
-  "note",
-  "email",
-  "event",
-  "diary",
-  "decision",
-  "task",
-  "source",
-] as const;
-
-export type KnownPageType = (typeof KNOWN_PAGE_TYPES)[number];
-
-/**
- * Slug first-segment → page type. A page at `people/alice` is a `person`
- * without the caller spelling it out — the vault's folder convention already
- * encodes the type. Used to INFER `type` when a put omits it (an explicit
- * type always wins). Plural and singular prefixes both map.
- */
-const SLUG_PREFIX_TYPE: Record<string, KnownPageType> = {
-  people: "person", person: "person", persons: "person",
-  companies: "company", company: "company", orgs: "company", org: "company",
-  meetings: "meeting", meeting: "meeting",
-  ideas: "idea", idea: "idea",
-  journal: "journal", journals: "journal",
-  notes: "note", note: "note",
-  emails: "email", email: "email",
-  events: "event", event: "event",
-  decisions: "decision", decision: "decision",
-  tasks: "task", task: "task",
-  concepts: "concept", concept: "concept",
-  sources: "source", source: "source",
-};
-
-// Life Chronicle namespaces are two-segment: a page under `life/events/…` is an
-// event projection, one under `life/diary/…` is private interiority. The plain
-// first-segment `life` is ambiguous, so these two-segment prefixes are matched
-// ahead of the single-segment table.
-const SLUG_PREFIX2_TYPE: Record<string, KnownPageType> = {
-  "life/events": "event",
-  "life/diary": "diary",
-};
-
-/** Infer a page type from a slug's leading path segments, or null if unknown.
- *  A two-segment Life Chronicle prefix (life/events, life/diary) wins over the
- *  first-segment convention. */
-export function inferPageType(slug: string): KnownPageType | null {
-  if (typeof slug !== "string") return null;
-  const parts = slug.toLowerCase().split("/");
-  const seg2 = parts.slice(0, 2).join("/");
-  if (SLUG_PREFIX2_TYPE[seg2]) return SLUG_PREFIX2_TYPE[seg2];
-  const seg = parts[0] ?? "";
-  return SLUG_PREFIX_TYPE[seg] ?? null;
-}
+// Which kinds of pages exist, and the kind a folder gives a new page: core/kinds.ts.
+export { inferPageType, KNOWN_PAGE_TYPES } from "./kinds.ts";
 
 /** A search-mirror source_path pointing at a diary page. Mirror ids are
  *  `page://<slug>` (default tenant) or `page://<sourceId>/<slug>` (scoped), so a
@@ -172,6 +115,14 @@ export interface PageInput {
   markdown_body?: string;
   /** Internal neutralizing importers only; never accepted from page-tool arguments. */
   outsideText?: true;
+  /** Internal importers only: what somebody wrote on the page stays on it, in a section of its own (own-text.ts). */
+  keepOwnText?: true;
+  /** With `keepOwnText`: somebody asked for the source's text, so it replaces what the page holds also when the source did not change. */
+  takeImport?: true;
+  /** A revert: the body to store, made of the page's body under its lock and the older one (revert-rows.ts). */
+  mergeOlder?: (now: string, older: string) => string;
+  /** With `keepOwnText`: the pages this item leaves for this one, whose notes come along. Empty: it moves, and none of them is for this page. */
+  movedFrom?: readonly string[];
   /**
    * False keeps no original of what this write redacts (connector pages: their
    * provider text is not the operator's). Default: kept in the secret store.
@@ -215,7 +166,7 @@ export interface PageInput {
   /** Internal atom publication guards; the source is locked before trying the slug. */
   expectedOriginDocument?: AtomSourceExpectation;
   expectedAtomPage?: AtomPageExpectation;
-  /** Allow a type that isn't in KNOWN_PAGE_TYPES. Default false. */
+  /** Allow a type that is no kind of page (core/kinds.ts). Default false. */
   allowAdHocType?: boolean;
   /**
    * Owning source (tenant). Defaults to 'default'. A write to a slug already
@@ -313,14 +264,15 @@ export class PageShrinkRefusedError extends OperationError {
 
 /**
  * The write's content matches a page an explicit purge removed from this
- * source. `invalid_params`, so a connector sync holds the one item and goes on.
+ * source, or an importer writes the purged item again. `invalid_params`, so a
+ * connector sync holds the one item and goes on.
  */
 export class PurgedContentError extends OperationError {
   constructor(slug: string) {
     super(
       "invalid_params",
       `the content written to '${slug}' matches a page purged from this source, so it was not saved`,
-      "Do not resubmit the same content. Write it in new words if it is still true, or ask the operator to clear the tombstone (memrain unpurge <slug>).",
+      "Do not resubmit the same content. Write it in new words if it is still true, or let the page in again: Deleted for good in the panel, or `memrain unpurge <slug>`.",
     );
     this.name = "PurgedContentError";
   }
@@ -487,22 +439,14 @@ export function tombstoneLockKey(sourceId: string, contentHash: string): string 
   return `memrain:page-purge:${sourceId}:${contentHash}`;
 }
 
-function normaliseType(
-  type: string | undefined,
-  allowAdHoc: boolean | undefined,
-): string {
-  if (!type || typeof type !== "string") {
-    throw new Error("page type is required");
-  }
+/** The stored word for a type a caller named: a kind's own name for any of its words. */
+function normaliseType(type: string, allowAdHoc: boolean | undefined, kinds: Kinds): string {
   const t = type.trim().toLowerCase();
-  if (!t) throw new Error("page type cannot be blank");
-  if (!allowAdHoc && !KNOWN_PAGE_TYPES.includes(t as KnownPageType)) {
-    throw new Error(
-      `page type ${JSON.stringify(t)} not in KNOWN_PAGE_TYPES; ` +
-        `pass allowAdHocType: true to accept it`,
-    );
-  }
-  return t;
+  if (allowAdHoc) return t;
+  const kind = kinds.byWord.get(t);
+  if (kind) return kind.name;
+  throw new OperationError("invalid_params", `no kind of page is called ${JSON.stringify(t)}`,
+    `Use one of: ${kinds.list.map((k) => k.name).join(", ")}. Leave type out to get the kind of the page's folder.`);
 }
 
 /**
@@ -531,9 +475,9 @@ function normaliseType(
  * row yet, which a row lock cannot.
  */
 export async function lockPageSlugs(tx: Engine, ...slugs: string[]): Promise<void> {
-  for (const slug of [...new Set(slugs)].sort()) {
-    await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`memrain:page:${slug}`]);
-  }
+  if (slugs.length === 0) return;
+  // unnest gives the keys back in the order of the array.
+  await tx.query("SELECT pg_advisory_xact_lock(hashtext(k)) FROM unnest($1::text[]) AS k", [[...new Set(slugs)].sort().map((slug) => `memrain:page:${slug}`)]);
 }
 
 /**
@@ -634,9 +578,10 @@ async function putPageScanned(
   // omitted-type re-put PRESERVES the page's current type rather than
   // re-inferring it. Inference (slug prefix → type, default `note`) applies
   // only when creating a page with no explicit type.
+  const kinds = await pageKinds(storage.engine());
   const explicitType =
     typeof input.type === "string" && input.type.trim() !== ""
-      ? normaliseType(input.type, input.allowAdHocType)
+      ? normaliseType(input.type, input.allowAdHocType, kinds)
       : null;
   // Credentials never reach the page, its title, its truth, its versions or
   // its search mirror.
@@ -725,6 +670,7 @@ async function putPageScanned(
       source_id: string;
       deleted_at: string | null;
       version_n: number;
+      written_on?: boolean;
     }>(
       // Soft-deleted rows are IN scope here: `pages.slug` is the PK, so a
       // re-put of a deleted slug has nowhere to insert. It resurrects the
@@ -732,13 +678,13 @@ async function putPageScanned(
       // and the owning source intact.
       `SELECT p.content_hash, p.markdown_body, p.type, p.title, p.compiled_truth, p.source_id,
               p.deleted_at::text AS deleted_at,
-              COALESCE(MAX(v.version_n), 0) AS version_n
+              COALESCE(MAX(v.version_n), 0) AS version_n${input.keepOwnText === true ? `, ${writtenOnSql("p.slug", "$2", "$3")} AS written_on` : ""}
        FROM pages p
        LEFT JOIN page_versions v ON v.slug = p.slug
        WHERE p.slug = $1
-       GROUP BY p.content_hash, p.markdown_body, p.type, p.title, p.compiled_truth,
+       GROUP BY p.slug, p.content_hash, p.markdown_body, p.type, p.title, p.compiled_truth,
                 p.source_id, p.deleted_at`,
-      [input.slug],
+      [input.slug, ...(input.keepOwnText === true ? [writtenBy, writtenByPrincipal] : [])],
     );
 
     // Before any answer that depends on what is there. A new page is judged by
@@ -789,8 +735,10 @@ async function putPageScanned(
     const current = existing.rows[0];
     // An importer that finds its item again writes the page of that item: the tables added to it and their facts are
     // that page's. Any other write on a deleted name starts a new page.
-    const returns = current !== undefined && current.deleted_at !== null && input.outsideText === true
-      && (current.compiled_truth as Record<string, unknown> | null)?.[OUTSIDE_NEUTRALIZED] === 1;
+    const imports = current?.written_on === true ? await importsOf(tx, input.slug, writtenBy, writtenByPrincipal) : null;
+    // A page somebody wrote on lost the mark that its outside text was made safe; its importer's own version has it.
+    const safe = (current?.compiled_truth as Record<string, unknown> | null | undefined)?.[OUTSIDE_NEUTRALIZED] === 1 || imports?.marked === true;
+    const returns = current !== undefined && current.deleted_at !== null && input.outsideText === true && safe;
     if (input.expectedAtomPage && !await atomPageMatches(tx, input.slug, input.expectedAtomPage, sourceId)) {
       return { slug: input.slug, version_n: currentVersion, content_hash: current?.content_hash ?? "",
         changed: false, created: false, held: "authored_edit" };
@@ -887,12 +835,29 @@ async function putPageScanned(
       );
     }
 
-    if (input.outsideText === true) {
+    let own: string[] = [];
+    // The source says what it said at the last import: the page stays as somebody left it. Moving an old note to its
+    // place would be a new text, which is embedded and read for facts again, for money.
+    const brought = input.movedFrom === undefined ? null : await ownTextLeft(tx, input.movedFrom, sourceId, writtenBy, writtenByPrincipal, body);
+    const unchanged = !brought?.length && input.keepOwnText === true && input.takeImport !== true && current?.deleted_at === null && imports !== null && sameImport(imports.last, body);
+    if (unchanged) {
+      body = current!.markdown_body;
+      hashNew = current!.content_hash;
+    } else if (input.keepOwnText === true) {
+      // Deleting a page takes back what was changed in its text; the notes of their own come along.
+      // A deleted page at the address an item moves to has older notes than the page the item comes from.
+      if (current !== undefined && (current.deleted_at === null || brought === null)) own = ownTextOn(current.markdown_body, current.deleted_at === null ? imports?.base ?? null : null, body);
+      if (brought !== null) own.push(...notYetHere(brought, own));
+      if (input.outsideText !== true) body = importWithOwnText(current?.markdown_body ?? null, body, own);
+      hashNew = hashBody(body);
+    }
+    if (input.outsideText === true && !unchanged) {
       try {
         body = carryForwardFences(current === undefined ? null : {
-          slug: input.slug, markdown_body: current.markdown_body,
-          compiled_truth: wellFormJsonbValue(current.compiled_truth ?? {}) as Record<string, unknown>,
+          slug: input.slug, markdown_body: input.keepOwnText === true ? splitOwnText(current.markdown_body).rest : current.markdown_body,
+          compiled_truth: { ...wellFormJsonbValue(current.compiled_truth ?? {}) as Record<string, unknown>, ...(safe ? { [OUTSIDE_NEUTRALIZED]: 1 } : {}) },
         }, body);
+        body = importWithOwnText(current?.markdown_body ?? null, body, own);
       } catch (error) {
         if (!(error instanceof FenceCarryHeldError) || current === undefined) throw error;
         return { slug: input.slug, version_n: currentVersion, content_hash: current.content_hash,
@@ -904,11 +869,30 @@ async function putPageScanned(
       body = guarded.text;
       hashNew = hashBody(body);
     }
+    if (input.mergeOlder !== undefined && current?.deleted_at === null) {
+      body = input.mergeOlder(current.markdown_body, body);
+      hashNew = hashBody(body);
+    }
+    // Somebody else's write on an import's page: what it adds is not the import's text.
+    if (input.outsideText !== true && input.keepOwnText !== true && input.takeMutation === undefined && input.mergeOlder === undefined && current !== undefined && current.deleted_at === null
+      && body !== current.markdown_body && await importedPage(tx, input.slug, current.compiled_truth)) {
+      const placed = placeOwnText(current.markdown_body, body);
+      if (placed !== body) {
+        body = placed;
+        hashNew = hashBody(body);
+        if (edited !== undefined) edited = { before: current.markdown_body, after: body };
+        if (appendContent !== undefined) appendStart = Math.max(0, body.lastIndexOf(appendContent.trim()));
+      }
+    }
     // No body gets past this point with a more trusted writer's fact or take row changed.
     if (current !== undefined && (current.deleted_at === null || returns)) {
       const guarded = await keepTrustedRows(tx, { slug: input.slug, writtenBy, principal: writtenByPrincipal, body },
         { markdown_body: current.markdown_body, version_n: currentVersion });
       kept = guarded.kept;
+      if (takePrepared?.supersededRow !== undefined && kept.length > 0) {
+        throw new OperationError("permission_denied", `Row ${takePrepared.supersededRow} was written by someone more trusted, so it was not replaced and nothing was written`,
+          "Say your own view beside it with takes_add, or ask the brain owner to replace the row.");
+      }
       if (guarded.body !== body) {
         body = guarded.body;
         hashNew = hashBody(body);
@@ -918,13 +902,13 @@ async function putPageScanned(
     // cap can still have its title or truth edited.
     if (current === undefined || body !== current.markdown_body) assertPageBodyWithinCap(input.slug, body);
     const requestedTruth = JSON.parse(truthJson) as Record<string, unknown>;
-    const { [OUTSIDE_NEUTRALIZED]: _untrustedMarker, ...unmarkedTruth } = requestedTruth;
+    const { [OUTSIDE_NEUTRALIZED]: _untrustedMarker, [TEXT_CARRIED]: _versionMark, ...unmarkedTruth } = requestedTruth;
     const oldTruth = current?.compiled_truth as Record<string, unknown> | undefined;
     // When a recording was made is known from its importer alone: a save that leaves the header out keeps it.
     if (current?.deleted_at === null && oldTruth?.voicenotes_first_at !== undefined) unmarkedTruth.voicenotes_first_at ??= oldTruth.voicenotes_first_at;
-    const proven = input.outsideText === true || (current?.deleted_at === null &&
+    const proven = (input.outsideText === true && !unchanged) || (current?.deleted_at === null &&
       oldTruth?.[OUTSIDE_NEUTRALIZED] === 1 &&
-      (body === current.markdown_body || preservesOutsideText(current.markdown_body, body)));
+      (body === current.markdown_body || preservesOutsideText(splitOwnText(current.markdown_body).rest, splitOwnText(body).rest)));
     truthJson = JSON.stringify(proven ? { ...unmarkedTruth, [OUTSIDE_NEUTRALIZED]: 1 } : unmarkedTruth);
 
     if (
@@ -946,13 +930,16 @@ async function putPageScanned(
     }
 
     // An explicit purge tombstoned this text: no write brings it back, under
-    // this slug or another one of the source.
-    if (hashNew !== EMPTY_BODY_HASH && (current === undefined || current.deleted_at !== null || current.content_hash !== hashNew)) {
+    // this slug or another one of the source. An importer does not bring the
+    // purged item back with another text either.
+    const comesIn = input.outsideText === true && (current === undefined || current.deleted_at !== null);
+    if (comesIn || (hashNew !== EMPTY_BODY_HASH && (current === undefined || current.deleted_at !== null || current.content_hash !== hashNew))) {
       const tombstoneSource = current?.source_id ?? sourceId;
       await tx.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [tombstoneLockKey(tombstoneSource, hashNew)]);
-      const purged = await tx.query<{ slug: string }>(
-        `SELECT slug FROM page_purges WHERE source_id = $1 AND content_hash = $2 LIMIT 1`,
-        [tombstoneSource, hashNew],
+      const partOf = requestedTruth["part_of"];
+      const purged = await tx.query(
+        `SELECT 1 WHERE EXISTS (SELECT 1 FROM page_purges WHERE source_id = $1 AND content_hash = $2) OR ${purgedRootSql("$3::text[]", "$1")} IS NOT NULL`,
+        [tombstoneSource, hashNew, comesIn ? [input.slug, ...(typeof partOf === "string" ? [partOf] : [])] : []],
       );
       if (purged.rows.length > 0) throw new PurgedContentError(input.slug);
     }
@@ -1012,7 +999,7 @@ async function putPageScanned(
     const type =
       explicitType ??
       prevType ??
-      normaliseType(inferPageType(input.slug) ?? "note", input.allowAdHocType);
+      inferPageType(input.slug, kinds) ?? "note";
     const versionReason = takePrepared ? takePrepared.reason : guardEchoes(scanned.changeReason, echo, secretFindings);
 
     if (existing.rows.length === 0) {
@@ -1112,7 +1099,7 @@ async function putPageScanned(
         prev.content_hash,
         hashNew,
         body,
-        truthJson,
+        unchanged ? JSON.stringify({ ...JSON.parse(truthJson) as Record<string, unknown>, [TEXT_CARRIED]: 1 }) : truthJson,
         writtenBy,
         prev.source_id ?? sourceId,
         writtenByPrincipal,
@@ -1150,6 +1137,10 @@ async function putPageScanned(
     if (takePrepared && r.changed) {
       const changedRowNums = takePrepared.changedRowNums.filter(n => !kept.some(k => k.fence === "takes" && k.row === n));
       const projected = await syncTakesFromFence(tx, input.slug, body, { changedRowNums, deactivateMissing: false });
+      if (takePrepared.supersededRow !== undefined && projected.rowsHeld > 0) {
+        throw new OperationError("permission_denied", "The new wording would have to wait for approval, so the old row was not replaced and nothing was written",
+          "Add it with takes_add; once it is approved, retract the old row with takes_update.");
+      }
       // A row the write gate held is accounted for: the page keeps it, the owner decides.
       if (projected.rowsUpserted + projected.rowsHeld !== changedRowNums.length) throw new OperationError("conflict", "Take mutation could not be projected");
     }
@@ -1340,6 +1331,26 @@ export async function getPageExact(
   return r.rows[0] ?? null;
 }
 
+export type PageFieldFilter = Readonly<Record<string, ReadonlyArray<string | number | boolean>>>;
+const MAX_WHERE_FIELDS = 5;
+const MAX_WHERE_VALUES = 20;
+
+/** The `where` of a page list, checked: 1 to 5 fields, each with one value or a list of them. */
+export function pageFieldFilter(raw: unknown): PageFieldFilter {
+  const fields = raw !== null && typeof raw === "object" && !Array.isArray(raw) ? Object.entries(raw) : [];
+  const out: Record<string, Array<string | number | boolean>> = Object.create(null);
+  for (const [key, value] of fields) {
+    const values: unknown[] = Array.isArray(value) ? value : [value];
+    if (key.length > 100 || values.length === 0 || values.length > MAX_WHERE_VALUES || values.some((v) => !["string", "number", "boolean"].includes(typeof v) || String(v).length > 500)) fields.length = 0;
+    else out[key] = values as Array<string | number | boolean>;
+  }
+  if (fields.length === 0 || fields.length > MAX_WHERE_FIELDS) {
+    throw new OperationError("invalid_params", "`where` must name 1 to 5 page fields, each with a value or a list of up to 20 values",
+      'Pass e.g. {"status": "active"} or {"status": ["active", "planned"]}.');
+  }
+  return out;
+}
+
 export const LIST_PAGES_SORTS = [
   "updated_desc",
   "updated_asc",
@@ -1362,6 +1373,10 @@ export interface ListPagesOptions {
   /** Only these pages, each still under every other filter. */
   slugs?: readonly string[];
   slugPrefix?: string;
+  /** Part of the title or of the last part of the address; with a `*`, a pattern over the whole title or address. */
+  name?: string;
+  /** Fields of the page (compiled_truth) that must hold one of these values, alone or in a list. */
+  where?: PageFieldFilter;
   excludeDiary?: boolean;
   type?: string;
   since?: string;
@@ -1414,7 +1429,7 @@ export async function listPagesPage(storage: Storage, opts: ListPagesOptions & {
   validateSlugPrefix(opts.slugPrefix);
   const sort = opts.sort ?? (opts.kind === "meeting" ? "held_desc" : "updated_desc");
   const context = createHash("sha256").update(JSON.stringify({
-    sort, prefix: opts.slugPrefix ?? "", type: opts.type?.toLowerCase() ?? "", ...(opts.kind ? { kind: opts.kind } : {}), ...(opts.group ? { group: opts.group } : {}), ...(opts.recordedBy ? { by: opts.recordedBy } : {}),
+    sort, prefix: opts.slugPrefix ?? "", type: opts.type?.toLowerCase() ?? "", ...(opts.kind ? { kind: opts.kind } : {}), ...(opts.group ? { group: opts.group } : {}), ...(opts.recordedBy ? { by: opts.recordedBy } : {}), ...(opts.name ? { name: opts.name } : {}), ...(opts.where ? { where: opts.where } : {}),
     since: opts.since ?? "", tag: opts.tag?.replace(/\s+/g, " ").trim().toLowerCase() ?? "",
     includeDeleted: opts.includeDeleted === true, excludeDiary: opts.excludeDiary === true,
     sourceIds: opts.sourceIds === undefined ? null : [...new Set(opts.sourceIds)].sort(),
@@ -1444,8 +1459,8 @@ export async function countPagesByType(
   return r.rows;
 }
 
-/** The filters of the page list; `lineage` closes the pages the reader may not see. */
-function pageListFilter(opts: ListPagesOptions): { where: string[]; lineage: string; params: unknown[] } {
+/** The filters of the page list, `types` being every word of the kind asked for; `lineage` closes the pages the reader may not see. */
+function pageListFilter(opts: ListPagesOptions, types: readonly string[] = []): { where: string[]; lineage: string; params: unknown[] } {
   const params: unknown[] = [];
   const where: string[] = [];
   if (opts.includeDeleted !== true) where.push("deleted_at IS NULL");
@@ -1453,14 +1468,24 @@ function pageListFilter(opts: ListPagesOptions): { where: string[]; lineage: str
     params.push(opts.slugPrefix.replace(/([\\%_])/g, "\\$1") + "%");
     where.push(`slug LIKE $${params.length} ESCAPE '\\'`);
   }
+  if (opts.name) {
+    const pattern = opts.name.includes("*");
+    const like = opts.name.slice(0, MAX_SLUG_LEN).replace(/([\\%_])/g, "\\$1").replaceAll("*", "%");
+    params.push(pattern ? like : `%${like}%`);
+    where.push(`(title ILIKE $${params.length} OR ${pattern ? "slug" : "substring(slug from '[^/]*$')"} ILIKE $${params.length})`);
+  }
+  for (const [key, values] of Object.entries(opts.where ?? {})) {
+    // Containment, so the index on compiled_truth serves it.
+    where.push(`(${values.flatMap((v) => [v, [v]]).map((v) => `compiled_truth @> $${params.push(JSON.stringify({ [key]: v }))}::text::jsonb`).join(" OR ")})`);
+  }
   if (opts.excludeDiary) {
     // Match String.trim() in the dispatcher, including legacy whitespace around types.
     params.push(" \t\n\r\v\f\u00A0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF");
     where.push(`lower(btrim(COALESCE(type, ''), $${params.length})) NOT IN ('diary', 'journal') AND slug NOT LIKE 'life/diary/%'`);
   }
-  if (opts.type) {
-    params.push(opts.type.toLowerCase());
-    where.push(`type = $${params.length}`);
+  if (types.length > 0) {
+    params.push(types);
+    where.push(`type = ANY($${params.length}::text[])`);
   }
   if (opts.kind) where.push(pageKindFilterSql("pages", opts.kind));
   if (opts.group) where.push(pageGroupFilterSql("pages", opts.group));
@@ -1492,7 +1517,8 @@ async function queryPageList(
   storage: Storage, opts: ListPagesOptions, limit: number, position?: PageListPosition,
 ): Promise<Array<PageRow | PageMetadata>> {
   // Closed pages go before the limit: the cursor names the last row and may not name one of them.
-  const { where, lineage, params } = pageListFilter(opts);
+  const { where, lineage, params } = pageListFilter(
+    opts, opts.type ? withAllWords(await pageKinds(storage.engine()), [opts.type.toLowerCase()]) : []);
   const meetings = opts.kind === "meeting";
   const byTime = meetings && opts.sort === undefined;
   const order = byTime ? `${meetingAtSql("pages")} DESC, slug COLLATE "C" ASC` : PAGE_SORT_SQL[opts.sort ?? "updated_desc"] ?? PAGE_SORT_SQL.updated_desc;
@@ -1803,15 +1829,20 @@ export interface RevertResult {
   reason?: string;
   /** Rows of a more trusted writer the old version did not have as they are now; they stayed. */
   kept_rows?: KeptRow[];
+  /** Facts, takes and dated entries the old version did not have; they stayed. */
+  saved_since?: SavedSince & { message: string };
   warnings?: string[];
 }
+
+const SAVED_SINCE_NOTE = "The text went back. These facts, takes and dated entries were saved after that version, so they stayed (row numbers for facts and takes, a count for entries). Remove one with forget_fact or page_edit.";
 
 /**
  * Roll a page's body back to a prior `page_versions` snapshot. memrain keeps a
  * full body snapshot per version but offered no rollback until now. Reverting
  * creates a NEW version with the old content (history is append-only, never
  * rewritten); reuses `putPage` so type/title are preserved and the change flows
- * through the normal write path (generation bump, links, facts).
+ * through the normal write path (generation bump, links, facts). Facts, takes
+ * and dated entries saved since stay (revert-rows.ts).
  */
 export async function revertPage(
   storage: Storage,
@@ -1871,9 +1902,15 @@ export async function revertPage(
   // putPage does NOT preserve an omitted title (it nulls it). Passing the live
   // title keeps revert body-only — and keeps revert-to-identical idempotent
   // (omitting it would null the title, forcing a spurious version).
+  let saved: SavedSince = {};
   const put = await putPage(storage, {
     slug,
     markdown_body: row.body_snapshot,
+    mergeOlder: (now, older) => {
+      const merged = revertKeepingRows(now, older);
+      saved = merged.saved;
+      return merged.body;
+    },
     // Reverting to a version whose body was empty is a deliberate clear.
     allowEmptyBody: true,
     compiled_truth: truth,
@@ -1894,6 +1931,7 @@ export async function revertPage(
     from_version: targetVersion,
     new_version: put.changed ? put.version_n : null,
     ...(put.kept_rows ? { kept_rows: put.kept_rows, warnings: put.warnings } : {}),
+    ...(Object.keys(saved).length > 0 ? { saved_since: { ...saved, message: SAVED_SINCE_NOTE } } : {}),
   };
 }
 
@@ -2122,6 +2160,29 @@ export async function renamePage(
               evidence_hash = CASE WHEN evidence_hash LIKE 'moved:%' THEN evidence_hash ELSE 'moved:' || evidence_hash END
         WHERE $1 IN (subject_slug, a_slug, b_slug) RETURNING 1 AS one`,
       [fromSlug, toSlug],
+    );
+    // "These are different people", and what the owner was shown or decided about things a background run learned.
+    // standing_questions stays: its key is made from the question, not from the page that answers it.
+    await move(
+      "entity_dedupe_rejections",
+      `WITH gone AS (DELETE FROM entity_dedupe_rejections WHERE source_id = $3 AND $1 IN (a_slug, b_slug) RETURNING *),
+            n AS (SELECT *, ${renamed("a_slug")} COLLATE "C" AS a, ${renamed("b_slug")} COLLATE "C" AS b FROM gone)
+       INSERT INTO entity_dedupe_rejections (source_id, a_slug, b_slug, a_fingerprint, b_fingerprint, decided_by, decided_at)
+       SELECT source_id, LEAST(a, b), GREATEST(a, b), CASE WHEN a < b THEN a_fingerprint ELSE b_fingerprint END,
+              CASE WHEN a < b THEN b_fingerprint ELSE a_fingerprint END, decided_by, decided_at
+         FROM n WHERE a <> b ON CONFLICT DO NOTHING RETURNING 1 AS one`,
+      [fromSlug, toSlug, ownerSource],
+    );
+    await move(
+      "learned_items",
+      `UPDATE learned_items li SET subject_slug = ${renamed("subject_slug")},
+              target_key = CASE WHEN kind IN ('page_filled', 'night_page') AND subject_slug = $1 AND NOT EXISTS (
+                  SELECT 1 FROM learned_items x WHERE x.kind = li.kind AND x.source_id = $3 AND x.target_key = $2 || '#' || split_part(li.target_key, '#', 2))
+                THEN $2 || '#' || split_part(target_key, '#', 2) ELSE target_key END,
+              detail = CASE WHEN kind = 'duplicate_to_confirm' THEN jsonb_set(detail, '{members}',
+                  (SELECT jsonb_agg(CASE WHEN m = $1 THEN $2 ELSE m END) FROM jsonb_array_elements_text(detail->'members') m)) ELSE detail END
+        WHERE source_id = $3 AND (subject_slug = $1 OR (kind = 'duplicate_to_confirm' AND detail->'members' ? $1)) RETURNING 1 AS one`,
+      [fromSlug, toSlug, ownerSource],
     );
     await move(
       "timeline_events",

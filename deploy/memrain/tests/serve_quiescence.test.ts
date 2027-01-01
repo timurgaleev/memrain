@@ -5,7 +5,7 @@
  * interval configured. Each switch alone disables only its own target. The
  * controls prove the spies and the pending-job check are not vacuous.
  */
-import { afterAll, beforeAll, describe, expect, it, mock } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, mock } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -92,13 +92,23 @@ afterAll(async () => {
   }
 });
 
+const sweepJob = async () =>
+  (await storage.engine().query<{ status: string; priority: number; timeout_ms: number }>(
+    "SELECT status, priority, timeout_ms FROM jobs WHERE kind = 'code_sweep'")).rows;
+
 describe("startBackgroundWork", () => {
+  beforeEach(async () => {
+    await storage.engine().query("DELETE FROM jobs WHERE kind = 'code_sweep'");
+  });
+
   it("control: with every switch on, all boot work starts", async () => {
     const deps = spies();
     const { worker } = await boot({}, deps);
     await worker.stop();
     expect(deps.registerSource).toHaveBeenCalledTimes(1);
-    expect(deps.sweepCodeRoots).toHaveBeenCalledTimes(1);
+    // The code sweep waits in the queue instead of running beside the boot.
+    expect(deps.sweepCodeRoots).not.toHaveBeenCalled();
+    expect(await sweepJob()).toMatchObject([{ status: "pending", priority: 10 }]);
     expect(deps.startWorker).toHaveBeenCalledTimes(1);
     expect(deps.startCycleLoop).toHaveBeenCalledTimes(1);
   });
@@ -110,12 +120,13 @@ describe("startBackgroundWork", () => {
     expect(cycle).toBeNull();
     expect(deps.registerSource).not.toHaveBeenCalled();
     expect(deps.sweepCodeRoots).not.toHaveBeenCalled();
+    expect(await sweepJob()).toEqual([]);
     expect(deps.startWorker).not.toHaveBeenCalled();
     expect(deps.startCycleLoop).not.toHaveBeenCalled();
   });
 
-  const cases: Array<[string, Array<keyof ReturnType<typeof spies>>]> = [
-    [BOOT_CODE_SWEEP_ENV, ["registerSource", "sweepCodeRoots"]],
+  const cases: Array<[string, Array<"registerSource" | "queued sweep" | "startWorker" | "startCycleLoop">]> = [
+    [BOOT_CODE_SWEEP_ENV, ["registerSource", "queued sweep"]],
     [JOBS_WORKER_ENV, ["startWorker"]],
     [CYCLE_ENV, ["startCycleLoop"]],
   ];
@@ -124,10 +135,13 @@ describe("startBackgroundWork", () => {
       const deps = spies();
       const { worker } = await boot({ [name]: "0" }, deps);
       await worker.stop();
-      for (const fn of ["registerSource", "sweepCodeRoots", "startWorker", "startCycleLoop"] as const) {
+      for (const fn of ["registerSource", "startWorker", "startCycleLoop"] as const) {
         if (targets.includes(fn)) expect(deps[fn]).not.toHaveBeenCalled();
         else expect(deps[fn]).toHaveBeenCalledTimes(1);
       }
+      // Without a worker nothing would claim the job: the sweep runs in the process as it always did.
+      expect(deps.sweepCodeRoots).toHaveBeenCalledTimes(name === JOBS_WORKER_ENV ? 1 : 0);
+      expect(await sweepJob()).toHaveLength(name === CYCLE_ENV ? 1 : 0);
     });
   }
 
@@ -153,6 +167,27 @@ describe("startBackgroundWork", () => {
     }
     await running.worker.stop();
     expect(await statusOf(job.id)).not.toBe("pending");
+  });
+
+  it("a worker reads the roots once the job is due, and refuses a row left from before the switch went off", async () => {
+    const run = async (env: Record<string, string>) => {
+      const deps = { ...spies(10), startWorker: (w: Worker) => w.start() };
+      const { worker } = await boot(env, deps as ReturnType<typeof spies>);
+      await storage.engine().query("UPDATE jobs SET next_attempt_at = now() WHERE kind = 'code_sweep'");
+      const deadline = Date.now() + 5000;
+      while (["pending", "running"].includes((await sweepJob())[0]?.status ?? "") && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
+      await worker.stop();
+      return { deps, rows: await sweepJob() };
+    };
+    const on = await run({});
+    expect(on.rows).toMatchObject([{ status: "succeeded" }]);
+    expect(on.deps.sweepCodeRoots).toHaveBeenCalledTimes(1);
+    expect((on.deps.sweepCodeRoots.mock.calls as unknown as [unknown, { paths: string[] }][])[0]![1].paths).toEqual([dir]);
+
+    await storage.engine().query("UPDATE jobs SET status = 'pending' WHERE kind = 'code_sweep'");
+    const off = await run({ [BOOT_CODE_SWEEP_ENV]: "0" });
+    expect(off.rows).toMatchObject([{ status: "failed" }]);
+    expect(off.deps.sweepCodeRoots).not.toHaveBeenCalled();
   });
 });
 

@@ -102,7 +102,7 @@ function scrub(value: unknown): unknown {
   );
 }
 
-async function record(): Promise<Recorded[]> {
+async function record(calls = CALLS, who?: AuthInfo): Promise<Recorded[]> {
   const engine = storage.engine();
   const original = engine.query.bind(engine);
   const out: Recorded[] = [];
@@ -113,10 +113,10 @@ async function record(): Promise<Recorded[]> {
     return original(text, params);
   };
   try {
-    for (const [name, args] of CALLS) {
+    for (const [name, args] of calls) {
       const resolved = Object.fromEntries(Object.entries(args).map(([k, v]) => [k, v === "$factIdB" ? factIdB : v]));
       current = { call: `${name} ${JSON.stringify(args)}`, sql: [], result: null };
-      const res = await dispatchTool(storage, { name, arguments: resolved });
+      const res = await dispatchTool(storage, { name, arguments: resolved }, who ? { authInfo: who } : {});
       current.result = scrub(res);
       out.push(current);
     }
@@ -160,6 +160,19 @@ describe("operator scope parity", () => {
     for (let i = 0; i < expected.length; i++) {
       expect({ call: actual[i]!.call, sql: actual[i]!.sql }).toEqual({ call: expected[i]!.call, sql: expected[i]!.sql });
       expect({ call: actual[i]!.call, result: actual[i]!.result }).toEqual({ call: expected[i]!.call, result: expected[i]!.result });
+    }
+  });
+
+  it("the same searches by a tenant read paragraphs and word votes inside its source only", async () => {
+    const statements = (await record(CALLS.filter(([name]) => name === "search" || name === "query"), auth(A))).flatMap((r) => r.sql);
+    // The neighbour paragraphs, the pages holding each word, the words each voting row holds.
+    for (const [mark, always] of [["WITH hit AS", true], ["held.docs", true], ["AS in_title", false]] as const) {
+      const found = statements.filter((s) => s.text.includes(mark));
+      if (always) expect({ mark, found: found.length > 0 }).toEqual({ mark, found: true });
+      for (const s of found) {
+        expect(s.text).toMatch(/d\.source_id = ANY\(\$\d+::text\[\]\)/);
+        expect(JSON.stringify(s.params)).toContain(JSON.stringify([A]));
+      }
     }
   });
 });

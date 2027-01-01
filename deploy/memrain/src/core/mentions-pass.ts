@@ -37,6 +37,7 @@ import {
   MAX_GAZETTEER_ENTRIES, buildGazetteer, compileGazetteer, gazetteerEnabled, gazetteerFromClaims, isUsablePhrase, loadGazetteerClaims, scanCompiled,
   type CompiledGazetteer,
 } from "./gazetteer.ts";
+import { namedTypes, pageKinds } from "./kinds.ts";
 
 const PAGE_BATCH = 200;
 export const MAX_PASS_PAGES = 200_000;
@@ -100,8 +101,8 @@ export async function previewMentionsPass(storage: Storage, opts: { sourceId?: s
     };
     const live = new Set(entries.map((e) => e.slug));
     const liveEntities = await engine.query<{ slug: string }>(
-      `SELECT slug FROM pages WHERE source_id = $1 AND deleted_at IS NULL AND type IN ('person', 'company')`,
-      [source],
+      `SELECT slug FROM pages WHERE source_id = $1 AND deleted_at IS NULL AND type = ANY($2::text[])`,
+      [source, namedTypes(await pageKinds(engine))],
     );
     for (const r of liveEntities.rows) live.add(r.slug);
     let after = "";
@@ -165,8 +166,8 @@ async function stillNamed(tx: Engine, item: MentionsPassItem, body: string): Pro
     // scope: operator-only the trusted local pass re-reads the names of the pages it planned to link, in their own source
     `SELECT p.slug, n.name FROM pages p
       CROSS JOIN LATERAL (SELECT p.title AS name UNION SELECT pa.alias_norm FROM page_aliases pa WHERE pa.slug = p.slug) n
-      WHERE p.slug = ANY($1::text[]) AND p.source_id = $2 AND p.deleted_at IS NULL AND p.type IN ('person', 'company')`,
-    [item.add, item.source_id],
+      WHERE p.slug = ANY($1::text[]) AND p.source_id = $2 AND p.deleted_at IS NULL AND p.type = ANY($3::text[])`,
+    [item.add, item.source_id, namedTypes(await pageKinds(tx))],
   );
   const claims = new Map<string, Set<string>>();
   for (const row of r.rows) {

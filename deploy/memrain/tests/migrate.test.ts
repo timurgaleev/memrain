@@ -67,6 +67,60 @@ afterEach(() => {
   rmSync(tmp, { recursive: true, force: true });
 });
 
+describe("a database that is not empty", () => {
+  const tables = async (e: Engine) =>
+    (await e.query<{ relname: string }>(
+      `SELECT relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public' AND c.relkind = 'r' ORDER BY 1`,
+    )).rows.map((r) => r.relname);
+
+  it("refuses another program's tables, names them, and changes nothing", async () => {
+    writeFileSync(join(tmp, "001_first.sql"), "CREATE TABLE documents (id int);");
+    writeFileSync(join(tmp, "002_second.sql"), "CREATE TABLE second (id int);");
+    for (const theirs of [
+      `CREATE TABLE users (id int); CREATE TABLE orders (id int);`,
+      // Two common migration tools keep their own table under the same name.
+      `CREATE TABLE migrations (id int, migration text, batch int); CREATE TABLE users (id int);`,
+      `CREATE TABLE migrations (id int, "timestamp" bigint, name text); INSERT INTO migrations VALUES (1, 1, 'Init1'); CREATE TABLE users (id int);`,
+      // A home-made runner's table, with the same column for the time.
+      `CREATE TABLE migrations (version int PRIMARY KEY, applied_at timestamp NOT NULL DEFAULT now()); CREATE TABLE users (id int);`,
+      `CREATE TABLE migrations (id text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now()); CREATE TABLE users (id int);`,
+      `CREATE TABLE migrations (id serial PRIMARY KEY, name text, applied_at timestamptz NOT NULL DEFAULT now()); CREATE TABLE users (id int);`,
+      `CREATE TABLE migrations (id int PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now(), checksum text); CREATE TABLE users (id int);`,
+    ]) {
+      const engine = new PGliteEngine({ dbPath: join(tmp, `db-${Math.random().toString(36).slice(2)}`) });
+      try {
+        await engine.exec(theirs);
+        const before = await tables(engine);
+        await expect(runMigrations(engine, tmp)).rejects.toThrow(/another program.*users/);
+        expect(await tables(engine)).toEqual(before);
+      } finally {
+        await engine.close();
+      }
+    }
+  });
+
+  it("takes an empty database, one of ours without the name column, and one stopped after its first step", async () => {
+    writeFileSync(join(tmp, "001_first.sql"), "CREATE TABLE documents (id int);");
+    writeFileSync(join(tmp, "002_second.sql"), "CREATE TABLE second (id int);");
+    for (const [ours, applied] of [
+      ["SELECT 1", [1, 2]],
+      ["CREATE TABLE migrations (id INTEGER PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()); INSERT INTO migrations (id) VALUES (1); CREATE TABLE documents (id int)", [2]],
+      ["CREATE TABLE migrations (id INTEGER PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), name TEXT)", [1, 2]],
+      ["CREATE SCHEMA other; CREATE TABLE other.users (id int)", [1, 2]],
+      ["CREATE TABLE memrain_bench_marker (nonce text)", [1, 2]],
+    ] as const) {
+      const engine = new PGliteEngine({ dbPath: join(tmp, `db-${Math.random().toString(36).slice(2)}`) });
+      try {
+        await engine.exec(ours);
+        expect((await runMigrations(engine, tmp)).applied.map((a) => a.id)).toEqual([...applied]);
+      } finally {
+        await engine.close();
+      }
+    }
+  });
+});
+
 describe("discoverMigrations", () => {
   it("returns files sorted by numeric id", () => {
     writeFileSync(join(tmp, "010_late.sql"), "-- 010\n");

@@ -49,6 +49,21 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect((await resolve("alice@example.invalid", {}, true)).hits).toEqual([]);
   });
 
+  // Value: protects=a phone number finds its person and nobody else's; fails_when=the number is not matched, is matched by its
+  // tail, or confirms a number the caller may not read; why_new=phones were only matched between contacts; seam=none
+  it("finds a person by phone number, whole number only, where the caller may read the page", async () => {
+    await putPage(db.storage, { slug: "people/phone", title: "Phone Person", compiled_truth: { phone: "+49 (151) 555-0100" } });
+    await putPage(db.storage, { slug: "people/phones", title: "Phones Person", compiled_truth: { phones: ["4915155501010"] } });
+    await putPage(db.storage, { slug: "foreign/phone", title: "Foreign Phone", source_id: "resolve-other", compiled_truth: { phone: "+49 151 5550100" } });
+    for (const query of ["+49 151 5550100", "0049 151 5550100", "49.151.555.0100"]) {
+      for (const exact of [true, false]) expect((await resolve(query, { exact })).hits.map((h: { slug: string }) => h.slug)).toEqual(["people/phone"]);
+    }
+    expect((await resolve("+49 151 5550 1010")).hits.map((h: { slug: string }) => h.slug)).toEqual(["people/phones"]);
+    expect((await resolve("5550100")).hits).toEqual([]);
+    expect((await resolve("+49 151 5550100", {}, true)).hits).toEqual([]);
+    expect((await resolve("+49 151 5550100", { exact: false }, true)).hits).toEqual([]);
+  });
+
   it("adds source-scoped distinct referring-page counts to fuzzy results too", async () => {
     const result = await resolve("alce example", { exact: false });
     expect(result.hits[0]).toMatchObject({ slug: "people/alice", referenced_by_count: 1 });

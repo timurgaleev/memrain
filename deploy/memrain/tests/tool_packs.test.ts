@@ -16,8 +16,8 @@ import { OPERATIONS } from "../src/mcp/operations.ts";
 import { TOOL_DEFS } from "../src/mcp/tool_defs.ts";
 import { STARTER_TOOLS } from "../src/mcp/surface.ts";
 import { dispatchRefusal, OPERATOR_ONLY_TOOLS, visibleToolDefs } from "../src/mcp/visibility.ts";
-import { CORE_TOOLS, packOps, TOOL_PACK_NAMES, TOOL_PACKS, UNLISTED_TOOLS } from "../src/mcp/packs.ts";
-import { __resetPackStateForTests, loadedPacks, loadPack, PACK_STATE_IDLE_TTL_MS, touchPackState } from "../src/mcp/pack-state.ts";
+import { CORE_TOOLS, listedNames, listingBytes, PACK_NAMES, packOps, TOOL_PACK_NAMES, TOOL_PACKS, UNLISTED_TOOLS } from "../src/mcp/packs.ts";
+import { __resetPackStateForTests, loadedPacks, loadPack, loadTools, PACK_STATE_IDLE_TTL_MS, touchPackState } from "../src/mcp/pack-state.ts";
 
 setDefaultTimeout(60000);
 
@@ -85,7 +85,7 @@ describe("partition", () => {
   it("keeps every starter tool in core and the request_tools enum equal to the packs", () => {
     for (const n of STARTER_TOOLS) expect(CORE_TOOLS.has(n), n).toBe(true);
     const op = OPERATIONS.find((o) => o.name === "request_tools")!;
-    expect(op.params["pack"]!.enum).toEqual([...TOOL_PACK_NAMES]);
+    expect(op.params["pack"]!.enum).toEqual([...PACK_NAMES]);
     expect(TOOL_DEFS.find((t) => t.name === "request_tools")!.annotations.readOnlyHint).toBe(true);
   });
 });
@@ -185,6 +185,54 @@ describe("listing", () => {
   });
 });
 
+describe("an Everyday key", () => {
+  // Value: protects=a person's own key can repair a fact and see its to-dos, and request_tools opens nothing the set refuses;
+  // fails_when=the four tools leave the set, or a pack lists or runs a tool outside it; why_new=the set was a dead end; seam=none
+  const everyday = ctxOf(token({ principal: { kind: "pat", id: "70" }, toolSurface: "starter" }));
+
+  it("corrects a fact, adds an event, lists its to-dos and asks for tools", async () => {
+    expect((await call(everyday, "page_put", { slug: "people/everyday", title: "Everyday", markdown_body: "x" })).ok).toBe(true);
+    const fact = await call(everyday, "add_fact", { entity_slug: "people/everyday", fact: "Lives in Riga", visibility: "world" });
+    const fixed = await call(everyday, "correct", { rule: "Use the address in Porto", fact_id: fact.id, corrected_fact: "Lives in Porto" });
+    expect(fixed.error).toBeUndefined();
+    expect((await call(everyday, "add_timeline_event", { slug: "people/everyday", occurred_at: "2026-02-01", event: "Moved" })).ok).toBe(true);
+    expect((await call(everyday, "loops_list", {})).loops).toEqual([]);
+    const names = await listed(everyday);
+    for (const n of ["correct", "add_timeline_event", "loops_list", "request_tools"]) expect(names).toContain(n);
+  });
+
+  it("gets nothing outside the set from request_tools, and is told where more tools come from", async () => {
+    const all = await call(everyday, "request_tools", {});
+    expect(all.packs).toEqual([]);
+    expect(all.note).toContain("tool set");
+    for (const pack of TOOL_PACK_NAMES) expect((await call(everyday, "request_tools", { pack })).tools).toEqual([]);
+    expect((await call(everyday, "request_tools", { tools: ["page_delete"] })).tools).toEqual([]);
+    for (const n of await listed(everyday)) expect(STARTER_TOOLS.has(n), n).toBe(true);
+    expect((await call(everyday, "page_delete", { slug: "people/everyday" })).error).toBe("permission_denied");
+  });
+});
+
+describe("an unknown tool name", () => {
+  // Value: protects=a wrong name leads to the right tool; fails_when=no hint is given, or the hint names a tool this caller is refused;
+  // why_new=the answer was only "call tools/list"; seam=none
+  it("gets the nearest tool this caller may call and the word about request_tools, never a refused one", async () => {
+    const writer = ctxOf(pat("60"));
+    const reader = ctxOf(pat("61", ["read"]));
+    const miss = await call(writer, "pageput", {});
+    expect(miss.error).toBe("not_found");
+    expect(miss.suggestion).toContain("`page_put`");
+    expect(miss.suggestion).toContain("request_tools");
+    expect((await call(writer, "put_page", {})).suggestion).toContain("`page_put`");
+    for (const [ctx, name, hidden] of [[reader, "pageput", "page_put"], [writer, "job_submit", "jobs_submit"], [{ isPublic: true }, "pageput", "page_put"]] as const) {
+      const out = await call(ctx, name, {});
+      expect(out.error).toBe("not_found");
+      expect(JSON.stringify(out)).not.toContain(hidden);
+    }
+    const narrowed = await call(ctxOf(token({ principal: { kind: "pat", id: "62" }, toolSurface: "verbs" })), "pageput", {});
+    expect(JSON.stringify(narrowed)).not.toMatch(/page_put|request_tools/);
+  });
+});
+
 describe("pack state per credential", () => {
   it("keeps two OAuth sessions on one client apart", async () => {
     await call(ctxOf(fam("a")), "request_tools", { pack: "graph" });
@@ -204,20 +252,65 @@ describe("pack state per credential", () => {
     expect(await listed(ctxOf(pat("2")))).not.toContain("chronicle_day");
   });
 
-  it("evicts the oldest pack past the budget and says so; a restart or the idle TTL returns to core", async () => {
+  it("keeps the list under the budget, the oldest pack or tool leaving first; a restart or the idle TTL returns to core", async () => {
     const ctx = ctxOf(pat("3", ["read", "write", "admin", "agent"]));
-    const evicted: string[] = [];
-    for (const pack of TOOL_PACK_NAMES) evicted.push(...(await call(ctx, "request_tools", { pack })).evicted);
-    expect(evicted).toEqual(["code", "takes", "graph"]);
-    const names = await listed(ctx);
-    expect(names).not.toContain("code_def");
-    expect(names).toContain("ontology_get");
+    for (const pack of TOOL_PACK_NAMES) await call(ctx, "request_tools", { pack });
     expect(Buffer.byteLength(JSON.stringify({ tools: (await rpc(ctx, "tools/list")).result.tools }))).toBeLessThanOrEqual(94_000);
+
+    // A budget with room for core, the takes pack and nothing else shows who leaves.
+    const room = listingBytes(listedNames(["takes"]));
+    loadTools("pat:budget", ["find_orphans"], 1, room);
+    expect(loadPack("pat:budget", "chronicle", 2, room).evicted).toEqual([]);
+    expect(loadPack("pat:budget", "takes", 3, room)).toEqual({ loaded: true, evicted: ["find_orphans", "chronicle"], packs: ["takes"] });
+    expect(loadPack("pat:budget", "takes", 4, room - 1).loaded).toBe(false);
 
     expect(loadedPacks("pat:3", Date.now() + PACK_STATE_IDLE_TTL_MS + 1)).toEqual([]);
     await call(ctx, "request_tools", { pack: "code" });
     __resetPackStateForTests();
     expect((await listed(ctx)).filter((n) => !CORE_TOOLS.has(n))).toEqual([]);
+  });
+
+  // Value: protects=a tool asked for by name joins this credential's list alone; fails_when=only its schema comes back, its pack comes
+  // along, or a refused name is listed; why_new=`tools` only described; seam=none
+  it("adds single tools by name to this credential's list, without their pack", async () => {
+    const ctx = ctxOf(pat("20", ["read"]));
+    const r = await call(ctx, "request_tools", { tools: ["find_orphans", "page_get", "jobs_submit"] });
+    expect(r).toMatchObject({ added: ["find_orphans"], evicted: [], notified: false });
+    expect(r.not_callable.map((x: { name: string }) => x.name)).toEqual(["jobs_submit"]);
+    const names = await listed(ctx);
+    expect(names).toContain("find_orphans");
+    expect(names).not.toContain("wanted_pages");
+    expect(names).not.toContain("jobs_submit");
+    expect(await listed(ctxOf(pat("21", ["read"])))).not.toContain("find_orphans");
+    expect((await call(ctx, "request_tools", { tools: ["find_orphans"] })).added).toEqual([]);
+    expect((await call({ isPublic: true }, "request_tools", { tools: ["page_get"] })).added).toEqual([]);
+  });
+
+  // Value: protects=whoami and request_tools tell the list as it is; fails_when=a tool loaded by name is called not listed, or a tool
+  // named beside a pack is dropped; why_new=both looked at whole packs only; seam=none
+  it("says a tool loaded by name is listed, and loads a pack and single tools in one call", async () => {
+    const ctx = ctxOf(pat("23", ["read"]));
+    await call(ctx, "request_tools", { tools: ["find_orphans"] });
+    const who = await call(ctx, "whoami", { explain: ["find_orphans", "wanted_pages"] });
+    expect(who.explain.map((x: { listed: boolean }) => x.listed)).toEqual([true, false]);
+    const r = await call(ctx, "request_tools", { pack: "code", tools: ["takes_search", "code_def", "jobs_submit"] });
+    expect(r).toMatchObject({ pack: "code", loaded: true, added: ["takes_search"] });
+    expect(r.not_callable.map((x: { name: string }) => x.name)).toEqual(["jobs_submit"]);
+    const names = await listed(ctx);
+    for (const n of ["code_def", "takes_search", "find_orphans"]) expect(names).toContain(n);
+    expect(names).not.toContain("list_takes");
+  });
+
+  it("gives every tool of the catalogue one line", async () => {
+    const all = await call(ctxOf(pat("22", ["read"])), "request_tools", {});
+    for (const p of all.packs) {
+      expect(p.about).toHaveLength(p.tools.length);
+      p.about.forEach((line: string, i: number) => {
+        expect(line.startsWith(`${p.tools[i]}: `)).toBe(true);
+        expect(line.length).toBeGreaterThan(p.tools[i].length + 20);
+        expect(line.length).toBeLessThanOrEqual(p.tools[i].length + 142);
+      });
+    }
   });
 
   it("counts any request as activity for the idle TTL", () => {

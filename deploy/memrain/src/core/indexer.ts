@@ -33,6 +33,7 @@ import {
   hasCurrentQuarantineOverride,
   isNewQuarantineVerdict,
   parseQuarantineOverride,
+  quarantineOverrideBinding,
   quarantineVerdictOf,
   withQuarantineOverride,
   type QuarantineVerdict,
@@ -45,6 +46,8 @@ import {
   resolveSanityThresholds,
   resolveOperatorLiterals,
   resolveDisabledPatterns,
+  junkPatternsEnabled,
+  skippedPatterns,
   ContentSanityBlockError,
   type ContentSanityResult,
 } from "./content-sanity.ts";
@@ -366,7 +369,8 @@ async function indexDocumentBody(
   // / embed_skip markers BEFORE embedding so scraper junk, oversize dumps, and
   // markup-heavy boilerplate can't enter the vector index. Junk is HIDDEN
   // (quarantine + embed_skip) by default; `MEMRAIN_SANITY_DISPOSITION=reject`
-  // turns it into an explicit hard-block error. Oversize soft-blocks (embed_skip
+  // turns it into an explicit hard-block error. The built-in patterns are off
+  // until the operator turns them on; operator literals always run. Oversize soft-blocks (embed_skip
   // + content_flag); markup-heavy flags. Kill switch: `MEMRAIN_NO_SANITY=1`.
   let frontmatter = baseFrontmatter;
   let sanityTrip: ContentSanityResult | null = null;
@@ -377,14 +381,22 @@ async function indexDocumentBody(
       (typeof baseFrontmatter["title"] === "string"
         ? (baseFrontmatter["title"] as string)
         : "");
-    let sanity = assessContentSanity({
+    const assess = (disabled_patterns: ReadonlySet<string>) => assessContentSanity({
       body: sanityBody,
       title: sanityTitle,
       page_kind: baseFrontmatter["kind"] === "code" ? "code" : undefined,
       extra_literals: resolveOperatorLiterals(),
-      disabled_patterns: resolveDisabledPatterns(),
+      disabled_patterns,
       ...resolveSanityThresholds(),
     });
+    let sanity = assess(skippedPatterns());
+    // Hidden while the built-in patterns ran: the same text stays hidden when a
+    // sweep indexes it again, because showing it pays for its embedding. An edit
+    // or `memrain quarantine clear` brings it back.
+    if (!sanity.shouldQuarantine && !junkPatternsEnabled()) {
+      const before = assess(resolveDisabledPatterns());
+      if (before.shouldQuarantine && (await heldUnchanged(storage, id, sanityTitle, sanityBody))) sanity = before;
+    }
     // An operator's `quarantine clear` keeps holding while the title and body
     // it was bound to are unchanged. The incoming header can carry it only
     // from a trusted caller (remote writes had it stripped above); otherwise
@@ -809,6 +821,22 @@ async function indexDocumentBody(
     ...(quarantined ? { quarantined } : {}),
     ...(deferredChunks > 0 ? { embeddingDeferred: deferredChunks } : {}),
   };
+}
+
+/** Whether the stored document is hidden by a built-in junk pattern with this same title and text. */
+async function heldUnchanged(storage: Storage, id: string, title: string, body: string): Promise<boolean> {
+  // scope: upstream the document this write is about to replace; only a yes or no leaves it
+  const r = await storage.engine().query<{ title: string | null; fm_title: string | null; body: string | null }>(
+    `SELECT d.title, d.frontmatter->>'title' AS fm_title,
+            (SELECT string_agg(c.content, E'\\n\\n' ORDER BY c.chunk_index) FROM chunks c
+              WHERE c.document_id = d.id AND c.chunk_source IS DISTINCT FROM 'fenced_code') AS body
+       FROM documents d
+      WHERE d.id = $1 AND d.frontmatter->'quarantine'->>'reason' = 'junk_pattern'`,
+    [id],
+  );
+  const held = r.rows[0];
+  return !!held && quarantineOverrideBinding(held.title ?? held.fm_title, held.body ?? "") ===
+    quarantineOverrideBinding(title, body);
 }
 
 async function storedFrontmatter(

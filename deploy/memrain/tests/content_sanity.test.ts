@@ -140,10 +140,12 @@ describe("indexDocument content-sanity wiring", () => {
     tmp = mkdtempSync(join(tmpdir(), "memrain-sanity-"));
     storage = new Storage({ dbPath: join(tmp, "db") });
     await storage.init();
+    process.env.MEMRAIN_CONTENT_SANITY_JUNK_PATTERNS = "1";
   });
   afterEach(async () => {
     await storage.close();
     rmSync(tmp, { recursive: true, force: true });
+    delete process.env.MEMRAIN_CONTENT_SANITY_JUNK_PATTERNS;
     delete process.env.MEMRAIN_SANITY_DISPOSITION;
     delete process.env.MEMRAIN_NO_SANITY;
     delete process.env.MEMRAIN_CONTENT_SANITY_DISABLE;
@@ -168,7 +170,34 @@ describe("indexDocument content-sanity wiring", () => {
     return r.rows[0]?.frontmatter ?? {};
   }
 
-  it("hides scraper junk (quarantine + embed_skip) by default", async () => {
+  const NOTE = "# Portal\n\nAccess denied when I open the portal. Anna asks the provider on Monday.";
+  const write = (text: string, calls: string[] = []) =>
+    indexDocument(storage, { sourcePath: "/note.md", text }, {
+      embedFn: (t) => { calls.push(t); return embedFn(t); }, inferFrontmatter: false,
+    });
+
+  it("keeps a note that mentions an error page searchable unless the patterns are turned on", async () => {
+    delete process.env.MEMRAIN_CONTENT_SANITY_JUNK_PATTERNS;
+    await write(NOTE);
+    expect(isQuarantined(await frontmatterOf("/note.md"))).toBe(false);
+    expect(isEmbedSkipped(await frontmatterOf("/note.md"))).toBe(false);
+  });
+
+  it("does not bring back a page hidden earlier until its text changes, so no sweep pays for it", async () => {
+    await write(NOTE);
+    expect(isQuarantined(await frontmatterOf("/note.md"))).toBe(true);
+    delete process.env.MEMRAIN_CONTENT_SANITY_JUNK_PATTERNS;
+    const calls: string[] = [];
+    await write(NOTE, calls);
+    expect(isQuarantined(await frontmatterOf("/note.md"))).toBe(true);
+    expect(calls).toEqual([]);
+    expect(await quarantineAudit()).toHaveLength(1);
+    await write(`${NOTE}\n\nFixed on Tuesday.`, calls);
+    expect(isQuarantined(await frontmatterOf("/note.md"))).toBe(false);
+    expect(calls.length).toBeGreaterThan(0);
+  });
+
+  it("hides scraper junk (quarantine + embed_skip) once the patterns are on", async () => {
     await indexDocument(
       storage,
       { sourcePath: "/junk.md", text: JUNK },

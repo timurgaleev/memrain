@@ -130,6 +130,8 @@ export const BRAIN_CHECK_NAMES: ReadonlySet<string> = new Set([
   "write-gate-holds-stranded",
   "trust-tiers",
   "derived-unpriced-model",
+  "abandoned-threads",
+  "calibration-freshness",
 ]);
 
 /** Infrastructure / setup — "can the brain run here at all?" */
@@ -267,4 +269,15 @@ export function categorize(name: string): CheckCategory {
 /** Test-only: reset the once-per-process warn guard. */
 export function _resetCategoryWarnings(): void {
   warned.clear();
+}
+
+/**
+ * The lines one reader of the health checks is told. `reads` names the sources
+ * an app may read: a line of another source, or of an unknown one, is only
+ * counted; `source: null` is the brain itself, told to everyone. Unset is the operator, who is told every line.
+ */
+export function linesFor(lines: readonly { source: string | null | undefined; text: string }[], reads?: ReadonlySet<string>, what = ""): string[] {
+  const told = reads === undefined ? lines : lines.filter((l) => l.source === null || (l.source !== undefined && reads.has(l.source)));
+  const more = lines.length - told.length;
+  return [...told.map((l) => l.text), ...(more > 0 ? [`${more} more ${what}in spaces this app does not read`] : [])];
 }

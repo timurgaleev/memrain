@@ -4,6 +4,7 @@
  */
 import type { Engine } from "./engine/interface.ts";
 import { OperationError } from "./operation-error.ts";
+import { OWN_TEXT_END } from "./own-text.ts";
 import { lockPageSlugs } from "./pages.ts";
 
 /** What a part's truth says it belongs to. */
@@ -21,21 +22,21 @@ const OWN_MARK = `COALESCE(${BY_IMPORT} AND v.body_snapshot = '' AND v.compiled_
 /**
  * Of `slugs`, the live pages, told by their versions since the page began (its last deletion nobody undid), never by its
  * truth, which anyone can copy. `part`: `owner`'s import wrote it, so the import may write it again, also after a person
- * edited it. `untouched`: nobody else wrote it, so it may be deleted.
+ * edited it. `untouched`: nobody else wrote it and it holds no note an import brought along, so it may be deleted.
  */
 export async function partPages(db: Engine, sourceId: string, owner: PartOwner, slugs: readonly string[]): Promise<Array<{ slug: string; part: boolean; untouched: boolean }>> {
   if (slugs.length === 0) return [];
   // scope: upstream addresses an import of this source writes or gives up; only the address leaves it
   const r = await db.query<{ slug: string; part: boolean; untouched: boolean }>(
     `SELECT p.slug, p.source_id = $2 AND bool_or(${OWN}) AS part,
-            p.source_id = $2 AND bool_or(${OWN}) AND bool_and(${OWN} OR ${OWN_MARK}) AS untouched
+            p.source_id = $2 AND bool_or(${OWN}) AND bool_and(${OWN} OR ${OWN_MARK}) AND strpos(p.markdown_body, $6) = 0 AS untouched
        FROM pages p LEFT JOIN page_versions v ON v.slug = p.slug AND v.version_n > COALESCE((
               SELECT MAX(d.version_n) FROM page_versions d JOIN page_versions s ON s.slug = d.slug AND s.version_n = d.version_n + 1
                WHERE d.slug = p.slug AND d.body_snapshot = '' AND d.compiled_truth_snapshot ? 'deleted_at'
                  AND NOT (s.body_snapshot = '' AND s.compiled_truth_snapshot ? 'restored_at')), 0)
       WHERE p.slug = ANY($1::text[]) AND p.deleted_at IS NULL
       GROUP BY p.slug, p.source_id ORDER BY p.slug COLLATE "C"`,
-    [slugs, sourceId, owner.key, owner.value, PART_WRITERS[owner.key]],
+    [slugs, sourceId, owner.key, owner.value, PART_WRITERS[owner.key], OWN_TEXT_END],
   );
   return r.rows;
 }

@@ -20,7 +20,7 @@
  * fact written before migration 158 counts at the tier its evidence gives it.
  */
 import type { Engine } from "./engine/interface.ts";
-import { supersededValidUntilSql } from "./fact-validity.ts";
+import { followedFromSql, supersededValidUntilSql } from "./fact-validity.ts";
 import { factRankSql, principalTier, tierOfRank, trustRank, type TrustTier } from "./trust-tier.ts";
 import { forgetInTx } from "./facts-recall.ts";
 import { deadlockSafeTransaction } from "./retry.ts";
@@ -95,6 +95,17 @@ export async function contestIfLessTrusted(
   }
   if (id === undefined) throw new Error("trust proposal insert conflicted but no pending row was found");
   return { proposal_id: Number(id), fact_id: input.oldId };
+}
+
+/** Of these facts, the ones no more trusted than a fact or a writer: what it may end. */
+export async function noMoreTrustedThan(tx: Queryable, ids: readonly number[], by: { factId: number } | { principal: string | null }): Promise<number[]> {
+  if (ids.length === 0) return [];
+  const tiers = await factTiers(tx, "factId" in by ? [...ids, by.factId] : ids);
+  const own = "factId" in by ? tiers.get(by.factId) : principalTier(by.principal);
+  return ids.filter((id) => {
+    const tier = tiers.get(id);
+    return own !== undefined && tier !== undefined && trustRank(own) >= trustRank(tier);
+  });
 }
 
 /**
@@ -400,14 +411,15 @@ async function readProposals(q: Queryable, opts: ListTrustProposalsOptions, afte
 interface LockedFact { id: number; live: boolean; open: boolean; valid_from: string | null }
 
 async function lockFacts(tx: Queryable, ids: readonly number[]): Promise<Map<number, LockedFact>> {
-  const r = await tx.query<{ id: number; forgotten_at: string | null; valid_until: string | null; valid_from: string | null }>(
+  const r = await tx.query<{ id: number; forgotten_at: string | null; open: boolean; valid_from: string | null }>(
     // scope: operator-only the two facts one proposal names
-    `SELECT id, forgotten_at::text AS forgotten_at, valid_until::text AS valid_until, valid_from::text AS valid_from
+    `SELECT id, forgotten_at::text AS forgotten_at, valid_from::text AS valid_from,
+            forgotten_at IS NULL AND (valid_until IS NULL OR valid_until > CURRENT_DATE) AS open
        FROM entity_facts WHERE id = ANY($1::bigint[]) ORDER BY id FOR UPDATE`,
     [[...ids]],
   );
   return new Map(r.rows.map(x => [Number(x.id), {
-    id: Number(x.id), live: x.forgotten_at === null, open: x.forgotten_at === null && x.valid_until === null, valid_from: x.valid_from,
+    id: Number(x.id), live: x.forgotten_at === null, open: x.open, valid_from: x.valid_from,
   }]));
 }
 
@@ -459,7 +471,7 @@ export async function decideTrustProposal(
       if (ontology) {
         await tx.query(`UPDATE entity_facts SET dim_status = 'active' WHERE id = $1`, [newId]);
         await tx.query(
-          `UPDATE entity_facts SET valid_until = ${supersededValidUntilSql(2)}, superseded_by = $3 WHERE id = $1 AND valid_until IS NULL`,
+          `UPDATE entity_facts SET valid_until = ${followedFromSql(2)}, superseded_by = $3 WHERE id = $1`,
           [oldId, newFact!.valid_from, newId],
         );
       } else {

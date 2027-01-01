@@ -23,6 +23,7 @@
 import { extname } from "node:path";
 import { looksBinary } from "./binary-guard.ts";
 import { wellFormForText } from "./well-form.ts";
+import { decodeCharset } from "./connectors/mime-text.ts";
 import { ExtractFailure, type ExtractFailureCode, type ExtractLimits, TextBudget } from "./file-extract/budget.ts";
 import { CompoundFile, isCompoundFile } from "./file-extract/cfb.ts";
 import { extractDoc } from "./file-extract/doc.ts";
@@ -292,7 +293,7 @@ async function run(found: Detected, bytes: Uint8Array, budget: TextBudget): Prom
     case "svg":
       return extractSvg(bytes, budget);
     case "text":
-      budget.push(decodeUtf8(bytes));
+      budget.push(decodeText(bytes));
       return 1;
     default:
       throw new ExtractFailure("corrupt", "the document could not be opened");
@@ -312,12 +313,27 @@ function extractCompound(cfb: CompoundFile, format: CompoundFormat, budget: Text
   }
 }
 
-function decodeUtf8(bytes: Uint8Array): string {
-  return new TextDecoder("utf-8", { ignoreBOM: false }).decode(bytes);
+/**
+ * A text file's characters. One that is not UTF-8 was most likely saved by an
+ * older Windows program: windows-1251 when it holds runs of its letters
+ * (Cyrillic), else windows-1252 (ä, ö, ü, ß). A UTF-8 file with a damaged
+ * byte stays UTF-8.
+ */
+export function decodeText(bytes: Uint8Array): string {
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    // Not clean UTF-8.
+  }
+  const text = new TextDecoder("utf-8").decode(bytes);
+  if ((text.match(/[^\0-\x7F\uFFFD]/g)?.length ?? 0) >= (text.match(/\uFFFD/g)?.length ?? 0)) return text;
+  const western = new TextDecoder("windows-1252").decode(bytes);
+  // shortcut: other scripts' code pages (Greek, Turkish) read as one of these two, add them when such a file is seen.
+  return /[\xC0-\xFF]{3}/.test(western) ? decodeCharset(bytes, "windows-1251") : western;
 }
 
 function extractCsv(bytes: Uint8Array, budget: TextBudget): number {
-  const lines = decodeUtf8(bytes).split(/\r?\n/);
+  const lines = decodeText(bytes).split(/\r?\n/);
   if (lines.length > budget.limits.maxRows) budget.markTruncated();
   budget.push(lines.slice(0, budget.limits.maxRows).join("\n"));
   return 1;
@@ -325,7 +341,7 @@ function extractCsv(bytes: Uint8Array, budget: TextBudget): number {
 
 /** The text an SVG shows (file-extract/svg.ts); a malformed prolog is refused. */
 function extractSvg(bytes: Uint8Array, budget: TextBudget): number {
-  const xml = decodeUtf8(bytes);
+  const xml = decodeText(bytes);
   const start = xmlBodyStart(xml);
   if (start < 0) throw new ExtractFailure("corrupt", "the SVG's prolog is malformed");
   extractSvgText(xml.slice(start), budget);
@@ -339,7 +355,7 @@ const HTML_BLOCKS = new Set([
 ]);
 
 function extractHtml(bytes: Uint8Array, budget: TextBudget): number {
-  extractHtmlText(decodeUtf8(bytes), budget);
+  extractHtmlText(decodeText(bytes), budget);
   return 1;
 }
 

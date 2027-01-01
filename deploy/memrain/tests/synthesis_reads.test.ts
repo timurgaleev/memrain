@@ -70,6 +70,6 @@ describe("getCalibrationProfile", () => {
   it("returns the latest profile", async () => {
     const p = await getCalibrationProfile(storage.engine());
     expect(p?.total_graded).toBe(10);
-    expect(p?.accuracy).toBeCloseTo(0.7, 5);
+    expect(p?.accuracy).toBeCloseTo(7 / 9, 5); // right / (right + wrong), whatever an older release stored
   });
 });

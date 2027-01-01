@@ -33,6 +33,26 @@ export interface GithubItem {
   closed_at: string | null;
   is_pull_request: boolean;
   merged_at: string | null;
+  /** How many comments GitHub counts under it; reviews are not in the number. */
+  comments: number;
+}
+
+/** One comment, review, or comment on a line of a pull request. */
+export interface GithubRemark {
+  author: string | null;
+  at: string | null;
+  /** A review's verdict, or the file and line a comment is on. */
+  about: string | null;
+  body: string;
+}
+
+/** What people wrote under an item (github-comments.ts). `unread`, `cut`: lists GitHub refused, or that were longer than what is read. */
+export interface GithubTalk {
+  comments: GithubRemark[];
+  reviews: GithubRemark[];
+  lineComments: GithubRemark[];
+  unread: string[];
+  cut: string[];
 }
 
 export interface RenderedItem {
@@ -253,6 +273,7 @@ export function parseGithubItem(raw: unknown): GithubItem | null {
     closed_at: str(o["closed_at"]),
     is_pull_request: pr !== null && pr !== undefined && typeof pr === "object",
     merged_at: str(pr?.["merged_at"]),
+    comments: typeof o["comments"] === "number" ? o["comments"] : 0,
   };
 }
 
@@ -260,11 +281,35 @@ function day(iso: string | null): string {
   return iso === null ? "n/a" : iso.slice(0, 10);
 }
 
+/** The sections under an item's description. Written by whoever may comment, so scanned and defused like it; `#n` links, but closes nothing. */
+function talkLines(talk: GithubTalk, base: string, where: string, findings: SecretFinding[]): string[] {
+  const safe = (text: string): string => {
+    const r = guardSecrets(text, where);
+    findings.push(...r.findings);
+    return neutralizeOutsideText(r.text);
+  };
+  const lines: string[] = [];
+  for (const [title, remarks] of [["Comments", talk.comments], ["Reviews", talk.reviews], ["Review comments", talk.lineComments]] as const) {
+    if (remarks.length === 0) continue;
+    lines.push("", `## ${title}`);
+    for (const r of remarks) {
+      const head = [r.author ?? "ghost", r.about, r.at].filter((p) => p !== null).join(" · ");
+      lines.push("", `### ${safe(head).replace(/\s+/g, " ")}`);
+      const text = safe(r.body);
+      if (text !== "") lines.push("", linkIssueRefs(text, base, findIssueRefs(text)));
+    }
+  }
+  if (talk.unread.length > 0) lines.push("", `_GitHub did not let Memrain read the ${talk.unread.join(", ")}._`);
+  if (talk.cut.length > 0) lines.push("", `_Only the oldest part of the ${talk.cut.join(", ")} is here; the rest is on GitHub._`);
+  return lines;
+}
+
 /**
- * Render one item. Throws SecretRejectedError under the `reject` disposition
- * when the title, body, a label or the author carries a credential.
+ * Render one item, with what people wrote under it when `talk` is given.
+ * Throws SecretRejectedError under the `reject` disposition when the title,
+ * body, a label, the author or a comment carries a credential.
  */
-export function renderItem(owner: string, repo: string, item: GithubItem, base: string = repoSlugBase(owner, repo)): RenderedItem {
+export function renderItem(owner: string, repo: string, item: GithubItem, base: string = repoSlugBase(owner, repo), talk?: GithubTalk): RenderedItem {
   const slug = item.is_pull_request ? pullSlug(base, item.number) : issueSlug(base, item.number);
   const where = `github item '${slug}'`;
   const title = guardSecrets(item.title, where);
@@ -314,6 +359,7 @@ export function renderItem(owner: string, repo: string, item: GithubItem, base: 
   }
   lines.push(`- Link: ${url}`, "");
   lines.push(bodyText.trim() === "" ? "_No description._" : linkIssueRefs(bodyText, base, refs));
+  if (talk !== undefined) lines.push(...talkLines(talk, base, where, findings));
 
   const truth: Record<string, unknown> = {
     provider: "github",
@@ -330,6 +376,14 @@ export function renderItem(owner: string, repo: string, item: GithubItem, base: 
     url,
     closes,
   };
+  // Says the comments were read, so a page without it is one from before they were. The other two are what the next
+  // reading is compared with (github-comments.ts, storedItems).
+  if (talk !== undefined) {
+    truth["comments"] = talk.comments.length + talk.reviews.length + talk.lineComments.length;
+    truth["comments_counted"] = item.comments;
+    truth["comment_lists"] = ([["comments", talk.comments], ["reviews", talk.reviews], ["review comments", talk.lineComments]] as const)
+      .flatMap(([name, entries]) => (entries.length > 0 ? [name] : []));
+  }
   if (item.is_pull_request) truth["aliases"] = [issueSlug(base, item.number)];
   truth[OUTSIDE_NEUTRALIZED] = 1;
 

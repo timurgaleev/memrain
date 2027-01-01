@@ -151,8 +151,7 @@ export function buildTuneRecommendations(
         suggested: "tokenmax",
         reason:
           `Avg ${dropPerCall.toFixed(1)} results dropped per search by the ` +
-          `${bundleBudget}-token budget. tokenmax removes the cap (note: it also ` +
-          `turns on paid query expansion).`,
+          `${bundleBudget}-token budget. tokenmax removes the cap.`,
         apply_command: "memrain config set MEMRAIN_SEARCH_MODE tokenmax",
       });
     }
@@ -177,17 +176,15 @@ export function buildTuneRecommendations(
     });
   }
 
-  // 3. tokenmax pays a Haiku expansion call per query — balanced keeps the
-  //    deterministic + rerank stages without that per-query spend.
-  if (mode === "tokenmax") {
+  // 3. Query expansion is a model call per search that no level turns on.
+  if (env["MEMRAIN_QUERY_EXPANSION"] === "1") {
     recs.push({
-      knob: "MEMRAIN_SEARCH_MODE",
-      current: "tokenmax",
-      suggested: "balanced",
+      knob: "MEMRAIN_QUERY_EXPANSION",
+      current: "1",
+      suggested: "(unset)",
       reason:
-        "tokenmax runs paid LLM query expansion on every search. balanced keeps " +
-        "rerank/graph/cosine/relational with a 12000-token cap and no per-query expansion spend.",
-      apply_command: "memrain config set MEMRAIN_SEARCH_MODE balanced",
+        "MEMRAIN_QUERY_EXPANSION=1 pays for a model call on every search, with no measured gain.",
+      apply_command: "memrain config unset MEMRAIN_QUERY_EXPANSION",
     });
   }
 

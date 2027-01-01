@@ -27,6 +27,7 @@
 import { randomUUID } from "node:crypto";
 import type { Engine } from "./engine/interface.ts";
 import { canonicalKey, isRuntimeConfigKey, isSensitiveConfigKey, listRuntimeConfig } from "./runtime-config.ts";
+import { NIGHT_SWITCHES } from "./night-at-update.ts";
 import { GUARD_KEYS, guardRank, settingDef } from "./settings-registry.ts";
 import { dbConfigDisabled } from "./settings-effective.ts";
 
@@ -100,6 +101,8 @@ function keepStored(canon: string, now: StoredRow | null, then: StoredRow | null
     const b = guardRank(canon, then?.value ?? null);
     return a === null || b === null || a >= b;
   }
+  // A safe start runs no overnight step that was switched off.
+  if (NIGHT_SWITCHES.has(canon)) return now !== null && ["0", "false"].includes(now.value);
   // A rotated or removed credential is never brought back, and a spend cap never rises.
   if (isSensitiveConfigKey(canon)) return true;
   if (USD_RE.test(canon)) return usdCap(now) <= usdCap(then);

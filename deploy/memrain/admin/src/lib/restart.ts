@@ -1,7 +1,7 @@
 // The admin's "Restart Memrain" flow (http/admin-settings.ts, core/settings-boot.ts).
 // No DOM here, so the root test runner can load it.
 
-/** /health must stay ok this long after coming back before the operator is sent to sign in. */
+/** /health must stay ok this long after coming back before the page loads again. */
 export const RESTART_STABLE_MS = 5_000;
 /** After this long without Memrain back, the screen says so. */
 export const RESTART_TIMEOUT_MS = 120_000;
@@ -30,8 +30,7 @@ export function startRestartWatch(now: number, from?: RestartWatch): RestartWatc
 
 /**
  * One /health answer. Only a down→up transition followed by 5 s of ok counts
- * as back. `newProcess`: the admin session is gone (sessions live in memory),
- * so a new process answers; that stands in for an outage the polls missed.
+ * as back. `newProcess` (isNewProcess) stands in for an outage the polls missed.
  */
 export function observeHealth(w: RestartWatch, ok: boolean, now: number, seen: { newProcess?: boolean } = {}): RestartWatch {
   if (w.phase === "back" || w.phase === "stuck") return w;
@@ -44,6 +43,13 @@ export function observeHealth(w: RestartWatch, ok: boolean, now: number, seen: {
     next = { ...w, downSeen, okSince, phase: now - okSince >= RESTART_STABLE_MS ? "back" : "settling" };
   }
   return next.phase !== "back" && now - w.since >= RESTART_TIMEOUT_MS ? { ...next, phase: "stuck" } : next;
+}
+
+/** Whether what `/admin/api/system` answered comes from another process than the one that started at `startedAt`. A 401: this sign-in did not outlive the restart. */
+export function isNewProcess(status: number, body: unknown, startedAt: string): boolean {
+  if (status === 401) return true;
+  const now = (body as { started_at?: unknown } | null)?.started_at;
+  return typeof now === "string" && now !== startedAt;
 }
 
 /** Why the Restart button is off here, or null when it is offered. */

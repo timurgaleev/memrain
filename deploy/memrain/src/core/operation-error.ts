@@ -72,8 +72,16 @@ export type OperationErrorClass =
   | "limit"
   | "transient";
 
+/**
+ * What the calling app does next, without knowing the code: change the call,
+ * read the current state and try again, wait and send the same call, or ask
+ * the person it works for.
+ */
+export type OperationErrorStep = "fix_call" | "read_again" | "wait" | "ask_user";
+
 export interface OperationErrorTraits {
   errorClass: OperationErrorClass;
+  nextStep: OperationErrorStep;
   /** True when sending the SAME request again later can succeed. */
   retryable: boolean;
 }
@@ -82,37 +90,37 @@ export interface OperationErrorTraits {
 // the typecheck. `version_conflict` and `budget_exhausted` are not retryable:
 // the same request fails again until the caller re-reads or the cap resets.
 const OPERATION_ERROR_TRAITS: Record<OperationErrorCode, OperationErrorTraits> = {
-  budget_exhausted: { errorClass: "limit", retryable: false },
-  conflict: { errorClass: "conflict", retryable: false },
-  link_interval_conflict: { errorClass: "conflict", retryable: false },
-  db_busy: { errorClass: "transient", retryable: true },
-  db_timeout: { errorClass: "transient", retryable: true },
-  embedding_failed: { errorClass: "transient", retryable: true },
-  edit_invalid: { errorClass: "invalid_request", retryable: false },
-  edit_no_match: { errorClass: "invalid_request", retryable: false },
-  edit_ambiguous_match: { errorClass: "invalid_request", retryable: false },
-  edit_protected_span: { errorClass: "invalid_request", retryable: false },
-  importer_managed: { errorClass: "refused", retryable: false },
-  insufficient_scope: { errorClass: "permission", retryable: false },
-  invalid_params: { errorClass: "invalid_request", retryable: false },
-  mass_delete_refused: { errorClass: "refused", retryable: false },
-  not_found: { errorClass: "not_found", retryable: false },
-  page_shrink_refused: { errorClass: "refused", retryable: false },
-  page_too_large: { errorClass: "invalid_request", retryable: false },
-  permission_denied: { errorClass: "permission", retryable: false },
-  precondition_required: { errorClass: "invalid_request", retryable: false },
-  rate_limited: { errorClass: "limit", retryable: true },
-  request_in_progress: { errorClass: "conflict", retryable: true },
-  requester_scope_required: { errorClass: "permission", retryable: false },
-  result_too_large: { errorClass: "invalid_request", retryable: false },
-  root_missing: { errorClass: "not_found", retryable: false },
-  storage_error: { errorClass: "transient", retryable: true },
-  tenant_limit_reached: { errorClass: "limit", retryable: false },
-  tenant_suspended: { errorClass: "refused", retryable: false },
-  trust_lowering_refused: { errorClass: "refused", retryable: false },
-  unsupported: { errorClass: "invalid_request", retryable: false },
-  version_conflict: { errorClass: "conflict", retryable: false },
-  version_not_found: { errorClass: "not_found", retryable: false },
+  budget_exhausted: { errorClass: "limit", retryable: false, nextStep: "ask_user" },
+  conflict: { errorClass: "conflict", retryable: false, nextStep: "read_again" },
+  link_interval_conflict: { errorClass: "conflict", retryable: false, nextStep: "read_again" },
+  db_busy: { errorClass: "transient", retryable: true, nextStep: "wait" },
+  db_timeout: { errorClass: "transient", retryable: true, nextStep: "wait" },
+  embedding_failed: { errorClass: "transient", retryable: true, nextStep: "wait" },
+  edit_invalid: { errorClass: "invalid_request", retryable: false, nextStep: "fix_call" },
+  edit_no_match: { errorClass: "invalid_request", retryable: false, nextStep: "read_again" },
+  edit_ambiguous_match: { errorClass: "invalid_request", retryable: false, nextStep: "fix_call" },
+  edit_protected_span: { errorClass: "invalid_request", retryable: false, nextStep: "fix_call" },
+  importer_managed: { errorClass: "refused", retryable: false, nextStep: "ask_user" },
+  insufficient_scope: { errorClass: "permission", retryable: false, nextStep: "ask_user" },
+  invalid_params: { errorClass: "invalid_request", retryable: false, nextStep: "fix_call" },
+  mass_delete_refused: { errorClass: "refused", retryable: false, nextStep: "ask_user" },
+  not_found: { errorClass: "not_found", retryable: false, nextStep: "fix_call" },
+  page_shrink_refused: { errorClass: "refused", retryable: false, nextStep: "read_again" },
+  page_too_large: { errorClass: "invalid_request", retryable: false, nextStep: "fix_call" },
+  permission_denied: { errorClass: "permission", retryable: false, nextStep: "ask_user" },
+  precondition_required: { errorClass: "invalid_request", retryable: false, nextStep: "read_again" },
+  rate_limited: { errorClass: "limit", retryable: true, nextStep: "wait" },
+  request_in_progress: { errorClass: "conflict", retryable: true, nextStep: "wait" },
+  requester_scope_required: { errorClass: "permission", retryable: false, nextStep: "ask_user" },
+  result_too_large: { errorClass: "invalid_request", retryable: false, nextStep: "fix_call" },
+  root_missing: { errorClass: "not_found", retryable: false, nextStep: "ask_user" },
+  storage_error: { errorClass: "transient", retryable: true, nextStep: "wait" },
+  tenant_limit_reached: { errorClass: "limit", retryable: false, nextStep: "ask_user" },
+  tenant_suspended: { errorClass: "refused", retryable: false, nextStep: "ask_user" },
+  trust_lowering_refused: { errorClass: "refused", retryable: false, nextStep: "ask_user" },
+  unsupported: { errorClass: "invalid_request", retryable: false, nextStep: "fix_call" },
+  version_conflict: { errorClass: "conflict", retryable: false, nextStep: "read_again" },
+  version_not_found: { errorClass: "not_found", retryable: false, nextStep: "read_again" },
 };
 
 export function operationErrorTraits(code: OperationErrorCode): OperationErrorTraits {
@@ -124,6 +132,7 @@ export interface PublicErrorEnvelope {
   error: OperationErrorCode;
   error_class: OperationErrorClass;
   retryable: boolean;
+  next_step: OperationErrorStep;
   suggestion?: string;
   docs?: string;
 }
@@ -150,8 +159,8 @@ export class OperationError extends Error {
    * fields are omitted so the JSON stays tight.
    */
   toEnvelope(isPublic: boolean): PublicErrorEnvelope | InternalErrorEnvelope {
-    const { errorClass, retryable } = operationErrorTraits(this.code);
-    const base: PublicErrorEnvelope = { error: this.code, error_class: errorClass, retryable };
+    const { errorClass, retryable, nextStep } = operationErrorTraits(this.code);
+    const base: PublicErrorEnvelope = { error: this.code, error_class: errorClass, retryable, next_step: nextStep };
     if (this.suggestion !== undefined) base.suggestion = this.suggestion;
     if (this.docs !== undefined) base.docs = this.docs;
     if (isPublic) return base;

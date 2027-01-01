@@ -153,6 +153,19 @@ describe("advisor collectChronicle", () => {
     expect(conflict).toBeDefined();
     expect(conflict!.severity).toBe("medium");
     expect(conflict!.fix_command).toBe("ontology_conflicts");
+    expect(conflict!.detail).toContain('people/x, role: "advisor" or "founder".');
+  });
+
+  // Value: protects=a diary that stays out of advice; fails_when=the advice names a conflict one side of which a diary
+  // says; why_new=it gave only a number until now; seam=none
+  it("counts a disagreement with a diary and names neither side", async () => {
+    await seedOpen("people/quiet", "calm", "meetings/q");
+    await seedOpen("people/quiet", "worried", "life/diary/2026-06-02");
+    const conflict = (await collectChronicle.collect(ctx(["default"]))).find((f) => f.id === "ontology_conflicts")!;
+    expect(conflict.title).toContain("2 traits");
+    expect(conflict.detail).toContain("1 more.");
+    expect(conflict.detail).not.toMatch(/quiet|worried|calm/);
+    await storage.raw().query("DELETE FROM entity_facts WHERE entity_slug = 'people/quiet'");
   });
 
   it("does not surface another tenant's conflict", async () => {
@@ -162,7 +175,7 @@ describe("advisor collectChronicle", () => {
     const out = await collectChronicle.collect(ctx(["default"]));
     // people/y conflict belongs to tenant-b — the default scope must not see it.
     const conflict = out.find((f) => f.id === "ontology_conflicts")!;
-    expect(conflict.title).toContain("1 entity");
+    expect(conflict.title).toContain("1 trait ");
   });
 
   it("emits the coverage signal for a recent meeting with no projection", async () => {

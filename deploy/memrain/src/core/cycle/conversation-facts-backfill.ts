@@ -128,7 +128,7 @@ export function backfillEnabled(
 function defaultBudgetUsd(): number {
   const raw = (process.env["MEMRAIN_FACTS_BACKFILL_BUDGET_USD"] ?? "").trim();
   const n = Number(raw);
-  return Number.isFinite(n) && n > 0 ? n : 1.0;
+  return raw !== "" && Number.isFinite(n) && n >= 0 ? n : 1.0;
 }
 
 /** A page the extraction routine reads: its live row and the body hash it is watermarked on. */
@@ -291,7 +291,7 @@ async function backfillRun(
 
   // Worth gate (opt-in): screen out low-signal pages with the cached Haiku
   // judge BEFORE any Sonnet spend. Fail-open — gate errors keep the page.
-  if (opts.worthGate ?? worthGateEnabled()) {
+  if (cap > 0 && (opts.worthGate ?? worthGateEnabled())) {
     const gate = await filterWorthwhile(
       storage.engine(),
       pages.map((p) => ({ ref: p.slug, content: p.markdown_body })),

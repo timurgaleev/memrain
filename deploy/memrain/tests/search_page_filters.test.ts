@@ -60,7 +60,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const r = await dispatchTool(db.storage, { name, arguments: { q: "alpha", types: ["person"], slug_prefix: "people/", ...extra } }, opts);
       expect(r.isError).toBeFalsy();
       expect(JSON.parse(r.content[0]!.text).hits.map((h: { documentId: string }) => h.documentId)).toEqual(["b"]);
-      const unknown = await dispatchTool(db.storage, { name, arguments: { q: "alpha", types: ["company"], ...extra } }, opts);
+      const unknown = await dispatchTool(db.storage, { name, arguments: { q: "alpha", types: ["compny"], ...extra } }, opts);
       const data = JSON.parse(unknown.content[0]!.text);
       expect(data.notice).toBe("unknown_page_types");
       expect(data.available_types).toEqual(["note", "person"]);

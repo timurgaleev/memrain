@@ -791,6 +791,15 @@ def test_overlay_points_at_the_memrain_service():
     assert 'echo "MEMRAIN_ASSUME_PUBLIC=1"' in block
 
 
+def test_caddy_compresses_the_panel_but_not_the_live_feed():
+    block = _section("# 7b. Caddy ingress", "# 8. Compose up")
+    encode = block[block.index("\tencode zstd gzip {"):block.index("\treverse_proxy")]
+    for kind in ("text/html", "text/css", "application/javascript", "application/json"):
+        assert f"header Content-Type {kind}*" in encode
+    # Compressed, the first event of a stream waits in Caddy until the second one arrives.
+    assert "event-stream" not in encode and "text/*" not in encode
+
+
 @pytest.mark.skipif(shutil.which("docker") is None, reason="docker not installed")
 def test_overlay_services_with_compose_file_list(tmp_path):
     out = _compose(tmp_path, _render_overlay(tmp_path), "config", "--services")

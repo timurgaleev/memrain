@@ -368,8 +368,11 @@ describe("write paths", () => {
     expect(await rows()).toHaveLength(0);
     await callTool("page_append", { slug: SLUG, content: "- 2026-06-01 — Appended milestone" });
     expect((await rows()).map((r) => r.event)).toEqual(["Appended milestone"]);
+    await callTool("page_append", { slug: SLUG, content: "\n## Notes\n\nSee [Source: a mail, 2026-06-02]" });
+    expect(await rows()).toHaveLength(2);
+    // The text goes back; the dated entry saved since stays (revert_keeps_rows.test.ts).
     await callTool("page_revert", { slug: SLUG, version: 1 });
-    expect(await rows()).toHaveLength(0);
+    expect((await rows()).map((r) => r.event)).toEqual(["Appended milestone"]);
   });
 
   it("stamps the page owner's source on an operator write, and an empty grant reads nothing", async () => {

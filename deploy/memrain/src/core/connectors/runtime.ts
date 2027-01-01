@@ -404,7 +404,7 @@ export function connectorRuntime(storage: Storage, opts: ConnectorRuntimeOptions
           if (item.pageSlug === null) return;
           // A page that is already gone, or was never this account's, is left alone: nothing to delete.
           const slug = item.pageSlug;
-          await softDeleteUpstreamPage(st, scope, { slug, externalId: item.externalId }, async (tx) => {
+          await softDeleteUpstreamPage(st, scope, { slug, externalId: item.externalId, ...(item.copied ? { copied: item.copied } : {}) }, async (tx) => {
             // A contact's identity link and waiting review go with its page, or stay with it.
             await onContactDeleted(tx, account.sourceId, slug);
             await fence(tx);

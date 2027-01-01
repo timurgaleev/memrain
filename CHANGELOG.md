@@ -48,6 +48,82 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.61.0] — 2027-01-01
+
+### Added
+
+- **Predictions**, a page with the predictions found in your notes. Say whether each came true; Results shows who and what was right most often. It replaces Calibration. A deadline named in the sentence, such as "by June 2027", is understood, and Find dates does it for older predictions, free, after showing what it found.
+- **What apps may do** (Apps): choose one of three ready-made sets of rules or write your own in plain words, see what your apps reported, and put the skills they wrote live, off or back. Also `memrain policy preset`.
+- **Kinds of pages** (Features): add kinds such as contracts or customers, give them folders, and move the notes already there after a preview. Memrain suggests a kind when a folder holds many plain notes; none is switched on by itself.
+- **Saved questions**: keep a list of questions and get one page per question, kept up to date overnight.
+- **Written overnight** (To review): every page, fact and promise the night added in the last 7 days, with Keep and Undo and how often an app opened the page.
+- **Two notes that disagree are shown to you.** A different job, employer or other trait of one person appears in Approvals with both sources; before, the newer note silently won. Two figures for the same thing and month are listed under Contradictions to check, without any AI call. A change planned for a later day leaves today's value in place until then.
+- Your publications: Test also estimates what making a feed searchable can cost.
+- **GitHub comments, reviews and comments on lines** are on the page of their issue or pull request. They are read when an item is new or changes; items stored before stay as they are until they change on GitHub.
+- The code tools understand JavaScript (.js, .jsx, .mjs, .cjs), and say when the index is not ready, is being read, or could not be checked.
+- **Where calls come from**: Memrain can keep the internet address of each call and the name the app gives itself. Off until you turn it on under Calls by apps; turning it off deletes what was kept.
+- For apps: read many pages in one call, save up to 50 in one call (`page_put_many`), ask for one tool by its name, open a page with `fetch`, list to-dos by person or number, list pages by their own fields, find a person by phone number or mail address, and see everything about one person that disagrees. New tools: `takes_supersede`, `page_kinds`, `page_kind_explain`, `page_kinds_change`.
+- An agent sees what is left of a budget before it acts, can correct or undo an action it reported, and knows four more kinds of action: dispute, return, use, remind.
+- Two health checks, `abandoned-threads` and `calibration-freshness`.
+- **What you write on an imported page stays.** Your words on a mail, chat, file or meeting page survive the next import, under "Notes added to this page", and are never read as the sender's words. A correction you make there stays until the text at the source changes.
+- **Deleted for good stays out**, also when the item changes at its source. "Deleted for good" on Notifications lists these items, and Allow again lets one back in.
+- **Your publications by the address you know**: a blog's home page, `youtube.com/@name`, a playlist or a show on Apple Podcasts. Memrain finds the feed and shows it before you add it. Add a single post or video by its link, and search the whole catalog.
+- **Each of your works is stored with its full text** (up to 60,000 characters), kind, length, topics, authors and guests, on one page per work. Works stored earlier keep their excerpt until they change or you press Get the full texts, which names the price first. New commands: `memrain works list`, `works add`, `works refresh`.
+- **Forwarded messages in Slack and Teams keep their text**, with who wrote the original and when.
+- Text in SmartArt diagrams on PowerPoint slides is read. The ChatGPT import keeps voice conversations and canvas documents; the Claude Code import keeps what you typed while it was busy and why you refused a tool.
+- Apps: **Sign everyone out** ends every sign-in of one app and keeps its permissions. Calls by apps opens a call to show which kinds of things the app sent.
+- A page in the docs says what Memrain protects, and what it does not.
+
+### Changed
+
+- **Overnight insights is one card with a main switch.** Turning it on shows the price first and starts only Takeaways; turning it off stops every part and keeps each part's choice. Each step has its own switch, and topics and opinions share one row. Nothing starts because of the update: where the old chain was off, the steps stay off. See UPGRADING.md.
+- **Nothing is paid for twice at night.** A saved question, topic summary or track record is asked again only when something it reads changed. A spending limit of 0 means no spending for topic summaries, the contradiction check, `think` and the facts backfill.
+- **Connected apps load a tool list about 30% smaller**, with no tool removed. New connections start with a short list and ask for more when needed; existing ones keep theirs. Change it under the app's permissions, "Shown at the start".
+- Apps limited to Everyday tools can now also correct a fact, add an event, list to-dos, ask for more tools and use `fetch`. Apps save what you ask them to keep and replace a fact when you correct it; ordinary saves are no longer marked as destructive, deletes still are. Errors say what to do next.
+- **Allowing an app to spend, cancel, sign up, dispute, book or renew now means "allowed, but ask me each time"**, and so does anything else that costs money. `--without-asking` means no question. Rules you have today do not change, except that a rule with a limit asks when the app names no amount. Without any rule, apps follow their own approvals. A new rule takes the place of the old one about the same thing.
+- Minutes an app saved count as confirmed only when you repeat the number. Money it says came back frees a limit only after you confirm it. The ledger shows totals per merchant or person. `log_action` refuses `request_id` together with `action_id`, and the same `request_id` with other content.
+- **A prediction is judged only after its deadline and only by what happened later.** Your answer always wins. Those already judged are not judged again unless you start it, after seeing the price.
+- An opinion of somebody more trusted is replaced as a whole or not at all; `takes_add` puts another view beside it. A found opinion names who holds it, so apps limited to the holder `world` see fewer new ones. `/admin/api/calibration/profile` is gone; use `/admin/api/predictions/summary`.
+- "Learned on its own" on Home fills by itself and keeps its list for 60 days, and your agent tells you at the start of a session how many new things there are.
+- Your own app, if you allow "Change settings and read server health", can read the server's health. About spaces it does not read it gets only numbers. An app that has this permission today can do so after the update.
+- The code index is read by a background job after each start, so a restart no longer loses it. `MEMRAIN_CODE_EMBED_MAX_USD` holds for a whole sweep, restarts included. When a code folder is missing, empty or unreadable, the code tools say `unknown`.
+- With `MEMRAIN_HTTP_TRUST_PROXY=1` the call log believes the proxy's header only from the same machine or container network. A conversation pushed by `memrain transcripts push` shows in Calls by apps.
+- **Plain questions are also searched by their words**, not only by meaning. Results show the paragraphs that answer; a short chat, meeting or mail thread comes whole. An answer too large for the app names the rest, with a ready call for the next part. A good match in an ordinary folder is no longer pushed below a weak one in a favoured folder.
+- **Search quality is one choice**: Basic, Balanced or Thorough, with the price of each. It applies at once. Your present settings stay; if they match no level the card says Custom. Thorough no longer rewrites the question with an AI call and sorts 50 results again instead of 30.
+- **You stay signed in to Admin when Memrain restarts.** It asks for your passkey again before a sensitive change. This update itself still signs every admin out once. Migration 286.
+- Status shows background tasks with the reason when one failed, Tasks says what worked and what failed in the last 24 hours, and Office uses the same names as Tasks.
+- Going back to an older version of a page keeps the facts, takes and dated entries saved since, and the answer lists them.
+- The word patterns that held back "junk" pages are off by default. Pages held earlier stay held; `memrain quarantine` and the doctor count them.
+- `memrain jobs cancel`, `retry`, `remove` and `submit` refuse `--dry-run`, which they accepted and ignored. `memrain jobs` and `memrain config` refuse extra words instead of dropping them: put a value with spaces in quotes.
+- Servers with Caddy send pages compressed.
+
+### Fixed
+
+- **Your own words on an old mail or chat page are kept**: a page that carries your notes is never deleted by the age limit, and a note written while the page moves to another month is not lost.
+- **A chat is saved whole or not at all**, two imports at the same time no longer lose a turn, and a saved message is removed only when its own id or its whole text says so, never because a similar one came in. An older log that arrives late adds what is missing and replaces nothing. An interrupted import is completed by the next one, and a long chat that did not change is imported again quickly.
+- **Expand short pages no longer replaces the text and title of a page.** It adds a section below and keeps the page's own words, fields and other names.
+- An archived document was erased when its archive time ended. It stays until somebody deletes it.
+- On the built-in database, a request no longer sees or loses data because of another request's unfinished transaction.
+- A saved page is never reported as failed when a later step fails.
+- Predictions: a result entered by hand counts, changing it keeps its evidence, a rejected opinion no longer comes back when its note changes, and editing a note no longer removes its predictions from the record. Outdated opinions reads opinions on pages, skips answered ones, and no longer pays for the same ones every night.
+- A recurring theme could come from one single conversation. It now needs three.
+- `memrain page-retype` could overwrite the kind of a page that changed while it ran, and editing a file in a synced folder set the kind of its page back to "note".
+- In a code file without functions or classes, each part showed the line numbers of the whole file. A GitHub comment list that breaks off half way no longer replaces the full one.
+- A text sent to `/ingest` no longer stores the sender's address and app name in its background job.
+- **A database restart no longer fails running work.** Memrain waits and tries again, and a job whose work is done is not run, and not paid, a second time. A result the database refuses for good closes the job as failed, with the reason.
+- **Saving pages at the same time no longer makes the writers wait for each other.** A large page is written in batches, and the shared counter is held only for the last moment of the write.
+- **Answers written under or between quoted mail are stored**, with English, German and Russian reply headers, and text a mail hides from its reader is left out. Mail already stored stays as it is until the thread gets a new message.
+- **Importing mail reads the text about four times faster**, so the first import of a large mailbox takes less processor time.
+- **Excel dates and percentages read as you see them.** A date was stored as a number such as 46098, and 12.5% as 0.125. Text files from older Windows programs are no longer full of "�". Save a file again to get this for one read before.
+- **A chat imported again from a shorter file keeps its earlier messages.** Messages you took back still go. A pushed chat that could not be saved says so, and the next push tries again.
+- Words such as "left" are read in context, in English, German and Russian: "She left a note" no longer ends where somebody works.
+- A note, a fact or a tag on the page of one of your publications no longer stops its updates. Feeds from FeedBurner and feeds that are not in UTF-8 are read correctly. An unchanged feed no longer rewrites its pages.
+- Imported agent chats hide three more kinds of password: piped into `sudo -S`, under a "Password" heading, and followed by "(the new password)".
+- The same note sent to `/ingest` on another day is kept as a new note. `memrain transcripts push` says when a log was sent before, and sends a log whose job had failed again.
+- Embedding stops when the model does not answer twice in a row. `memrain doctor` reports jobs that waited for over an hour while no worker runs, and refuses a `--max-usd` or `--max-jobs` that is not a number.
+- A first start in a database that holds another program's tables is refused, and nothing in it is changed.
+- "These are different people" stays decided after a page is renamed. `memrain lint --fix` removes only a line that announces the page, never a line with content. `memrain page-versions prune` no longer fails when the export file is slow to write.
+
 ## [0.60.1] — 2026-12-31
 
 ### Fixed

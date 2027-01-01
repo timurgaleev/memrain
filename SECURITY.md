@@ -1,5 +1,8 @@
 # Security Policy
 
+For a short answer to "what does it protect, and what not", read
+[What Memrain protects](docs/WHAT-IT-PROTECTS.md).
+
 This policy covers the open-source Memrain Lite software that you install and
 run yourself, in your own AWS account or on your own machine.
 
@@ -200,7 +203,8 @@ and values under 8 characters stay), a `.netrc` password (one line, or a
 `password` line inside a multi-line `machine` stanza), a password label with
 its value on the same line (`password: hunter2`), the password half of a
 user/password pair (`login: alice / s3cret!`), a password flag (`--password
-X`, openssl `-passin pass:X`), a cell under a password column or after a
+X`, openssl `-passin pass:X`), a password piped into `sudo -S`, a value alone
+under a `Password` heading or named right after it (`X (the new password)`), a cell under a password column or after a
 password key cell in a Markdown table, and a key, token or password label
 that ends a line or a message with the value alone on the next one.
 Placeholders, setting names such as `PASSWORD_FILE=`, code references and

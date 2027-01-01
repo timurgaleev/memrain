@@ -24,7 +24,6 @@ import { AgentsPage } from "../src/pages/Agents.tsx";
 import { SecurityPage } from "../src/pages/Security.tsx";
 import { App } from "../src/App.tsx";
 import { PublicationsCard } from "../src/pages/ConnectionPublications.tsx";
-import { SearchRankingCard } from "../src/pages/SearchRanking.tsx";
 import { BatchLaneCard } from "../src/pages/SpendBatchLane.tsx";
 
 // Ask follows the hash like the real App does, so a thread link and a
@@ -95,7 +94,6 @@ const VIEWS: Record<string, () => React.ReactElement> = {
   app: () => <App />,
   change: () => <ChangeFixture />,
   publications: () => <PublicationsCard />,
-  ranking: () => <SearchRankingCard version="" onSaved={() => {}} />,
   batchlane: () => <BatchLaneCard />,
   reads: () => <CredentialReads kind="token" id={new URLSearchParams(location.search).get("id") ?? ""} />,
 };

@@ -15,14 +15,20 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { Storage } from "./storage.ts";
-import { indexCodeFile } from "./indexer-code.ts";
+import { CodeFileRefusedError, indexCodeFile, isGeneratedScript } from "./indexer-code.ts";
 import { codeEmbedCap } from "./code-embed.ts";
+import type { Engine } from "./engine/interface.ts";
+import type { EmbedFn } from "./indexer.ts";
+import { OperationError } from "./operation-error.ts";
+import { getRecipeState, setRecipeState } from "./recipe-state.ts";
 import { normalizeSourcePath } from "./indexer.ts";
 import { walkFiles } from "./walk.ts";
 import { listStaleChunkerDocIds } from "./chunker-version.ts";
 import { SUPPORTED_EXTENSIONS } from "./chunkers/parsers.ts";
 import { backfillDocumentSources, loadRereadGuard, type StoredDocument } from "./sources.ts";
 import { LEGACY_DATA_DIR } from "./brand.ts";
+import { startLockHeartbeat, tryAcquireDbLock, type DbLockHandle } from "./db-lock.ts";
+import { CODE_SWEEP_JOB_KIND } from "./jobs/kinds.ts";
 import { recordRefusedFiles, type RefusedFile } from "./sweep.ts";
 import {
   codePruneAutoEnabled,
@@ -64,9 +70,21 @@ export interface SweepCodeOptions {
    * `MEMRAIN_CODE_PRUNE` (on).
    */
   prune?: boolean;
+  /** Stops the walk before the next file once it aborts. */
+  signal?: AbortSignal;
+  /** Asked before each file that has to be read again; true stops the walk there (`interrupted`). */
+  pause?: () => Promise<boolean>;
+  /** What earlier rounds of this sweep already reserved of its embedding limit, and where to keep the sum after each file. */
+  reserved?: { usd: number; save(usd: number): Promise<unknown> };
+  /** Embedder; the indexer's own when absent. */
+  embedFn?: EmbedFn;
 }
 
 export interface SweepCodeResult {
+  /** The walk stopped early (`signal`, `pause`, or its lock went to another sweep); the next one goes on from there. */
+  interrupted?: true;
+  /** Files were left for the next walk (`interrupted`, or `maxFiles` reached). */
+  partial?: true;
   scanned: number;
   reindexed: number;
   skipped: number;
@@ -88,6 +106,8 @@ export interface SweepCodeResult {
   prune?: CodePruneResult;
   /** Pruned documents whose file came back; the walk made them live again. */
   restored?: number;
+  /** The roots this walk could not read to the end, and why: what is stored of them may be old. Absent when it read all. */
+  unread?: { root: string; why: string }[];
 }
 
 // Default ignore set for the CODE sweep. Intentionally narrower than
@@ -147,64 +167,125 @@ function docId(sourcePath: string): string {
   return `doc_${shortHash(sourcePath)}`;
 }
 
-// Sweeps running in THIS process. The boot sweep runs inside the server that
-// answers MCP calls, so a process-local count is enough for the code tools to
-// tell "still indexing" from "not there"; an out-of-process `memrain reindex` is
-// not visible here. The roots are kept too, so a tenant whose sources the
-// sweep never touches is not told its index is still building.
-let sweepsInFlight = 0;
-const rootsInFlight = new Map<string, number>();
+/** Held by every code sweep, in the server and in the CLI: two never run side by side, and the code tools see one run. */
+export const CODE_SWEEP_LOCK_ID = "memrain-code-sweep";
+// Short, so the row of a killed process holds the next sweep up for minutes only; a live one renews it.
+const CODE_SWEEP_LOCK_TTL_MINUTES = 5;
 
-/** True while a code sweep started by this process has not finished. */
-export function codeSweepInProgress(): boolean {
-  return sweepsInFlight > 0;
+/** Another code sweep is running. */
+export class CodeSweepBusyError extends Error {
+  constructor() {
+    super("another code sweep is running; try again when it is done");
+    this.name = "CodeSweepBusyError";
+  }
 }
 
-function trimSlash(p: string): string {
-  return p.endsWith("/") ? p.slice(0, -1) : p;
+/** The code roots of this install: MEMRAIN_CODE_PATHS, comma separated. */
+export function configuredCodeRoots(env: NodeJS.ProcessEnv = process.env): string[] {
+  return (env.MEMRAIN_CODE_PATHS ?? "").split(",").map((s) => s.trim()).filter((s) => s.length > 0);
 }
 
 /** One path sits at or under the other, on a `/` boundary. */
-function pathsOverlap(a: string, b: string): boolean {
-  const x = trimSlash(a);
-  const y = trimSlash(b);
+export function pathsOverlap(a: string, b: string): boolean {
+  const x = normalizeSourcePath(a).replace(/\/$/, "");
+  const y = normalizeSourcePath(b).replace(/\/$/, "");
   if (x === "" || y === "") return true;
   return x === y || x.startsWith(`${y}/`) || y.startsWith(`${x}/`);
 }
 
-/** True while an in-flight sweep walks a root overlapping any of `prefixes`. */
-export function codeSweepCovers(prefixes: readonly string[]): boolean {
-  for (const root of rootsInFlight.keys()) {
-    if (prefixes.some((p) => pathsOverlap(root, p))) return true;
-  }
-  return false;
-}
-
 /**
- * Walk every code path, mtime-skip, reindex stale.
+ * Walk every code path, mtime-skip, reindex stale. Throws CodeSweepBusyError
+ * when another sweep holds the lock.
  */
 export async function sweepCodeRoots(
   storage: Storage,
   opts: SweepCodeOptions,
 ): Promise<SweepCodeResult> {
-  const roots = opts.paths.map((p) => normalizeSourcePath(p));
-  sweepsInFlight++;
-  for (const r of roots) rootsInFlight.set(r, (rootsInFlight.get(r) ?? 0) + 1);
+  const lock = await tryAcquireDbLock(storage.engine(), CODE_SWEEP_LOCK_ID, CODE_SWEEP_LOCK_TTL_MINUTES);
+  if (lock === null) throw new CodeSweepBusyError();
+  const heartbeat = startLockHeartbeat(lock);
+  const startedAt = new Date();
   try {
-    return await sweepCodeRootsInner(storage, opts);
-  } finally {
-    sweepsInFlight--;
-    for (const r of roots) {
-      const n = (rootsInFlight.get(r) ?? 1) - 1;
-      if (n > 0) rootsInFlight.set(r, n);
-      else rootsInFlight.delete(r);
+    const signal = opts.signal ? AbortSignal.any([opts.signal, heartbeat.signal]) : heartbeat.signal;
+    const result = await sweepCodeRootsInner(storage, { ...opts, signal }, lock);
+    if (!result.partial) {
+      await storage.engine().transaction(async (tx) => {
+        if (!(await lock.refresh(tx))) return;
+        await recordReach(tx, opts.paths, result.unread ?? []);
+        if (result.unread === undefined) await settleQueuedSweep(tx, opts.paths, startedAt);
+      });
     }
+    return result;
+  } finally {
+    heartbeat.stop();
+    await lock.release();
   }
+}
+
+/** What the last whole walk of each configured root came to, by normalized root; `why` is null for one read to the end. */
+type RootReach = Record<string, { why: string | null; at: string }>;
+const REACH = ["code-sweep", "roots"] as const;
+
+async function recordReach(engine: Engine, paths: readonly string[], unread: readonly { root: string; why: string }[]): Promise<void> {
+  const at = new Date().toISOString();
+  const walked = new Set(paths.map((p) => normalizeSourcePath(p)));
+  const why = new Map(unread.map((u) => [normalizeSourcePath(u.root), u.why]));
+  const roots = configuredCodeRoots().map((r) => normalizeSourcePath(r));
+  if (!roots.some((r) => walked.has(r))) return;
+  const before = (await getRecipeState<RootReach>(engine, ...REACH)) ?? {};
+  await setRecipeState(engine, ...REACH, Object.fromEntries(roots.flatMap((r) =>
+    walked.has(r) ? [[r, { why: why.get(r) ?? null, at }]] : before[r] ? [[r, before[r]]] : [])));
+}
+
+/** The configured roots the last whole walk did not read to the end. `never`: no walk met it, though others were walked. */
+export async function unreadCodeRoots(engine: Engine): Promise<{ root: string; why: string; never: boolean }[]> {
+  const reach = await getRecipeState<RootReach>(engine, ...REACH);
+  // No walk has kept a record yet: nothing is known against the index.
+  if (reach === null) return [];
+  return configuredCodeRoots().flatMap((root): { root: string; why: string; never: boolean }[] => {
+    const last = reach[normalizeSourcePath(root)];
+    if (last === undefined) return [{ root, why: "no sweep has read it yet", never: true }];
+    return last.why === null ? [] : [{ root, why: last.why, never: false }];
+  });
+}
+
+/** This holder's lock went to another sweep: what it read before may be old by now. */
+class CodeSweepLockLostError extends Error {}
+
+/** Code documents stored under `root`: an empty folder that held files before is a mount that is not there, not an emptied repository. */
+async function holdsDocuments(engine: Engine, root: string): Promise<boolean> {
+  const prefix = `${normalizeSourcePath(root).replace(/\/$/, "")}/`;
+  const r = await engine.query(
+    // scope: operator-only one of the operator's configured code roots; only whether a row exists
+    "SELECT 1 FROM documents d WHERE d.deleted_at IS NULL AND d.frontmatter->>'kind' = 'code' AND left(d.source_path, length($1)) = $1 LIMIT 1",
+    [prefix],
+  );
+  return r.rows.length > 0;
+}
+
+/**
+ * A whole walk of every configured root does the work of a sweep job that
+ * failed, was cancelled, was already waiting when the walk began or lost its
+ * worker, so the code tools may trust the index again. A job whose worker lives
+ * is the worker's to finish.
+ */
+async function settleQueuedSweep(engine: Engine, paths: readonly string[], startedAt: Date): Promise<void> {
+  const walked = new Set(paths.map((p) => normalizeSourcePath(p)));
+  const roots = configuredCodeRoots();
+  if (roots.length === 0 || !roots.every((r) => walked.has(normalizeSourcePath(r)))) return;
+  await engine.query(
+    `UPDATE jobs SET status = 'succeeded', finished_at = NOW(), updated_at = NOW(), lock_until = NULL,
+            claim_generation = claim_generation + CASE WHEN status = 'running' THEN 1 ELSE 0 END
+      WHERE id = $1 AND kind = $1 AND updated_at <= $2
+        AND (status IN ('failed', 'cancelled', 'pending') OR (status = 'running' AND COALESCE(lock_until, NOW()) <= NOW()))`,
+    [CODE_SWEEP_JOB_KIND, startedAt],
+  );
 }
 
 async function sweepCodeRootsInner(
   storage: Storage,
   opts: SweepCodeOptions,
+  lock: DbLockHandle,
 ): Promise<SweepCodeResult> {
   const ignore = new Set([...(opts.ignore ?? []), ...DEFAULT_IGNORES]);
   const result: SweepCodeResult = {
@@ -239,6 +320,7 @@ async function sweepCodeRootsInner(
   const perFileDelayMs = Math.max(0, opts.perFileDelayMs ?? 0);
   const maxFiles = opts.maxFiles ?? Number.POSITIVE_INFINITY;
   let budgetBroke = false;
+  let stopped = false;
   // Paths this walk CONFIRMED as local: either it indexed the file, or it
   // skipped the file because the row already carried a newer index of it. That
   // is the provenance fence for the source classification below — a path the
@@ -247,7 +329,11 @@ async function sweepCodeRootsInner(
   // One embedding cap for the whole walk: a first sweep, or a forced one, must
   // not pay per file without bound, nor add more vectors than the database
   // cache holds.
-  const embedCap = await codeEmbedCap(storage.raw());
+  const embedCap = await codeEmbedCap(storage.raw(), process.env, opts.reserved?.usd);
+  let keptUsd = embedCap.reservedUsd;
+  const beforeCommit = async (tx: Engine): Promise<void> => {
+    if (!(await lock.refresh(tx))) throw new CodeSweepLockLostError();
+  };
   let embeddingDeferred = 0;
   const prune = opts.prune ?? codePruneAutoEnabled();
   // Documents a prune retired whose deletion is still the prune's: when the
@@ -259,6 +345,7 @@ async function sweepCodeRootsInner(
   // the walk sees their file again.
   const held = await heldCodePruneDocIds(storage.raw());
   const evidence: CodeWalkEvidence[] = [];
+  const unread: { root: string; why: string }[] = [];
 
   for (const root of opts.paths) {
     const perRoot = { root, files: 0, missing: !existsSync(root) };
@@ -273,8 +360,10 @@ async function sweepCodeRootsInner(
     evidence.push(walked);
     if (perRoot.missing) {
       result.perRoot.push(perRoot);
+      unread.push({ root, why: "it does not exist" });
       continue;
     }
+    let failed = 0;
     const refused: RefusedFile[] = [];
     for (const file of walkFiles(root, {
       extensions: SUPPORTED_EXTENSIONS,
@@ -325,13 +414,19 @@ async function sweepCodeRootsInner(
         indexed.push(canonical);
         continue;
       }
-      if (result.reindexed >= maxFiles) {
+      if (!stopped) stopped = opts.signal?.aborted === true || (await opts.pause?.()) === true;
+      if (stopped || result.reindexed >= maxFiles) {
         budgetBroke = true;
         break;
       }
+      // Only a file not stored yet: one a person wrote and a tool took over later is kept up to date.
+      if (stored === null && isGeneratedScript(file.path)) {
+        result.skipped++;
+        continue;
+      }
       try {
         // Same re-check as the vault sweep: `known` is a snapshot.
-        const out = await indexCodeFile(storage, file.path, { rereadGuard: mayReread, embedCap });
+        const out = await indexCodeFile(storage, file.path, { rereadGuard: mayReread, embedCap, beforeCommit, ...(opts.embedFn ? { embedFn: opts.embedFn } : {}) });
         embeddingDeferred += out.embeddingDeferred ?? 0;
         result.reindexed++;
         indexed.push(canonical);
@@ -345,19 +440,37 @@ async function sweepCodeRootsInner(
           result.restored = (result.restored ?? 0) + back.restored.length;
         }
       } catch (e) {
+        if (e instanceof CodeSweepLockLostError) {
+          stopped = budgetBroke = true;
+          break;
+        }
+        // A file refused for what it is would be refused the same way each time; any other failure may pass.
+        if (!(e instanceof CodeFileRefusedError) && !(e instanceof OperationError)) failed++;
         result.errors.push({
           path: file.path,
           message: e instanceof Error ? e.message : String(e),
         });
+      }
+      if (opts.reserved && embedCap.reservedUsd !== keptUsd) {
+        keptUsd = embedCap.reservedUsd;
+        await opts.reserved.save(keptUsd);
       }
       if (perFileDelayMs > 0) {
         await new Promise((res) => setTimeout(res, perFileDelayMs));
       }
     }
     result.perRoot.push(perRoot);
+    const why = [
+      ...(perRoot.files === 0 && await holdsDocuments(storage.raw(), root) ? ["it is empty, and files were indexed from it before"] : []),
+      ...(walked.walkErrors > 0 ? [`${walked.walkErrors} of its folders or files could not be opened`] : []),
+      ...(failed > 0 ? [`${failed} of its files could not be indexed`] : []),
+    ];
+    if (why.length > 0) unread.push({ root, why: why.join("; ") });
     await recordRefusedFiles(storage.raw(), "code", root, refused, !budgetBroke);
   }
 
+  if (!stopped && !(await lock.isHeld())) stopped = budgetBroke = true;
+  if (unread.length > 0) result.unread = unread;
   if (prune) {
     if (budgetBroke) for (const w of evidence) w.partial = true;
     try {
@@ -368,6 +481,8 @@ async function sweepCodeRootsInner(
     }
   }
 
+  if (stopped) result.interrupted = true;
+  if (budgetBroke) result.partial = true;
   if (embeddingDeferred > 0) {
     result.embeddingDeferred = embeddingDeferred;
   }

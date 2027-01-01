@@ -590,6 +590,37 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(versions.map(v => v.written_by)).toEqual(["connector-gmail", "mcp", "retention-detach"]);
   });
 
+  it("keeps a page edited by hand also when its item got another label since", async () => {
+    const page = await ingest(mailPage("hand-label", "labelcanary", OWNER, "2025-01-01T08:00:00.000Z"));
+    const { markdown_body, compiled_truth } = (await truthOf(page.slug))!;
+    await editByHand(page, "My own follow-up note.", { written_by: "mcp", written_by_principal: "member:alice" });
+    await putPage(db.storage, { slug: page.slug, markdown_body, compiled_truth: { ...compiled_truth, labels: ["red"] }, source_id: scope.sourceId, written_by: "connector-gmail", outsideText: true, keepOwnText: true });
+    expect((await truthOf(page.slug))?.compiled_truth.labels).toEqual(["red"]);
+    const r = await sweepRetention(db.storage, scope, { accountId: NO_ACCOUNT, kinds: ["mail"], env: {}, now: NOW });
+    expect([r.deleted, r.detached]).toEqual([[], [page.slug]]);
+    expect((await truthOf(page.slug))?.markdown_body).toContain("My own follow-up note.");
+  });
+
+  // Value: protects=a person's note on an imported page past the age limit; fails_when=only edits newer than the last import count; scope=mail page, its parts, a page without a note;
+  it("keeps a page with a person's note also when its item brought new text since, and ages out one without", async () => {
+    const reimport = async (page: RenderedConnectorPage) => putPage(db.storage, { slug: page.slug, markdown_body: `${page.body}\nNew upstream reply.\n`,
+      compiled_truth: (await truthOf(page.slug))!.compiled_truth, source_id: scope.sourceId, written_by: "connector-gmail", outsideText: true, keepOwnText: true });
+    const byAlice = { written_by: "mcp", written_by_principal: "member:alice" };
+    const noted = await ingest(mailPage("note-new-text", "notecanary", OWNER, "2025-01-01T08:00:00.000Z"));
+    const split = await ingest(mailPage("note-on-part", "partcanary", OWNER, "2025-01-01T08:00:00.000Z"));
+    const part = await ingest({ ...split, slug: `${split.slug}/part-002`, body: "Part 2.\n", truth: { ...split.truth, part_of: split.slug, part: 2 } });
+    const plain = await ingest(mailPage("no-note", "plaincanary", OWNER, "2025-01-01T08:00:00.000Z"));
+    await editByHand(noted, "My own follow-up note.", byAlice);
+    await editByHand(part, "My note on the second part.", byAlice);
+    for (const page of [noted, part, plain]) await reimport(page);
+    const r = await sweepRetention(db.storage, scope, { accountId: NO_ACCOUNT, kinds: ["mail"], env: {}, now: NOW });
+    expect([r.deleted, [...r.detached].sort()]).toEqual([[plain.slug], [noted.slug, split.slug].sort()]);
+    const body = (await truthOf(noted.slug))?.markdown_body;
+    expect(body).toContain("My own follow-up note.");
+    expect(body).toContain("New upstream reply.");
+    expect((await truthOf(part.slug))?.markdown_body).toContain("My note on the second part.");
+  });
+
   const live = async (slugs: readonly string[]) => (await db.storage.engine().query<{ slug: string; deleted: boolean }>(
     "SELECT slug, deleted_at IS NOT NULL AS deleted FROM pages WHERE slug = ANY($1::text[]) ORDER BY slug", [[...slugs]])).rows;
 

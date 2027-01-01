@@ -221,6 +221,37 @@ export async function storedEntityIds(
   return entities.map((e) => stored.get(`${e.type}\0${e.name}`) ?? entityId(e.type, e.name));
 }
 
+/**
+ * Store the mentions of a document's chunks, in two statements however many
+ * there are. Names are shared between documents, so they go in by id order:
+ * two writers that insert the same names in different orders would otherwise
+ * wait for each other. The first surface form of a name in a chunk wins.
+ */
+export async function writeMentions(
+  tx: Engine,
+  chunks: ReadonlyArray<{ chunkId: string; entities: readonly ExtractedEntity[] }>,
+): Promise<void> {
+  const rows = chunks.flatMap((c) => c.entities.map((e) => ({ chunkId: c.chunkId, ...e })));
+  if (rows.length === 0) return;
+  const ids = await storedEntityIds(tx, rows);
+  await tx.query(
+    `INSERT INTO entities (id, type, name)
+     SELECT DISTINCT ON (id) id, type, name
+       FROM unnest($1::text[], $2::text[], $3::text[]) WITH ORDINALITY AS i(id, type, name, n)
+      ORDER BY id, n
+     ON CONFLICT (id) DO NOTHING`,
+    [ids, rows.map((r) => r.type), rows.map((r) => r.name)],
+  );
+  await tx.query(
+    `INSERT INTO entity_mentions (chunk_id, entity_id, surface_form)
+     SELECT DISTINCT ON (chunk_id, entity_id) chunk_id, entity_id, surface_form
+       FROM unnest($1::text[], $2::text[], $3::text[]) WITH ORDINALITY AS i(chunk_id, entity_id, surface_form, n)
+      ORDER BY chunk_id, entity_id, n
+     ON CONFLICT (chunk_id, entity_id) DO NOTHING`,
+    [rows.map((r) => r.chunkId), ids, rows.map((r) => r.surfaceForm)],
+  );
+}
+
 /** The name a mention spells (`[[Name|label]]`, `#name`), over its `surface_form` column. */
 export function mentionNameSql(column: string): string {
   return `btrim(regexp_replace(${column}, '^(\\[\\[|#)|(\\|[^\\]]*)?\\]\\]$', '', 'g'))`;

@@ -91,6 +91,8 @@ async function readershipSchema(engine: Pick<Engine, "query">): Promise<Readersh
       // Expiry is the verifier's own check; the readership counts every live row as it did.
       expiry: false,
       access: false,
+      // Which tools an app is shown first says nothing about what it reads.
+      list: false,
     },
     permissions: has.has("access_tokens.permissions"),
     clientMember: has.has("oauth_clients.member_id"),

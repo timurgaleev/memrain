@@ -274,3 +274,24 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 });
+
+for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) describe(`statements that disagree in Approvals (${name})`, () => {
+  it("lists the pairs with both sides, and takes one off once both are right", async () => {
+    const db = await open();
+    try {
+      await db.storage.engine().query(
+        `INSERT INTO synth_contradictions (pair_key, a_kind, a_ref, a_text, b_kind, b_ref, b_text, axis, prompt_version, model_id, source_id)
+         SELECT 'k' || f.id, 'fact', f.id::text, 'renewal is in May', 'fact', g.id::text, 'renewal is in June', 'timing', 'v', 'm', 'default'
+           FROM (SELECT $1::bigint AS id) f, (SELECT $2::bigint AS id) g`,
+        [(await addFact(db.storage, { entity_slug: "companies/acme", fact: "renewal is in May" })).id, (await addFact(db.storage, { entity_slug: "companies/acme", fact: "renewal is in June" })).id]);
+      const d = apiDeps(db.storage);
+      const listed = await (await call(get("/admin/api/review/conflicts"), d)).json() as { total: number; conflicts: Array<{ id: number; a: object; b: object }> };
+      expect(listed).toMatchObject({ total: 1, conflicts: [{ axis: "timing", a: { kind: "fact", about: "companies/acme", text: "renewal is in May" }, b: { text: "renewal is in June" } }] });
+      const answer = () => call(post(`/admin/api/review/conflicts/${listed.conflicts[0]!.id}/dismiss`, {}), d);
+      expect([(await answer()).status, (await answer()).status]).toEqual([200, 404]);
+      expect(await (await call(get("/admin/api/review/conflicts"), d)).json()).toEqual({ total: 0, conflicts: [] });
+    } finally {
+      await db.close();
+    }
+  });
+});

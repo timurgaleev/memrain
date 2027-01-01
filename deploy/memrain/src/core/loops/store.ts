@@ -11,6 +11,7 @@
  * owner_done: the owner said so, wherever; stored as `owner` before 2026-12-31). Every read takes a source scope (source-scope.ts): the
  * operator passes none, a caller with no grant reads nothing.
  */
+import { withoutOwnText } from "../own-text.ts";
 import { andFolderPage, andFolderRow, andFolderSlug } from "../folder-access.ts";
 import type { Engine } from "../engine/interface.ts";
 import { andSourceScope, type SourceScope } from "../source-scope.ts";
@@ -227,7 +228,7 @@ function pageOf(parsed: readonly ParsedThreadRow[], at: string): string | undefi
 async function readPromise(engine: Engine, sourceId: string, p: ParsedThreadRow, o: LoopSpec): Promise<{ quote: string | null; extracted: boolean }> {
   const said = Date.parse(o.evidenceAt);
   const body = (await engine.query<{ body: string | null }>(`SELECT markdown_body AS body FROM pages WHERE slug = $1 AND source_id = $2`, [p.row.page_slug, sourceId])).rows[0]?.body ?? "";
-  const quote = promisedSentence(mailTurns(body, p.signals) ?? [], said);
+  const quote = promisedSentence(mailTurns(withoutOwnText(body), p.signals) ?? [], said);
   if (quote === null) return { quote, extracted: false };
   const rows = (await engine.query<{ detector: string; status: string; quote: string | null; closed: number | null }>(
     `SELECT detector, status, evidence->0->>'quote' AS quote, (extract(epoch FROM closed_at) * 1000)::float8 AS closed FROM open_loops
@@ -345,6 +346,29 @@ export interface ListLoopsOptions {
   limit?: number;
   /** Anybody but the owner: a promise is never left out for one on a page closed to them. */
   remote?: boolean;
+  id?: number;
+  /** Only to-dos with this person. */
+  person?: LoopPerson;
+}
+
+/** Who a to-do is with: by the hash of an address (signals.ts counterpartyKey), or by a name in its label. */
+export interface LoopPerson { keys: readonly string[]; names: readonly string[] }
+
+/** Whether `label` holds one of the names as whole words, so that Anna is not Joanna. */
+function namesPerson(label: string, names: readonly string[]): boolean {
+  return names.some((n) => {
+    const words = n.trim().split(/\s+/).map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+");
+    return new RegExp(`(?<![\\p{L}\\p{N}])${words}(?![\\p{L}\\p{N}])`, "iu").test(label);
+  });
+}
+
+/** The labels that name the person. Picked before the list is cut to its limit, or a to-do behind many of a namesake is lost. */
+async function labelsNaming(engine: Engine, scope: SourceScope, names: readonly string[]): Promise<string[]> {
+  const like = names.map((n) => `%${n.trim().split(/\s+/).map((w) => w.replace(/([\\%_])/g, "\\$1")).join("%")}%`);
+  const params: unknown[] = [like];
+  const r = await engine.query<{ label: string }>(
+    `SELECT DISTINCT l.counterparty_label AS label FROM open_loops l WHERE l.counterparty_label ILIKE ANY($1::text[])${andSourceScope("l.source_id", scope, params)}`, params);
+  return r.rows.map((row) => row.label).filter((label) => namesPerson(label, names));
 }
 
 /**
@@ -371,6 +395,11 @@ export async function listLoops(engine: Engine, scope: SourceScope, opts: ListLo
   if (opts.loopType) {
     params.push(opts.loopType);
     where.push(`l.loop_type = $${params.length}`);
+  }
+  if (opts.id !== undefined) where.push(`l.id = $${params.push(opts.id)}`);
+  if (opts.person) {
+    const labels = await labelsNaming(engine, scope, opts.person.names);
+    where.push(`(l.counterparty_key = ANY($${params.push([...opts.person.keys])}::text[]) OR l.counterparty_label = ANY($${params.push(labels)}::text[]))`);
   }
   const scoped = andSourceScope("l.source_id", scope, params);
   const r = await engine.query<Record<string, unknown>>(

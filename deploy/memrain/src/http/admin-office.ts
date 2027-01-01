@@ -72,13 +72,15 @@ export async function officeSnapshot(engine: Engine): Promise<OfficeSnapshot> {
   const [report, running, oauth, pats] = await Promise.all([
     daemonsStatus(engine),
     engine.query<{ id: string; kind: string }>("SELECT id, kind FROM jobs WHERE status = 'running'"),
-    // An app's newest token, issued or refreshed, is the closest thing to its last use.
+    // An app signed in for weeks gets no new token while it works, so its calls of the last day count too.
     engine.query<{ client_id: string; client_name: string; last_seen: string | null }>(
-      `SELECT c.client_id, c.client_name, max(t.created_at)::text AS last_seen
-         FROM oauth_clients c LEFT JOIN oauth_tokens t ON t.client_id = c.client_id
+      `SELECT c.client_id, c.client_name, GREATEST(t.at, u.at)::text AS last_seen
+         FROM oauth_clients c
+         LEFT JOIN (SELECT client_id, max(created_at) AS at FROM oauth_tokens GROUP BY client_id) t ON t.client_id = c.client_id
+         LEFT JOIN (SELECT token_name, max(created_at) AS at FROM mcp_request_log
+                     WHERE created_at > now() - interval '24 hours' GROUP BY token_name) u ON u.token_name = c.client_id
         WHERE c.deleted_at IS NULL
-        GROUP BY c.client_id, c.client_name, c.created_at
-        ORDER BY max(t.created_at) DESC NULLS LAST, c.created_at DESC LIMIT 500`,
+        ORDER BY GREATEST(t.at, u.at) DESC NULLS LAST, c.created_at DESC LIMIT 500`,
     ),
     engine.query<{ name: string; label: string; last_seen: string | null }>(
       `SELECT name, COALESCE(max(display_name), name) AS label, max(last_used_at)::text AS last_seen

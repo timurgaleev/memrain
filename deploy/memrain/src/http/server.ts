@@ -60,6 +60,7 @@ import {
 import { makeMcpHandler } from "../mcp/http_transport.ts";
 import { RateLimiter, type RateLimiterOptions } from "../mcp/rate_limit.ts";
 import { resolveClientIp } from "./client-key.ts";
+import { asCaller } from "./request-caller.ts";
 import { createAdminAuth, type AdminAuth } from "./admin.ts";
 import { handleAdminApi } from "./admin-api.ts";
 import { handleConnectorCallbackPage } from "./admin-connectors.ts";
@@ -230,6 +231,8 @@ export interface ServerOptions {
    * magic link. Omitted → no admin surface.
    */
   adminBootstrapToken?: string;
+  /** That token was made at this start, not configured (http/admin.ts bootstrapGenerated). */
+  adminBootstrapGenerated?: boolean;
   /** Public base URL for minted admin magic-links (falls back to the request host). */
   publicUrl?: string;
   /** Maintenance mode is on: `/health` says so (see core/quiescence.ts). */
@@ -341,6 +344,7 @@ export function startServer(opts: ServerOptions): ServerHandle {
   if (opts.adminBootstrapToken && opts.adminBootstrapToken.length > 0) {
     adminAuth = createAdminAuth({
       bootstrapToken: opts.adminBootstrapToken,
+      bootstrapGenerated: opts.adminBootstrapGenerated === true,
       ...(opts.publicUrl ? { publicUrl: opts.publicUrl } : {}),
       storage: opts.storage,
       // Names the client behind a parked /authorize so the operator confirms a
@@ -360,6 +364,8 @@ export function startServer(opts: ServerOptions): ServerHandle {
           }
         : {}),
     });
+    // At every start, also one nobody signs in to: a start that skips this counts as an older release (migration 286).
+    void adminAuth.startSignIns().catch((e: unknown) => console.error("[admin] sign-ins from before this start could not be read:", e instanceof Error ? e.message : e));
   }
 
   // Owner approval on /authorize: a logged-in operator must approve each new
@@ -480,6 +486,12 @@ export function startServer(opts: ServerOptions): ServerHandle {
         );
       }
 
+      // Before anything asks whether an admin is signed in. Unreadable sign-ins let nobody in; the panel is told to try again, not to sign in.
+      if (adminAuth && !url.pathname.startsWith("/admin/assets/") && !(await adminAuth.admit(req))
+        && (url.pathname.startsWith("/admin/api/") || url.pathname === "/admin/events")) {
+        return Response.json({ error: "Sign-ins cannot be checked right now. Try again in a minute." }, { status: 503 });
+      }
+
       // CORS preflight — answered BEFORE auth: preflights carry no
       // credentials by design, so the bearer guard would 401 every browser
       // client. 204 either way; grant headers only for allowlisted origins.
@@ -549,6 +561,7 @@ export function startServer(opts: ServerOptions): ServerHandle {
                 ...(info.spendId ? { spendId: info.spendId } : {}),
                 ...(info.principal ? { principal: info.principal } : {}),
                 ...(info.toolSurface ? { toolSurface: info.toolSurface } : {}),
+                ...(info.toolList ? { toolList: info.toolList } : {}),
                 ...(info.minTrust ? { minTrust: info.minTrust } : {}),
                 ...(info.memberId ? { memberId: info.memberId } : {}),
                 ...(info.collectionScoped ? { collectionScoped: info.collectionScoped } : {}),
@@ -713,14 +726,14 @@ export function startServer(opts: ServerOptions): ServerHandle {
       // Inbound webhooks: the token in the path is the credential (http/hooks.ts).
       if (isHookPath(url.pathname)) {
         const key = resolveRateLimitBucket(resolveClientIp(req), server.requestIP(req)?.address).key;
-        const res = await handleHookRoute(req, url, {
+        const res = await asCaller(req, server.requestIP(req)?.address, null, () => handleHookRoute(req, url, {
           storage: opts.storage,
           allowRequest: () => hookLimits.allowRequest(key, url.pathname),
           allowAccepted: hookLimits.allowAccepted,
           admitUrl: hookLimits.admitUrl,
           telegram: hookLimits.telegram,
           clientKey: key,
-        });
+        }));
         if (res) return res;
       }
       if (url.pathname === "/ingest" && req.method === "POST") {
@@ -749,6 +762,7 @@ export function startServer(opts: ServerOptions): ServerHandle {
                 ...(info.spendId ? { spendId: info.spendId } : {}),
                 ...(info.principal ? { principal: info.principal } : {}),
                 ...(info.toolSurface ? { toolSurface: info.toolSurface } : {}),
+                ...(info.toolList ? { toolList: info.toolList } : {}),
                 ...(info.minTrust ? { minTrust: info.minTrust } : {}),
                 ...(info.memberId ? { memberId: info.memberId } : {}),
                 ...(info.collectionScoped ? { collectionScoped: info.collectionScoped } : {}),
@@ -767,12 +781,11 @@ export function startServer(opts: ServerOptions): ServerHandle {
           server.requestIP(req)?.address,
         ).key;
         // A member's ingest is checked again in every write it makes (core/member-write-guard.ts).
-        return runAsMember(ingestAuth?.memberId, () => handleIngestRoute(req, {
+        return asCaller(req, server.requestIP(req)?.address, ingestAuth?.memberId, () => runAsMember(ingestAuth?.memberId, () => handleIngestRoute(req, {
           storage: opts.storage,
           ...(ingestAuth !== undefined ? { authInfo: ingestAuth } : {}),
           allowRequest: () => ingestRateLimiter.allow(ip),
-          clientIp: ip,
-        }));
+        })));
       }
       if (url.pathname === "/mcp" && mcpHandler) {
         // Evaluate the internal-token gate once per request; the handler
@@ -783,12 +796,12 @@ export function startServer(opts: ServerOptions): ServerHandle {
         // reaches here without the token is a principal the OAuth path
         // resolved — the handler judges those on scope, not on this bit.
         const ia = evaluateInternalAuth(req, internalAuthOpts);
-        return mcpHandler(req, {
+        return asCaller(req, server.requestIP(req)?.address, oauthAuth?.memberId, () => mcpHandler(req, {
           isPublic: guard.isPublic,
           internalAuthOk: ia.allow,
           ...(oauthAuth !== undefined ? { authInfo: oauthAuth } : {}),
           issuer: resolveIssuer(url, opts.publicUrl),
-        });
+        }));
       }
       const shared = await handleShareView(req, url, opts.storage);
       if (shared) return shared;

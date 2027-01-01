@@ -10,6 +10,8 @@
  *
  * Two failure modes, treated differently:
  *   - **Scraper junk** (built-in pattern OR operator literal) → HIDE. The
+ *     built-in patterns run only when the operator turned them on
+ *     (`junkPatternsEnabled`): a page that quotes an error page is somebody's text. The
  *     caller stamps the `quarantine` marker (visibility filter drops it from
  *     search) and `embed_skip` (so no Titan spend is wasted on a hidden page).
  *     When the operator opts into `reject` disposition the caller throws a
@@ -421,6 +423,22 @@ export function sanityGateEnabled(
 ): boolean {
   const v = (raw ?? "").trim().toLowerCase();
   return !(v === "1" || v === "true");
+}
+
+/**
+ * Whether the built-in junk patterns run: only for an operator who set
+ * `MEMRAIN_CONTENT_SANITY_JUNK_PATTERNS=1` or chose to reject junk. Off by
+ * default: a note that says "Access denied" is somebody's text.
+ */
+export function junkPatternsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const v = (env["MEMRAIN_CONTENT_SANITY_JUNK_PATTERNS"] ?? "").trim().toLowerCase();
+  return v === "1" || v === "true" || sanityDisposition(env["MEMRAIN_SANITY_DISPOSITION"]) === "reject";
+}
+
+/** The pattern names a check skips: every built-in while they are off, and the ones switched off by name. */
+export function skippedPatterns(): ReadonlySet<string> {
+  const named = resolveDisabledPatterns();
+  return junkPatternsEnabled() ? named : new Set([...named, ...BUILT_IN_JUNK_PATTERNS.map((p) => p.name)]);
 }
 
 /**

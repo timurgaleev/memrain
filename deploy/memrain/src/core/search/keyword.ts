@@ -156,8 +156,57 @@ export const RELAXED_STOPWORDS: ReadonlySet<string> = new Set([
   "nur", "war", "wird", "werden", "kann", "hat", "haben",
 ]);
 
+/**
+ * The other words a question is built from, beside RELAXED_STOPWORDS: English,
+ * German and Russian. An English text index drops such words by itself; the
+ * 'simple' one keeps them, so "what is the notice period for the office" asks
+ * for a chunk that holds "what", "is", "the" and "for" as well.
+ */
+const QUESTION_WORDS: ReadonlySet<string> = new Set([
+  "a", "an", "of", "to", "in", "on", "at", "by", "is", "it", "or", "as", "be", "do", "if", "me", "my", "no", "so", "up",
+  "we", "he", "i", "am", "him", "she", "hers", "ours", "yours", "theirs", "whose", "doing", "having", "because", "until",
+  "while", "again", "further", "once", "here", "both", "each", "few", "more", "most", "other", "such", "nor", "only", "own",
+  "same", "too", "very", "just", "now", "tell", "show", "please", "there",
+  "im", "um", "zu", "es", "er", "du", "ob", "da", "wo", "ich", "mir", "mich", "dir", "dich", "uns", "euch", "ihm", "ihn", "ihnen",
+  "wann", "warum", "wieso", "weshalb", "was", "wem", "wen", "wessen", "welche", "welcher", "welches", "welchen", "welchem",
+  "gibt", "hier", "dort", "doch", "wenn", "weil", "vom", "beim", "ins", "durch", "gegen", "ohne", "unter", "vor", "zwischen",
+  "mein", "meine", "meinen", "meiner", "dein", "deine", "sein", "seine", "ihre", "ihren", "ihrer", "unser", "unsere", "unseren",
+  "unserer", "bin", "bist", "seid", "waren", "wurde", "wurden", "hatte", "hatten", "habe", "kein", "keine", "bitte", "zeig",
+  "\u0447\u0442\u043E", "\u043A\u0430\u043A", "\u043A\u043E\u0433\u0434\u0430", "\u0433\u0434\u0435", "\u043A\u0442\u043E",
+  "\u044D\u0442\u043E", "\u0434\u043B\u044F", "\u0438\u043B\u0438", "\u0435\u0441\u0442\u044C", "\u043F\u0440\u043E",
+  "\u043F\u0440\u0438", "\u0447\u0435\u043C", "\u0435\u0433\u043E", "\u043E\u043D\u0430", "\u043E\u043D\u0438",
+  "\u043D\u0430\u043C", "\u043D\u0430\u0441", "\u043F\u043E", "\u043D\u0430", "\u0438\u0437", "\u043E\u0442", "\u0434\u043E",
+  "\u0438", "\u0432", "\u0441", "\u0443", "\u043D\u0435", "\u043A\u0430\u043A\u043E\u0439", "\u043A\u0430\u043A\u0430\u044F",
+  "\u043A\u0430\u043A\u0438\u0435", "\u043F\u043E\u0447\u0435\u043C\u0443", "\u0441\u043A\u043E\u043B\u044C\u043A\u043E",
+]);
+
+const isFunctionWord = (word: string): boolean => RELAXED_STOPWORDS.has(word) || QUESTION_WORDS.has(word);
+
+/**
+ * The query without the words a question is built from, or null when it holds
+ * none of them or nothing else. Searched when the query as typed matched no
+ * chunk, so a page is found by the words that say what the question is about.
+ */
+export function questionContent(query: string): string | null {
+  const words = query.split(/\s+/).filter(Boolean);
+  const kept = words.filter((w) => {
+    const bare = /[\p{L}\p{N}](?:.*[\p{L}\p{N}])?/su.exec(w)?.[0].normalize("NFC").toLowerCase();
+    return bare !== undefined && !isFunctionWord(bare.replace(/['\u2019](?:[sdm]|re|ve|ll)$/u, ""));
+  });
+  return kept.length > 0 && kept.length < words.length ? kept.join(" ") : null;
+}
+
 /** A lexeme matching at most this many chunks is rare; its count stops one past it. */
 export const RARE_LEXEME_CHUNK_CAP = 400;
+
+/** The query's distinct words as the keyword index reads them, in query order. */
+async function queryLexemes(engine: Engine, query: string): Promise<string[]> {
+  const r = await engine.query<{ lex: string }>(
+    `SELECT lexeme AS lex FROM unnest(to_tsvector('simple', $1)) ORDER BY positions[1], lexeme`,
+    [query],
+  );
+  return r.rows.map((row) => row.lex).filter(Boolean);
+}
 
 /**
  * The OR form of {@link keywordSearch}: a chunk matching ANY of the query's
@@ -184,11 +233,7 @@ export async function keywordSearchRelaxed(
 ): Promise<KeywordRow[]> {
   // One word has no OR form; skip the round trip that would only say so.
   if ((query.match(/[\p{L}\p{N}]+/gu) ?? []).length < 2) return [];
-  const lex = await engine.query<{ lex: string }>(
-    `SELECT lexeme AS lex FROM unnest(to_tsvector('simple', $1)) ORDER BY positions[1], lexeme`,
-    [query],
-  );
-  const all = lex.rows.map((r) => r.lex).filter(Boolean);
+  const all = await queryLexemes(engine, query);
   if (all.length < 2) return [];
   const lexemes = all
     .filter((l) => l.length >= MIN_RELAXED_LEXEME_LENGTH && !RELAXED_STOPWORDS.has(l))
@@ -199,7 +244,7 @@ export async function keywordSearchRelaxed(
   const counts = await lexemeChunkCounts(engine, lexemes, opts.sourceIds, opts.filters).catch(() => null);
   if (counts === null) return runKeywordQuery(engine, lexemes, tsquery, limit, opts);
   const rare = lexemes
-    .map((l, i) => ({ index: i, count: counts.get(l) ?? 0 }))
+    .map((l, i) => ({ index: i, count: counts.get(l)?.chunks ?? 0 }))
     .filter((t) => t.count > 0 && t.count <= RARE_LEXEME_CHUNK_CAP)
     .map((t) => ({ index: t.index, weight: 1 / t.count }));
   if (rare.length === 0) return runKeywordQuery(engine, lexemes, tsquery, limit, opts);
@@ -208,6 +253,79 @@ export async function keywordSearchRelaxed(
   const seen = new Set(first.map((r) => r.id));
   const rest = await runKeywordQuery(engine, lexemes, tsquery, limit, opts);
   return [...first, ...rest.filter((r) => !seen.has(r.id))].slice(0, limit);
+}
+
+/** Past this many chunks the size of the brain no longer changes what a word is worth. */
+const COUNTED_CHUNKS = 10_000;
+
+/** A keyword row and what its vote is worth beside the vector arm, above 0.5 and up to 1. */
+export interface WordVoteRow extends KeywordRow {
+  vote: number;
+}
+
+/**
+ * For a query no chunk matches in full: the pages that hold most of what it
+ * asks. Each content word weighs more the fewer chunks hold it, and a row votes
+ * with the share of the query's weight it holds in its text and title. A rare
+ * word counts wherever on the page it stands. Half of the weight or less is no
+ * vote, and neither is weight that two words would reach by chance, so a page
+ * that merely shares common words with the question stays out.
+ *
+ * Only chunks holding a rare word are read, at most RARE_LEXEME_CHUNK_CAP per
+ * word through the word index: common words alone never carry a vote.
+ */
+export async function keywordWordVotes(
+  engine: Engine,
+  query: string,
+  limit: number,
+  opts: KeywordSearchOptions = {},
+): Promise<WordVoteRow[]> {
+  if (query.length > MAX_AND_CHARS || (query.match(/[\p{L}\p{N}]+/gu) ?? []).length < 2) return [];
+  const lexemes = (await queryLexemes(engine, query))
+    .filter((l) => l.length >= 2 && !isFunctionWord(l)).slice(0, MAX_RELAXED_LEXEMES);
+  if (lexemes.length < 2) return [];
+  const counts = await lexemeChunkCounts(engine, lexemes, opts.sourceIds, opts.filters);
+  const rare = lexemes.flatMap((l, index) => {
+    const n = counts.get(l)?.chunks ?? 0;
+    return n > 0 && n <= RARE_LEXEME_CHUNK_CAP ? [{ index, weight: 1 / n }] : [];
+  });
+  if (rare.length === 0) return [];
+  const tsquery = `(${lexemes.map((_, i) => `memrain_keyword_query($${i + 1})`).join(" || ")})`;
+  const rows = await runKeywordQuery(engine, lexemes, tsquery, limit, opts, rare);
+  if (rows.length === 0) return [];
+  const [size, held] = await Promise.all([
+    // The table's own row estimate; counted only where the database keeps none yet.
+    // scope: operator-only the size of the whole index, a number that is never shown
+    engine.query<{ n: number | string }>(
+      `SELECT LEAST(COALESCE((SELECT NULLIF(GREATEST(reltuples, 0), 0) FROM pg_class WHERE oid = 'chunks'::regclass),
+                (SELECT count(*) FROM (SELECT 1 FROM chunks LIMIT ${COUNTED_CHUNKS}) x)), ${COUNTED_CHUNKS})::int AS n`),
+    engine.query<{ id: string; in_text: string[]; in_title: string[] }>(
+      `WITH w AS MATERIALIZED (SELECT lex, memrain_keyword_query(lex) AS q FROM unnest($2::text[]) AS u(lex))
+       SELECT c.id, ARRAY(SELECT w.lex FROM w WHERE c.search_vector @@ w.q) AS in_text,
+              ARRAY(SELECT w.lex FROM w WHERE t.v @@ w.q) AS in_title
+         FROM chunks c JOIN documents d ON d.id = c.document_id
+              CROSS JOIN LATERAL (SELECT to_tsvector('simple', memrain_fold_accents(COALESCE(d.title, ''))) AS v OFFSET 0) t
+        WHERE c.id = ANY($1::text[]) AND ($3::text[] IS NULL OR d.source_id = ANY($3::text[]))
+          AND ${visibilityClause("d")}`,
+      [rows.map((r) => r.id), lexemes, opts.sourceIds ?? null]),
+  ]);
+  const total = Math.max(Number(size.rows[0]?.n ?? 0), 3);
+  const weights = new Map(lexemes.map((l) => [l, Math.log(1 + total / Math.max(counts.get(l)?.chunks ?? 0, 1))] as const));
+  const whole = [...weights.values()].reduce((sum, w) => sum + w, 0);
+  const chance = 2 * Math.log(total);
+  const words = new Map(held.rows.map((r) => [r.id, r] as const));
+  return rows
+    .map((row, i) => {
+      const own = words.get(row.id);
+      const onPage = rare.map((t) => lexemes[t.index]!).filter((l) => counts.get(l)!.documents.has(row.documentId));
+      const weigh = (held: readonly string[]) => [...new Set(held)].reduce((sum, l) => sum + (weights.get(l) ?? 0), 0);
+      const text = weigh([...(own?.in_text ?? []), ...onPage]);
+      const all = weigh([...(own?.in_text ?? []), ...onPage, ...(own?.in_title ?? [])]);
+      return { row, i, text, vote: all > chance && all / whole > 0.5 ? all / whole : 0 };
+    })
+    .filter((r) => r.vote > 0)
+    .sort((a, b) => b.text - a.text || a.i - b.i)
+    .map(({ row, vote }) => ({ ...row, vote }));
 }
 
 /** Chunks read per typed name for the address beside it, the first by id of up to NAME_POOL found. */
@@ -291,13 +409,13 @@ export async function keywordAddressSearch(
     limit, opts, undefined, "c.id = ANY($2::text[])");
 }
 
-/** Chunks matching each lexeme, counted up to one past RARE_LEXEME_CHUNK_CAP, in the caller's scope and filters. */
+/** Chunks matching each lexeme, counted up to one past RARE_LEXEME_CHUNK_CAP, and their documents, in the caller's scope and filters. */
 async function lexemeChunkCounts(
   engine: Engine,
   lexemes: readonly string[],
   sourceIds: readonly string[] | undefined,
   filters: ChunkFilters | undefined,
-): Promise<Map<string, number>> {
+): Promise<Map<string, { chunks: number; documents: Set<string> }>> {
   const params: unknown[] = [lexemes, RARE_LEXEME_CHUNK_CAP + 1];
   let sourceFilter = "";
   if (sourceIds !== undefined) {
@@ -305,18 +423,19 @@ async function lexemeChunkCounts(
     sourceFilter = ` AND d.source_id = ANY($3::text[])`;
   }
   sourceFilter += chunkFilterClauses(params, filters);
-  const r = await engine.query<{ lex: string; n: number | string }>(
-    `SELECT u.lex,
-            (SELECT count(*)::int FROM (
-               SELECT 1 FROM chunks c
-                 JOIN documents d ON d.id = c.document_id
-                WHERE c.search_vector @@ memrain_keyword_query(u.lex)
-                  AND ${visibilityClause("d")}${sourceFilter}${buildHardExcludeClauseSql("d.source_path")}
-                LIMIT $2::int) x) AS n
-       FROM unnest($1::text[]) AS u(lex)`,
+  const r = await engine.query<{ lex: string; n: number | string; docs: string[] | null }>(
+    `SELECT u.lex, held.n, held.docs
+       FROM unnest($1::text[]) AS u(lex)
+       CROSS JOIN LATERAL (
+         SELECT count(*)::int AS n, array_agg(DISTINCT x.document_id) AS docs FROM (
+           SELECT c.document_id FROM chunks c
+             JOIN documents d ON d.id = c.document_id
+            WHERE c.search_vector @@ memrain_keyword_query(u.lex)
+              AND ${visibilityClause("d")}${sourceFilter}${buildHardExcludeClauseSql("d.source_path")}
+            LIMIT $2::int) x) held`,
     params,
   );
-  return new Map(r.rows.map((row) => [row.lex, Number(row.n)]));
+  return new Map(r.rows.map((row) => [row.lex, { chunks: Number(row.n), documents: new Set(row.docs ?? []) }]));
 }
 
 /** A per-term page count stops one past this; the caller reports it as "1000+". */

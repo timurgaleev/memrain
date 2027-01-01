@@ -33,6 +33,7 @@ import { createHash } from "node:crypto";
 import type { Engine } from "./engine/interface.ts";
 import { andSourceScope } from "./source-scope.ts";
 import { escapeLike, liveEndpointSql } from "./links.ts";
+import { pageKinds, typesOfNature, type Kinds } from "./kinds.ts";
 
 export const DEDUPE_PREVIEW_SCHEMA_VERSION = 1 as const;
 /** A key value carried by more pages than this in one source is counted, never a key. */
@@ -177,8 +178,10 @@ const CORPORATE_SUFFIXES: ReadonlySet<string> = new Set(["inc", "incorporated", 
 /** Values written in a handle field when the handle is not known. */
 const PLACEHOLDER_HANDLES: ReadonlySet<string> = new Set(["unknown", "none", "null", "nil", "na", "tbd", "todo", "unset", "undefined",
   "private", "redacted", "anonymous", "true", "false", "yes", "no"]);
-/** Page types read as companies; with no schema of its own an organization page is one. */
-const COMPANY_TYPES: ReadonlySet<string> = new Set(["company", "organization"]);
+/** Page types read as companies; an organization page is one until somebody says what kind it is. */
+const companyTypes = (kinds: Kinds): string[] => [...typesOfNature(kinds, "company"), ...(kinds.byWord.has("organization") ? [] : ["organization"])];
+/** Every type the finder reads, as `lower(btrim(type))`. */
+export const duplicateTypes = (kinds: Kinds): string[] => [...typesOfNature(kinds, "person"), ...companyTypes(kinds)];
 const STRONG_KEYS: ReadonlySet<KeyType> = new Set(["linkedin", "github", "domain", "declared_id"]);
 
 interface KeySpec { key: KeyType; key_class: KeyClass; fields: readonly string[]; kinds: readonly EntityKind[]; norm: (raw: string, kind: EntityKind) => string | null }
@@ -272,8 +275,8 @@ export function pageFingerprint(kind: EntityKind, variant: string, keys: Readonl
 const pageKey = (sourceId: string, slug: string) => `${sourceId}\t${slug}`;
 const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
-function toPage(row: { slug: string; source_id: string; type: string; title: string | null; keys: Record<string, unknown> | null; revision?: string }, idFields: readonly string[]): EntityPage {
-  const kind: EntityKind = COMPANY_TYPES.has(row.type.trim().toLowerCase()) ? "company" : "person";
+function toPage(row: { slug: string; source_id: string; type: string; title: string | null; keys: Record<string, unknown> | null; revision?: string }, idFields: readonly string[], companies: ReadonlySet<string>): EntityPage {
+  const kind: EntityKind = companies.has(row.type.trim().toLowerCase()) ? "company" : "person";
   const truth = row.keys ?? {};
   const keys = new Map<string, PageKey>();
   const add = (key: KeyType, field: string, key_class: KeyClass, value: string | null) => {
@@ -305,7 +308,8 @@ function toPage(row: { slug: string; source_id: string; type: string; title: str
 export async function scanEntityPages(engine: Engine, opts: { sourceIds?: string[]; idFields?: readonly string[]; slugs?: readonly string[] } = {}): Promise<EntityScan> {
   const idFields = [...new Set([...DEFAULT_ID_FIELDS, ...(opts.idFields ?? [])].map((f) => f.trim()).filter(Boolean))].sort();
   const fields = [...new Set([...KEY_SPECS.flatMap((s) => s.fields), "aliases", "distinct_from", ...idFields])];
-  const params: unknown[] = [fields];
+  const kinds = await pageKinds(engine);
+  const params: unknown[] = [fields, duplicateTypes(kinds)];
   let scope = andSourceScope("p.source_id", opts.sourceIds, params);
   if (opts.slugs) {
     params.push([...opts.slugs]);
@@ -317,13 +321,14 @@ export async function scanEntityPages(engine: Engine, opts: { sourceIds?: string
             (SELECT jsonb_object_agg(e.key, e.value) FROM jsonb_each(COALESCE(p.compiled_truth, '{}'::jsonb)) AS e
               WHERE e.key = ANY($1::text[])) AS keys
        FROM pages p
-      WHERE p.deleted_at IS NULL AND lower(btrim(p.type)) IN ('person', 'company', 'organization')
+      WHERE p.deleted_at IS NULL AND lower(btrim(p.type)) = ANY($2::text[])
         AND p.slug NOT LIKE 'life/diary/%' AND ${liveEndpointSql("p.slug")}${scope}
       ORDER BY p.source_id COLLATE "C", p.slug COLLATE "C"
       LIMIT ${MAX_PAGES + 1}`,
     params,
   );
-  const pages = rows.slice(0, MAX_PAGES).map((r) => toPage(r, idFields));
+  const companies = new Set(companyTypes(kinds));
+  const pages = rows.slice(0, MAX_PAGES).map((r) => toPage(r, idFields, companies));
   const carriers = new Map<string, EntityPage[]>();
   for (const p of pages) for (const [id, k] of p.keys) for (const v of k.values) {
     const cv = `${p.source_id}\n${id}\n${v}`;
@@ -351,23 +356,37 @@ export async function scanEntityPages(engine: Engine, opts: { sourceIds?: string
  * as a full scan of the source would group them, read without one. The
  * candidates are found with a text test that can only over-match (a value
  * inside the page's fields; a phone's digits inside the fields' digits) and
- * judged by the same normalization as any scan.
+ * judged by the same normalization as any scan. Past `max` pages every value
+ * gets the same number of candidates: one that very many pages carry is still
+ * seen as crowded, and hides neither `slugs` nor what only a few share.
  */
-export async function scanEntityNeighborhood(engine: Engine, sourceId: string, slugs: readonly string[]): Promise<EntityScan> {
+export async function scanEntityNeighborhood(engine: Engine, sourceId: string, slugs: readonly string[], max = MAX_PAGES): Promise<EntityScan> {
   const own = await scanEntityPages(engine, { sourceIds: [sourceId], slugs });
   const text: string[] = [];
   const digits: string[] = [];
   for (const p of own.pages) for (const k of p.keys.values()) for (const v of k.values) (k.key === "phone" ? digits : text).push(`%${escapeLike(v)}%`);
   if (text.length + digits.length === 0) return own;
-  const r = await engine.query<{ slug: string }>(
+  const r = await engine.query<{ slug: string; hits: number[] }>(
     // scope: upstream confined to the one source the caller names, as the scan above
-    `SELECT p.slug FROM pages p
-      WHERE p.source_id = $1 AND p.deleted_at IS NULL AND lower(btrim(p.type)) IN ('person', 'company', 'organization')
-        AND (lower(COALESCE(p.compiled_truth, '{}'::jsonb)::text) LIKE ANY($2::text[])
-             OR regexp_replace(COALESCE(p.compiled_truth, '{}'::jsonb)::text, '[^0-9]', '', 'g') LIKE ANY($3::text[]))`,
-    [sourceId, text, digits],
+    `SELECT c.slug, ARRAY(SELECT k.n::int FROM unnest($2::text[] || $3::text[]) WITH ORDINALITY AS k(v, n)
+                           WHERE CASE WHEN k.n <= cardinality($2::text[]) THEN c.text LIKE k.v ELSE c.digits LIKE k.v END) AS hits
+       FROM (SELECT p.slug, lower(COALESCE(p.compiled_truth, '{}'::jsonb)::text) AS text,
+                    CASE WHEN cardinality($3::text[]) > 0 THEN regexp_replace(COALESCE(p.compiled_truth, '{}'::jsonb)::text, '[^0-9]', '', 'g') END AS digits
+               FROM pages p WHERE p.source_id = $1 AND p.deleted_at IS NULL AND lower(btrim(p.type)) = ANY($4::text[]) OFFSET 0) c
+      WHERE c.text LIKE ANY($2::text[]) OR c.digits LIKE ANY($3::text[])`,
+    [sourceId, text, digits, duplicateTypes(await pageKinds(engine))],
   );
-  return scanEntityPages(engine, { sourceIds: [sourceId], slugs: [...new Set([...slugs, ...r.rows.map((x) => x.slug)])] });
+  let near = r.rows;
+  if (slugs.length + near.length > max) {
+    const share = Math.floor((max - slugs.length) / (text.length + digits.length));
+    const taken = new Map<number, number>();
+    near = near.filter(({ hits }) => {
+      if (!hits.some((h) => (taken.get(h) ?? 0) < share)) return false;
+      for (const h of hits) taken.set(h, (taken.get(h) ?? 0) + 1);
+      return true;
+    });
+  }
+  return scanEntityPages(engine, { sourceIds: [sourceId], slugs: [...new Set([...slugs, ...near.map((x) => x.slug)])] });
 }
 
 /** The class and evidence of one set of pages (same source and kind). */

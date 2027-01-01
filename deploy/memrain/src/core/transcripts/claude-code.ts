@@ -5,14 +5,17 @@
  * timestamp, isSidechain?, isMeta?}` with `content` a string or a block list.
  *
  * Only what was said is kept: `text` blocks. Tool calls, tool results (which
- * arrive as `user` records; an AskUserQuestion answer is the exception, it is
- * the person's decision and becomes a user turn), thinking and images are dropped, as are sub-agent
+ * arrive as `user` records; the exceptions are an AskUserQuestion answer and
+ * the words typed when refusing a tool, the person's own, which become user
+ * turns), thinking and images are dropped, as are sub-agent
  * traffic (`isSidechain`), harness notes (`isMeta`), the compaction summary,
  * the context the harness injects into a prompt (`<system-reminder>`
  * blocks, slash-command bookkeeping; what the person typed after the command
  * stays, as `/command text`), and whole user records the harness
  * delivered rather than the person typed (see {@link HARNESS_ORIGINS}). One reply is often written as several
  * records sharing an API message id; those are joined back into one turn.
+ * What the person typed while the assistant was busy stands only in an
+ * `attachment` record (`queued_command`) and is a user turn as well.
  *
  * A turn that is only pasted content (`<pasted_content>` blocks) is kept as
  * written, but it is not something the person said: it never names the
@@ -99,13 +102,17 @@ export function cleanClaudeCodeText(text: string, typed = false): string {
   return INTERRUPTED_RE.test(t) ? "" : t;
 }
 
-function contentText(content: unknown, typed: boolean): string {
-  if (typeof content === "string") return cleanClaudeCodeText(content, typed);
-  if (!Array.isArray(content)) return "";
-  return content
+function contentBlocks(content: unknown): string[] {
+  return (Array.isArray(content) ? content : [])
     .map(asRecord)
     .filter((b): b is Record<string, unknown> => b !== null && b["type"] === "text" && typeof b["text"] === "string")
-    .map((b) => cleanClaudeCodeText(b["text"] as string, typed))
+    .map((b) => b["text"] as string);
+}
+
+function contentText(content: unknown, typed: boolean): string {
+  if (typeof content === "string") return cleanClaudeCodeText(content, typed);
+  return contentBlocks(content)
+    .map((t) => cleanClaudeCodeText(t, typed))
     .filter((t) => t.length > 0)
     .join("\n\n");
 }
@@ -129,6 +136,74 @@ function answersText(result: Record<string, unknown> | null): string {
     .join("\n");
 }
 
+const REFUSAL_RE = /^The user doesn't want to proceed with this tool use\. The tool use was rejected \(eg\. if it was a file edit, the new_string was NOT written to the file\)\. (?:To tell you how to proceed, the user said:|The user provided the following reason for the rejection:)/;
+const REFUSAL_NOTE = "\n\nNote: The user's next message may contain a correction or preference.";
+
+const isUsersRefusal = (decision: unknown): boolean => {
+  const d = asRecord(decision);
+  return (d?.["decision"] === "reject" || d?.["decision"] === "deny") && (d["source"] === "user_reject" || d["source"] === "user");
+};
+
+/**
+ * Whether Claude Code itself noted that the person refused the tool. The text
+ * of a result proves nothing: a tool writes its own error and could put words
+ * in the person's mouth.
+ */
+function refusedByPerson(rec: Record<string, unknown>, toolUseId: unknown): boolean {
+  const [kind, decision, metas] = [rec["toolDenialKind"], rec["permissionDecision"] ?? null, rec["tool_result_meta"] ?? null];
+  if ((rec["mcpMeta"] ?? null) !== null || (kind !== undefined && kind !== "user-rejected") || (decision !== null && !isUsersRefusal(decision))) return false;
+  if (metas !== null) {
+    const all = Array.isArray(metas) ? metas.map(asRecord) : [];
+    const own = all.find((m) => m?.["id"] !== undefined && m["id"] === toolUseId) ?? (all.length === 1 && all[0]?.["id"] === undefined ? all[0] : null);
+    return own?.["non_execution_kind"] === "user-rejected";
+  }
+  return kind === "user-rejected" || decision !== null || rec["toolUseResult"] === "User rejected tool use" || nonEmpty(rec["userFeedback"]) !== null;
+}
+
+/** What the person typed when refusing a tool, or "". */
+function refusalText(rec: Record<string, unknown>, content: unknown): string {
+  const results = Array.isArray(content) ? content.map(asRecord).filter((b) => b?.["type"] === "tool_result") : [];
+  const result = results.length === 1 ? results[0]! : null;
+  if (result?.["is_error"] !== true || !refusedByPerson(rec, result["tool_use_id"])) return "";
+  const body = result["content"];
+  const text = typeof body === "string" ? body : contentBlocks(body).join("\n");
+  const intro = REFUSAL_RE.exec(text);
+  if (!intro) return "";
+  const note = text.lastIndexOf(REFUSAL_NOTE);
+  const said = cleanClaudeCodeText(text.slice(intro[0].length, note < 0 ? undefined : note));
+  return said.startsWith("The user wants to clarify these questions.") ? "" : said;
+}
+
+const RELAYED_RE = /^\s*(?:Another Claude session sent a message(?: while you were working)?:\s*)?<(cross-session-message|teammate-message|agent-message|task-notification)[\s>]/;
+/** How the notes begin that Claude Code writes under another agent's message. */
+const RELAYED_NOTE_RE = /^(?:This (?:came|is) from another Claude session|That "other Claude session" is|IMPORTANT: This is NOT from your user|This was written by another person or one of their threads)/;
+
+/** Notifications or other agents' messages and nothing else. */
+function isRelayed(text: string): boolean {
+  let rest = text;
+  for (let tag = RELAYED_RE.exec(rest)?.[1]; tag !== undefined; tag = RELAYED_RE.exec(rest)?.[1]) {
+    const close = rest.indexOf(`</${tag}>`);
+    if (close < 0) return false;
+    rest = rest.slice(close + tag.length + 3).trim();
+    if (rest === "" || RELAYED_NOTE_RE.test(rest)) return true;
+  }
+  return false;
+}
+
+const originKind = (rec: Record<string, unknown>): unknown =>
+  asRecord(rec["origin"])?.["kind"] ?? asRecord(asRecord(rec["attachment"])?.["origin"])?.["kind"];
+
+/** What the person typed while the assistant was busy, or "" for any other attachment. */
+function queuedText(rec: Record<string, unknown>): string {
+  const queued = asRecord(rec["attachment"]);
+  if (queued?.["type"] !== "queued_command" || queued["commandMode"] !== "prompt" || queued["isMeta"] === true || queued["humanTurn"] === false) return "";
+  const origin = originKind(rec);
+  if (HARNESS_ORIGINS.has(origin)) return "";
+  const prompt = queued["prompt"];
+  const raw = typeof prompt === "string" ? prompt : contentBlocks(prompt).join("\n\n");
+  return origin !== "human" && isRelayed(raw) ? "" : contentText(prompt, true);
+}
+
 function nonEmpty(v: unknown): string | null {
   return typeof v === "string" && v.trim() ? v.trim() : null;
 }
@@ -140,8 +215,12 @@ export function parseClaudeCodeSession(records: readonly unknown[]): AdapterResu
   let skippedMessages = 0;
   const uuids = new Set<string>();
   const summaries: Array<{ leaf: string; text: string }> = [];
+  // What was typed while the assistant was busy or when refusing a tool: releases before 2027 did not read it.
+  const late = new Set<TranscriptMessage>();
+  /** Where the last message that is not one of those stands. */
+  let lastSaid = -1;
   // Any `user` record past the sidechain, meta, compaction and harness-origin
-  // filters, kept or not: tool results and slash-command bookkeeping arrive as
+  // filters, kept or not, and any prompt typed meanwhile: tool results and slash-command bookkeeping arrive as
   // user records, so a log with those and no kept user turn is understood.
   // One with none is the shape a renamed record leaves.
   let sawUserRecord = false;
@@ -151,7 +230,7 @@ export function parseClaudeCodeSession(records: readonly unknown[]): AdapterResu
   // The `entrypoint` of every kept user turn: only `cli`, the terminal a person
   // types into, makes the user turns the owner's. An SDK or `claude -p` run, or
   // a record with no entrypoint, stays speaker-unknown.
-  const userEntrypoints = new Set<unknown>();
+  const userEntrypoints = new Map<TranscriptMessage, unknown>();
 
   for (const raw of records) {
     const rec = asRecord(raw);
@@ -169,43 +248,49 @@ export function parseClaudeCodeSession(records: readonly unknown[]): AdapterResu
       if (leaf && text) summaries.push({ leaf, text });
       continue;
     }
-    if (type !== "user" && type !== "assistant") continue;
+    const queued = type === "attachment" ? queuedText(rec) : "";
+    if (type !== "user" && type !== "assistant" && queued === "") continue;
+    const role = type === "assistant" ? "assistant" : "user";
     const message = asRecord(rec["message"]);
-    const text =
-      (message ? contentText(message["content"], type === "user") : "") ||
-      (type === "user" ? answersText(asRecord(rec["toolUseResult"])) : "");
+    const said =
+      queued === "" ? (message ? contentText(message["content"], type === "user") : "") || (type === "user" ? answersText(asRecord(rec["toolUseResult"])) : "") : "";
+    const text = said || queued || (type === "user" ? refusalText(rec, message?.["content"]) : "");
     if (
       rec["isSidechain"] === true ||
       rec["isMeta"] === true ||
       rec["isCompactSummary"] === true ||
-      (type === "user" && HARNESS_ORIGINS.has(asRecord(rec["origin"])?.["kind"]))
+      (type === "user" && HARNESS_ORIGINS.has(originKind(rec)))
     ) {
       skippedMessages++;
       continue;
     }
-    if (type === "user") sawUserRecord = true;
+    if (role === "user") sawUserRecord = true;
     if (!text) {
       if (isUnreadable(message?.["content"])) sawUnreadable = true;
       skippedMessages++;
       continue;
     }
     const apiId = type === "assistant" ? nonEmpty(message?.["id"]) : null;
-    const prev = messages[messages.length - 1];
+    // One reply, also when the person typed something while it was written.
+    const prev = messages[lastSaid];
     if (prev && prev.role === "assistant" && type === "assistant" && apiId !== null && apiId === lastApiId) {
-      messages[messages.length - 1] = { ...prev, text: `${prev.text}\n\n${text}` };
+      messages[lastSaid] = { ...prev, text: `${prev.text}\n\n${text}` };
       continue;
     }
-    lastApiId = apiId;
+    if (said !== "") lastApiId = apiId;
     // A turn some other origin delivered (a channel message, say) is not one the person typed here.
-    const originKind = asRecord(rec["origin"])?.["kind"];
-    if (type === "user") userEntrypoints.add(originKind === undefined || originKind === "human" ? rec["entrypoint"] : "non-human-origin");
-    messages.push({
+    const origin = originKind(rec);
+    const turn: TranscriptMessage = {
       id: uuid ?? "",
-      role: type,
-      speaker: type === "user" ? (AGENT_ENTRYPOINTS.has(rec["entrypoint"]) ? "Agent" : "User") : "Claude",
+      role,
+      speaker: role === "user" ? (AGENT_ENTRYPOINTS.has(rec["entrypoint"]) ? "Agent" : "User") : "Claude",
       text,
       ts: toEpochMs(rec["timestamp"]),
-    });
+    };
+    if (role === "user") userEntrypoints.set(turn, origin === undefined || origin === "human" ? rec["entrypoint"] : "non-human-origin");
+    if (said === "") late.add(turn);
+    else lastSaid = messages.length;
+    messages.push(turn);
   }
 
   if (id === null) {
@@ -220,18 +305,19 @@ export function parseClaudeCodeSession(records: readonly unknown[]): AdapterResu
   // A resumed session file also carries summaries of the sessions it resumed;
   // only one that points into this file describes it.
   const own = summaries.filter((s) => uuids.has(s.leaf)).at(-1);
+  const reading = (turns: TranscriptMessage[]) => {
+    const users = turns.filter((m) => m.role === "user");
+    return {
+      title: own?.text ?? titleFromText(users.find((m) => !isPasteOnly(m.text))?.text),
+      startedAt: turns.find((m) => m.ts !== null)?.ts ?? null,
+      messages: turns,
+      ...(users.length > 0 && users.every((m) => m.speaker === "Agent") ? { origin: "agent" as const } : {}),
+      ...(users.length > 0 && users.every((m) => userEntrypoints.get(m) === "cli") ? { ownerBasis: "session_user" as const } : {}),
+    };
+  };
+  const before = messages.filter((m) => !late.has(m));
   return {
-    sessions: [
-      {
-        format: "claude-code",
-        id,
-        title: own?.text ?? titleFromText(messages.find((m) => m.role === "user" && !isPasteOnly(m.text))?.text),
-        startedAt: messages.find((m) => m.ts !== null)?.ts ?? null,
-        messages,
-        ...(messages.some(m => m.role === "user") && messages.filter(m => m.role === "user").every(m => m.speaker === "Agent") ? { origin: "agent" as const } : {}),
-        ...(userEntrypoints.size === 1 && userEntrypoints.has("cli") ? { ownerBasis: "session_user" as const } : {}),
-      },
-    ],
+    sessions: [{ format: "claude-code", id, ...reading(messages), ...(late.size > 0 && before.length > 0 ? { earlier: reading(before) } : {}) }],
     skipped: [],
     skippedMessages,
   };

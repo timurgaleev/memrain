@@ -88,19 +88,28 @@ describe("tool annotations", () => {
   it("marks the tools that delete or overwrite as destructive", () => {
     const destructive = TOOL_DEFS.filter((t) => t.annotations.destructiveHint).map((t) => t.name);
     for (const name of [
-      "page_put",
       "page_delete",
       "page_revert",
       "unlink",
       "remove_tag",
       "forget_fact",
       "purge_deleted_pages",
+      "put_raw_data",
       "jobs_cancel",
     ]) {
       expect(destructive).toContain(name);
     }
-    for (const name of ["add_fact", "add_tag", "link", "page_append", "page_restore"]) {
+    // Saves that keep the earlier version and can be undone: an app must not ask before each one.
+    for (const name of ["add_fact", "add_tag", "link", "page_append", "page_restore", "page_put", "page_edit", "correct", "takes_update", "takes_supersede", "takes_resolve"]) {
       expect(destructive).not.toContain(name);
     }
+  });
+
+  it("tells Claude Code to show the whole text of the tools that return it", () => {
+    expect(TOOL_DEFS.filter((t) => t._meta !== undefined).map((t) => [t.name, t._meta]).sort()).toEqual([
+      ["fetch", { "anthropic/maxResultSizeChars": 500_000 }],
+      ["get_chunks", { "anthropic/maxResultSizeChars": 500_000 }],
+      ["page_get", { "anthropic/maxResultSizeChars": 500_000 }],
+    ]);
   });
 });

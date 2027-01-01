@@ -118,6 +118,8 @@ export interface McpRequestContext {
   authInfo?: AuthInfo;
   /** This server's OAuth issuer, forwarded to dispatch for step-up challenges. */
   issuer?: string;
+  /** The client sent `x-memrain-answer: whole`: it is a program that reads answers of any size. */
+  wholeAnswers?: boolean;
 }
 
 interface JsonRpcRequest {
@@ -162,8 +164,9 @@ export function makeMcpHandler(opts: McpHandlerOptions) {
 
   return async function handleMcp(
     req: Request,
-    ctx: McpRequestContext = { isPublic: false },
+    caller: McpRequestContext = { isPublic: false },
   ): Promise<Response> {
+    const ctx: McpRequestContext = { ...caller, wholeAnswers: req.headers.get("x-memrain-answer") === "whole" };
     if (req.method !== "POST") {
       return new Response("Method Not Allowed", { status: 405 });
     }
@@ -486,8 +489,9 @@ async function handleSingle(
             authInfo: ctx.authInfo,
             signal,
             mcpIngress: true,
+            fitAnswer: !ctx.wholeAnswers,
             sourceLinks: true,
-            toolCallable: (name) => toolRefusal(name, ctx, forbidPublic) === null,
+            toolCallable: (name, ownerGate) => toolRefusal(name, { ...ctx, ...(ownerGate ? { ownerGate } : {}) }, forbidPublic) === null,
             toolPackKey: packStateKey(ctx),
             ...(notify !== undefined ? { notifyToolListChanged: notify } : {}),
             ...(ctx.issuer !== undefined ? { issuer: ctx.issuer } : {}),

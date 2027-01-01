@@ -4,6 +4,9 @@ import { getPage, pageVersions, putPage } from "../src/core/pages.ts";
 import { registerSource } from "../src/core/sources.ts";
 import { dispatchTool, type DispatchOptions } from "../src/mcp/dispatch.ts";
 import type { AuthInfo } from "../src/core/auth-info.ts";
+import { junkPatternsOn } from "./helpers/junk-patterns.ts";
+
+junkPatternsOn();
 
 const auth: AuthInfo = { token: "test", clientId: "test", scopes: ["read", "write"],
   sourceId: "version-a", allowedSources: ["version-a"], isPublic: false };

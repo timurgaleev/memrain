@@ -72,7 +72,7 @@ const re = (source: string) => new RegExp(source, "u");
 
 const BRAIN_WRITE_TOOLS =
   "page_put|page_delete|page_edit|page_append|page_rename|page_revert|page_restore|add_fact|forget_fact|"
-  + "extract_facts|put_raw_data|takes_add|takes_update|takes_resolve|set_take_status|add_tag|remove_tag|"
+  + "extract_facts|put_raw_data|takes_add|takes_update|takes_supersede|takes_resolve|set_take_status|add_tag|remove_tag|"
   + "add_timeline_event|log_ingest";
 
 

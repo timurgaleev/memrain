@@ -207,7 +207,7 @@ export function renderErrorCatalog(): string {
     "     Do not edit by hand: run `bun scripts/gen-catalogs.ts` in deploy/memrain. -->",
     "",
     "Every structured error Memrain returns carries one of these codes. An MCP tool",
-    "error has it in `error`, next to `error_class`, `retryable` and often a",
+    "error has it in `error`, next to `error_class`, `retryable`, `next_step` and often a",
     "`suggestion`; `memrain call` prints that envelope as it is. Any other CLI",
     "command run with `--json` reports it as `error.code`, with a `docs` link to",
     "the entry below.",
@@ -215,6 +215,9 @@ export function renderErrorCatalog(): string {
     "- **Class** says what kind of failure it is, so a caller can act without",
     "  knowing every code.",
     "- **Retryable** is `yes` when sending the same request again later can succeed.",
+    "- **Next step** is the same advice for an app, in `next_step`: `fix_call` (change",
+    "  the call), `read_again` (read the current state, then try again), `wait` (send",
+    "  the same call later) or `ask_user` (only a person can clear it).",
     "- **CLI exit** is the exit code of a `memrain` command that fails with this",
     "  code: 2 for an invalid request, 75 for a retryable failure, 1 otherwise.",
     "",
@@ -226,11 +229,11 @@ export function renderErrorCatalog(): string {
     "",
     "## All codes",
     "",
-    "| Code | Class | Retryable | CLI exit | Meaning |",
-    "|---|---|---|---|---|",
+    "| Code | Class | Retryable | Next step | CLI exit | Meaning |",
+    "|---|---|---|---|---|---|",
     ...codes.map((code) => {
-      const { errorClass, retryable } = operationErrorTraits(code);
-      return `| [\`${code}\`](#${code}) | ${errorClass} | ${retryable ? "yes" : "no"} | ${cliExit(code)} | ${OPERATION_ERROR_DOCS[code].title} |`;
+      const { errorClass, retryable, nextStep } = operationErrorTraits(code);
+      return `| [\`${code}\`](#${code}) | ${errorClass} | ${retryable ? "yes" : "no"} | \`${nextStep}\` | ${cliExit(code)} | ${OPERATION_ERROR_DOCS[code].title} |`;
     }),
     "",
     "## Codes",

@@ -175,6 +175,19 @@ describe("probeContradictionsPhase", () => {
     expect(r.contradictionsFound).toBe(0);
   });
 
+  it("asks nothing when MEMRAIN_PROBE_CONTRADICTIONS_BUDGET_USD is 0", async () => {
+    const was = process.env.MEMRAIN_PROBE_CONTRADICTIONS_BUDGET_USD;
+    process.env.MEMRAIN_PROBE_CONTRADICTIONS_BUDGET_USD = "0";
+    let calls = 0;
+    const spy: SonnetFn = async () => { calls += 1; return { text: CONTRADICTS, modelId: "eu.anthropic.claude-sonnet-4-6", usage: { inputTokens: 1, outputTokens: 1 } }; };
+    try {
+      expect(await probeContradictionsPhase(engine, { sonnetFn: spy, pairsFn: async () => [pair("1", "2")] })).toMatchObject({ budgetExhausted: true });
+      expect(calls).toBe(0);
+    } finally {
+      if (was === undefined) delete process.env.MEMRAIN_PROBE_CONTRADICTIONS_BUDGET_USD; else process.env.MEMRAIN_PROBE_CONTRADICTIONS_BUDGET_USD = was;
+    }
+  });
+
   it("counts judge errors and parse failures instead of dropping them or calling them negatives", async () => {
     const MODEL = "eu.anthropic.claude-sonnet-4-6";
     const byPair: SonnetFn = async (input) => {

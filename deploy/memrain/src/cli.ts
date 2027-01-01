@@ -127,7 +127,7 @@ import { runSalience } from "./commands/salience.ts";
 import { runWatch } from "./commands/watch.ts";
 import { runCycle, parsePhasesArg } from "./commands/cycle.ts";
 import { exitCodeForError, flushStdout, resolveExitCode } from "./cli-exit.ts";
-import { JSON_GUARDED_COMMANDS, parseArgs, serveAddress, validateFlags, type ParsedArgs } from "./cli-args.ts";
+import { JSON_GUARDED_COMMANDS, parseArgs, refuseExtraWords, serveAddress, validateFlags, type ParsedArgs } from "./cli-args.ts";
 import { runJsonGuarded } from "./cli-json.ts";
 import { aliasDeprecationLine } from "./cli-alias.ts";
 import type { EntityType } from "./core/entities.ts";
@@ -144,7 +144,7 @@ function printUsage(): void {
   console.log("  atoms-retire --source-ref DOC --completed-hash HASH16 [--apply --plan-hash HASH64]  preview proven stale atom pages");
   console.log("  purge-leftovers [--apply --plan-hash HASH64 --export FILE]  preview what purged sources left in synthesis and facts");
   console.log("  purge-leftovers restore --from FILE  undo an apply from its export");
-  console.log("  unpurge <slug> [--source ID]  clear a purged page's tombstones so its text can be written again");
+  console.log("  unpurge <slug> [--source ID]  let a purged page in again, its old text and its next import");
   console.log("  erase forgotten --source ID [--fact-ids CSV] [--deleted-pages CSV] [--apply --plan-hash HASH]");
   console.log("  erase chat --owner KEY [--apply]  preview, then delete one owner's chat threads");
   console.log("                               preview explicit database erasure of forgotten facts/deleted pages");
@@ -265,6 +265,10 @@ function printUsage(): void {
   console.log("                               (switches are read from this env: run it with");
   console.log("                               docker exec inside the serving container)");
   console.log("  works sync [--json]          fetch the MEMRAIN_PUBLISHED_FEEDS feeds now and update the works/ catalog");
+  console.log("  works list [--query <words>] [--limit <n>] [--json]  your stored publications, newest first");
+  console.log("  works add <url> [--json]     put one article or video into the works/ catalog");
+  console.log("  works refresh <slug> [--json]  take a work's new version, also over your own edits");
+  console.log("  works refresh --all [--yes] [--json]  store the full text of works that hold only the first part; shows the price first");
   console.log("  salience [--type T] [--days N] [--limit N]");
   console.log("                               pages ranked by deterministic salience score");
   console.log("  cycle [--phases a,b,c] [--stale-days N]");
@@ -396,9 +400,9 @@ function printUsage(): void {
   console.log("  auth test <url> --token <token>");
   console.log("                               live MCP smoke: initialize + tools/list + a real stats call");
   console.log("  policy list | add <verb|any> allow|ask|deny [--merchant M] [--to CLASS] [--cap \"N CUR\"] [--budget \"N CUR/day|week|month\"]");
-  console.log("         [--enforce] [--note T] | retire <id> [--json]");
+  console.log("         [--enforce] [--without-asking] [--note T] | retire <id> | preset [<name>] [--json]");
   console.log("                               the owner's agent action policy: what agents may do outside the brain");
-  console.log("  ledger [--since 30d] [--entries] [--limit N] [--json] | confirm <action-id>");
+  console.log("  ledger [--since 30d] [--counterparty X] [--entries] [--limit N] [--before ACTION] [--json] | confirm <action-id> [--minutes N] [--undone]");
   console.log("                               outside actions agents recorded: totals by claim basis, or the entries");
   console.log("  value [--json]               what this brain holds and did in 30 days, measured counts only");
   console.log("  skills list | show <name> [--skill-version N] | enable <name> --skill-version N | rollback|retire <name> [--json]");
@@ -464,7 +468,7 @@ function printUsage(): void {
   console.log("  identity [--member <id>] [--json]   who the brain takes its owner to be, and why");
   console.log("  attendance backfill [--preview | --apply --expect HASH] [--json]");
   console.log("  edge-contradictions list [--limit N] | dismiss <id>   relationships that cannot both hold (review only)");
-  console.log("  standing list | add|remove|pin|unpin <question>   deep synthesis questions; a pinned answer is kept");
+  console.log("  standing list | add|remove|refresh|pin|unpin <question>   saved questions, answered overnight; a pinned answer is kept");
   console.log("  people candidates [--limit N] | decisions | approve|reject <slug>...   private pages for approved people");
   console.log("  mentions pass [--source ID] [--preview | --apply --expect HASH] [--json]  bring gazetteer mention links up to date");
   console.log("                               link people to the stored meeting pages no connector wrote, exact name or email only ($0)");
@@ -544,6 +548,7 @@ async function main(argv: readonly string[]): Promise<number> {
       return 0;
     }
     validateFlags(parsed);
+    refuseExtraWords(parsed);
     return dispatch(parsed, argv);
   };
   // Help and validation run inside the guard, so `--json --help` and a
@@ -1040,7 +1045,10 @@ async function dispatch(parsed: ParsedArgs, argv: readonly string[]): Promise<nu
       return await runDedupe(opts);
     }
     case "works":
-      return await runWorks({ sub: positional[0] ?? "", json: flags.has("--json") });
+      return await runWorks({
+        sub: positional[0] ?? "", target: positional[1], query: values.get("--query"), limit: values.get("--limit"),
+        all: flags.has("--all"), yes: flags.has("--yes"), json: flags.has("--json"),
+      });
     case "salience": {
       const typeStr = values.get("--type");
       const daysStr = values.get("--days");
@@ -2228,6 +2236,7 @@ async function dispatch(parsed: ParsedArgs, argv: readonly string[]): Promise<nu
       for (const [k, val] of read) if (val !== undefined) v.set(k, val);
       const f = new Set<string>();
       if (flags.has("--enforce")) f.add("--enforce");
+      if (flags.has("--without-asking")) f.add("--without-asking");
       if (flags.has("--json")) f.add("--json");
       return await runAgentActions({ cmd: "policy", positional, values: v, flags: f });
     }
@@ -2237,8 +2246,15 @@ async function dispatch(parsed: ParsedArgs, argv: readonly string[]): Promise<nu
       if (since !== undefined) v.set("--since", since);
       const limit = values.get("--limit");
       if (limit !== undefined) v.set("--limit", limit);
+      const counterparty = values.get("--counterparty");
+      if (counterparty !== undefined) v.set("--counterparty", counterparty);
+      const before = values.get("--before");
+      if (before !== undefined) v.set("--before", before);
+      const minutes = values.get("--minutes");
+      if (minutes !== undefined) v.set("--minutes", minutes);
       const f = new Set<string>();
       if (flags.has("--entries")) f.add("--entries");
+      if (flags.has("--undone")) f.add("--undone");
       if (flags.has("--json")) f.add("--json");
       return await runAgentActions({ cmd: "ledger", positional, values: v, flags: f });
     }

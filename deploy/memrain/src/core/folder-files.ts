@@ -21,7 +21,7 @@ import { createHash } from "node:crypto";
 import { readdir, stat } from "node:fs/promises";
 import { extname, join } from "node:path";
 import { looksBinary } from "./binary-guard.ts";
-import { documentFormat, extractLimitsFromEnv, extractText, type ExtractFailureCode, type ExtractLimits } from "./file-extract.ts";
+import { decodeText, documentFormat, extractLimitsFromEnv, extractText, type ExtractFailureCode, type ExtractLimits } from "./file-extract.ts";
 
 export const DEFAULT_EXCLUDES: readonly string[] = ["node_modules", "~$*", "*.tmp", "*~"];
 
@@ -200,7 +200,7 @@ const PLAIN_TEXT_EXTENSIONS: ReadonlySet<string> = new Set([".md", ".markdown", 
  */
 export async function fileText(bytes: Uint8Array, name: string, limits: Partial<ExtractLimits> = {}): Promise<FileTextResult> {
   if (PLAIN_TEXT_EXTENSIONS.has(extname(name).toLowerCase()) && documentFormat(bytes, name) === null && !looksBinary(bytes)) {
-    const text = new TextDecoder("utf-8").decode(bytes);
+    const text = decodeText(bytes);
     if (text.trim() === "") return { ok: false, code: "empty", reason: "the file holds no text" };
     const maxChars = limits.maxChars ?? extractLimitsFromEnv().maxChars;
     if (text.length <= maxChars) return { ok: true, text, format: "text" };

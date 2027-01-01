@@ -38,6 +38,19 @@ function seedFromTestTemplate(dbPath: string): void {
 export interface PGliteEngineOptions {
   /** Filesystem path (directory) where PGLite persists. */
   dbPath: string;
+  /** How long an open transaction may send nothing before the work waiting for it gives up. Default STUCK_AFTER_MS. */
+  stuckAfterMs?: number;
+}
+
+/** The same 15 s after which Postgres ends an idle transaction (engine/postgres.ts). */
+const STUCK_AFTER_MS = 15_000;
+
+/** An open transaction, as its own async context and the work waiting behind it see it. */
+interface OpenTransaction {
+  open: boolean;
+  /** Its statements running now, and when the last one ended. */
+  running: number;
+  lastAt: number;
 }
 
 export class PGliteEngine implements Engine {
@@ -45,10 +58,12 @@ export class PGliteEngine implements Engine {
   private db: PGlite;
 
   private readonly dbPath: string;
+  private readonly stuckAfterMs: number;
   private lock: HeldLock | null = null;
 
   constructor(opts: PGliteEngineOptions) {
     this.dbPath = opts.dbPath;
+    this.stuckAfterMs = opts.stuckAfterMs ?? STUCK_AFTER_MS;
     seedFromTestTemplate(opts.dbPath);
     // Claim the directory BEFORE handing it to the driver. Two processes on one
     // PGLite directory corrupt it, and refusing the second is cheaper than
@@ -97,12 +112,12 @@ export class PGliteEngine implements Engine {
     if (!this.inOpenTransaction() && needsMemberCheck(sql)) {
       return this.transaction((tx) => tx.query<T>(sql, params));
     }
-    const r = await this.db.query<T>(sql, params);
+    const r = await this.send(() => this.db.query<T>(sql, params));
     return { rows: r.rows };
   }
 
   async exec(sql: string, onNotice?: (notice: ServerNotice) => void): Promise<void> {
-    await this.db.exec(sql, onNotice ? { onNotice } : undefined);
+    await this.send(() => this.db.exec(sql, onNotice ? { onNotice } : undefined));
   }
 
   async close(): Promise<void> {
@@ -120,42 +135,103 @@ export class PGliteEngine implements Engine {
    * PGLite is ONE session. Two transactions started concurrently on it would
    * interleave their statements inside a single BEGIN, and the first COMMIT
    * would end both — so writes that each thought they were isolated trampled
-   * one another (an append could be lost, a version number reused). Transactions
-   * therefore run one at a time here; a transaction started from INSIDE another
-   * joins it rather than waiting on itself. On Postgres each transaction has its
-   * own pooled connection and none of this applies.
+   * one another (an append could be lost, a version number reused). A statement
+   * from elsewhere would read what is not committed, and be undone by a rollback
+   * that is not its own. So transactions and statements from outside them take
+   * turns here; what is called from INSIDE a transaction joins it rather than
+   * waiting on itself. On Postgres each transaction has its own pooled
+   * connection and none of this applies.
    */
   async transaction<T>(fn: (tx: Engine) => Promise<T>): Promise<T> {
     // Join only a transaction that is still open: a promise spawned inside one
     // and still running after it committed inherits the async context, and must
     // start its own transaction rather than run unguarded.
     if (this.inOpenTransaction()) return fn(this);
-    const previous = this.txTail;
-    let release!: () => void;
-    this.txTail = new Promise<void>((resolve) => (release = resolve));
-    await previous;
-    try {
-      const token = { open: true };
+    return this.inTurn(async () => {
+      const token: OpenTransaction = { open: true, running: 0, lastAt: Date.now() };
+      this.current = token;
       return await this.inTransaction.run(token, async () => {
-        await this.db.exec("BEGIN");
         try {
+          await this.send(() => this.db.exec("BEGIN"));
           await assertCallerMemberEnabled(this, { lock: true });
           const result = await fn(this);
-          await this.db.exec("COMMIT");
+          await this.send(() => this.db.exec("COMMIT"));
           return result;
         } catch (e) {
           try {
-            await this.db.exec("ROLLBACK");
+            await this.send(() => this.db.exec("ROLLBACK"));
           } catch {
             // ignore rollback errors — the original failure is what matters
           }
           throw e;
         } finally {
           token.open = false;
+          this.current = null;
         }
       });
+    });
+  }
+
+  /** A statement of the open transaction goes straight to the driver; any other waits for its turn. */
+  private async send<T>(statement: () => Promise<T>): Promise<T> {
+    const tx = this.inTransaction.getStore();
+    if (!tx?.open) return this.inTurn(statement);
+    tx.running++;
+    try {
+      return await statement();
     } finally {
-      release();
+      tx.running--;
+      tx.lastAt = Date.now();
+    }
+  }
+
+  /** Run `work` once everything that came before it has ended. */
+  private async inTurn<T>(work: () => Promise<T>): Promise<T> {
+    const before = this.lastTurn;
+    let end!: () => void;
+    this.lastTurn = new Promise<void>((resolve) => (end = resolve));
+    const waits = this.turns++ > 0;
+    const leave = () => {
+      this.turns--;
+      end();
+    };
+    if (waits) {
+      try {
+        await this.untilEnded(before);
+      } catch (e) {
+        // Given up, so never run; whoever came later still waits for those before.
+        void before.then(leave);
+        throw e;
+      }
+    }
+    try {
+      return await work();
+    } finally {
+      leave();
+    }
+  }
+
+  /**
+   * Wait for the turns before this one. A transaction that itself waits for
+   * the work it holds up (a shared read somebody else began) would never end:
+   * once it has sent nothing for `stuckAfterMs`, that work fails, which frees it.
+   */
+  private async untilEnded(before: Promise<void>): Promise<void> {
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const stuck = new Promise<never>((_, reject) => {
+      timer = setInterval(() => {
+        const tx = this.current;
+        if (!tx || tx.running > 0 || Date.now() - tx.lastAt < this.stuckAfterMs) return;
+        reject(Object.assign(
+          new Error(`pglite: waited for an open transaction that has sent nothing for ${Math.round(this.stuckAfterMs / 1000)} s; this statement was not run`),
+          { code: "55P03" }, // lock_not_available, so callers treat it as a busy database
+        ));
+      }, Math.min(1000, this.stuckAfterMs));
+    });
+    try {
+      await Promise.race([before, stuck]);
+    } finally {
+      clearInterval(timer);
     }
   }
 
@@ -163,8 +239,11 @@ export class PGliteEngine implements Engine {
     return this.inTransaction.getStore()?.open === true;
   }
 
-  private txTail: Promise<void> = Promise.resolve();
-  private readonly inTransaction = new AsyncLocalStorage<{ open: boolean }>();
+  private lastTurn: Promise<void> = Promise.resolve();
+  /** Turns not ended: the one running and those waiting. */
+  private turns = 0;
+  private current: OpenTransaction | null = null;
+  private readonly inTransaction = new AsyncLocalStorage<OpenTransaction>();
 
   /**
    * Escape hatch for code that genuinely needs the raw PGLite handle

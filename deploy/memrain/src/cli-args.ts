@@ -33,7 +33,7 @@ import { nearest } from "./core/did-you-mean.ts";
  * `--limit` is a missing value, which `validateFlags` refuses.
  */
 export const VALUELESS_FLAGS: ReadonlySet<string> = new Set([
-  "--enforce", "--entries",
+  "--enforce", "--entries", "--without-asking", "--undone",
   "--all",
   "--allow-dropped-columns",
   "--resume",
@@ -134,7 +134,7 @@ const FALSE_LITERALS: ReadonlySet<string> = new Set(["false", "0", "no"]);
  * typo, so adding a new value-taking flag means adding it here too.
  */
 export const VALUE_FLAGS: ReadonlySet<string> = new Set([
-  "--fact-ids", "--deleted-pages", "--source-ref", "--completed-hash", "--export", "--keep", "--before",
+  "--fact-ids", "--deleted-pages", "--source-ref", "--completed-hash", "--export", "--keep", "--before", "--counterparty", "--minutes",
   "--access-ttl", "--anchor", "--answer-model", "--args", "--baseline", "--batch-size", "--boost-weight", "--candidate",
   "--bound-slug-prefixes", "--budget", "--cap", "--client", "--client-file", "--collection", "--config-a",
   "--config-b", "--corpus", "--rds-instance", "--efs-id", "--copy-report",
@@ -198,8 +198,8 @@ const UNIVERSAL_FLAGS: ReadonlySet<string> = new Set(["--help"]);
 export const COMMAND_FLAGS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ["aliases", new Set(["--source", "--limit", "--json"])],
   ["connect", new Set(["--issuer", "--token-file", "--json"])],
-  ["policy", new Set(["--merchant", "--to", "--cap", "--usd", "--budget", "--note", "--enforce", "--json"])],
-  ["ledger", new Set(["--since", "--limit", "--entries", "--json"])],
+  ["policy", new Set(["--merchant", "--to", "--cap", "--usd", "--budget", "--note", "--enforce", "--without-asking", "--json"])],
+  ["ledger", new Set(["--since", "--limit", "--entries", "--counterparty", "--before", "--minutes", "--undone", "--json"])],
   ["value", new Set(["--json"])],
   ["skills", new Set(["--skill-version", "--json"])],
   ["models", new Set(["--probe", "--json", "--max-cost-usd"])],
@@ -378,7 +378,7 @@ export const COMMAND_FLAGS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
     "quarantine",
     new Set(["--apply", "--force", "--include-flagged", "--json", "--limit"]),
   ],
-  ["works", new Set(["--json"])],
+  ["works", new Set(["--all", "--json", "--limit", "--query", "--yes"])],
   ["write-gate", new Set(["--all", "--json", "--dry-run", "--documents"])],
   ["trust", new Set(["--all", "--json"])],
   ["member", new Set(["--all", "--clear", "--client", "--email", "--enrollment", "--name", "--token"])],
@@ -456,7 +456,9 @@ export class UnknownFlagError extends Error {}
  */
 export const SUBCOMMAND_FLAGS: ReadonlyMap<string, ReadonlyMap<string, string>> = new Map([
   ["skillpack", new Map([["--fix", "check"], ["--strict", "check"]])],
+  ["jobs", new Map([["--dry-run", "prune"], ["--kind", "list"], ["--limit", "list"]])],
   ["config", new Map([["--apply", "import-env"], ["--dry-run", "import-env"], ["--overwrite", "import-env"], ["--unpin", "import-env"], ["--pattern", "unset"]])],
+  ["works", new Map([["--all", "refresh"], ["--yes", "refresh"], ["--query", "list"], ["--limit", "list"]])],
   ["connectors", new Map([["--preview", "tiers"], ["--expect", "tiers"], ["--prove", "deletions"], ["--limit", "deletions"]])],
 ]);
 
@@ -475,6 +477,26 @@ export function commandAcceptsFlag(cmd: string, flag: string, sub: string | null
   const only = SUBCOMMAND_FLAGS.get(cmd)?.get(flag);
   if (only !== undefined && only !== sub) return false;
   return accepted.has(flag);
+}
+
+/** How many words each subcommand of these commands reads after its own name. */
+const SUBCOMMAND_WORDS: ReadonlyMap<string, ReadonlyMap<string, number>> = new Map([
+  ["jobs", new Map([["list", 0], ["stats", 0], ["prune", 0], ["smoke", 0], ["show", 1], ["retry", 1], ["cancel", 1], ["progress", 1], ["remove", 1], ["submit", 1]])],
+  ["config", new Map([["show", 0], ["effective", 0], ["import-env", 0], ["get", 1], ["unset", 1], ["set", 2]])],
+]);
+
+/**
+ * Refuse a word the subcommand would drop: `config set K two words` stored only
+ * the first. The word itself is not repeated, it may be part of a secret.
+ */
+export function refuseExtraWords({ cmd, positional }: ParsedArgs): void {
+  const [sub, ...words] = positional;
+  const most = SUBCOMMAND_WORDS.get(cmd ?? "")?.get(sub ?? "");
+  if (most === undefined || words.length <= most) return;
+  throw new UnknownFlagError(
+    `memrain ${cmd} ${sub}: takes ${most === 0 ? "no words" : most === 1 ? "one word" : `${most} words`} after '${sub}', got ${words.length}` +
+      (most === 0 ? "" : ". Put a value with spaces in quotes"),
+  );
 }
 
 /** Validate the parsed flags against the vocabulary of the command being run. */
@@ -582,7 +604,10 @@ export function parseArgs(raw: readonly string[], opts: ParseArgsOptions = {}): 
     }
   }
   const parsed = { cmd, flags, values, positional };
-  if (opts.strict !== false) validateFlags(parsed);
+  if (opts.strict !== false) {
+    validateFlags(parsed);
+    refuseExtraWords(parsed);
+  }
   return parsed;
 }
 

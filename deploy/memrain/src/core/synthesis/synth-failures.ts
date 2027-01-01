@@ -32,7 +32,7 @@
  */
 import type { Engine } from "../engine/interface.ts";
 
-export type SynthPhase = "propose_takes" | "extract_atoms" | "facts-backfill" | "reflections" | "connector-facts";
+export type SynthPhase = "propose_takes" | "grade_takes" | "drift" |"extract_atoms" | "facts-backfill" | "reflections" | "connector-facts" | "enrich-thin";
 
 export type SynthFailureKind = "llm_error" | "unparseable" | "truncated";
 

@@ -75,6 +75,7 @@ import {
 import { checkConnectorHealth } from "../core/connectors/health.ts";
 import { checkMixedScriptTargets } from "../core/mixed-script-targets.ts";
 import { checkDbBackends, checkJsonbIntegrity, checkPageVersionStorage } from "../core/doctor-storage.ts";
+import { checkAbandonedThreads, checkCalibrationFreshness } from "../core/doctor-takes.ts";
 import { checkTrustTiers, checkUnpricedDerivedModels, checkWriteGateHoldsStranded } from "../core/doctor-trust.ts";
 import { checkCyclePhaseHealth, checkMaintenanceHeld, checkSourceHealth, checkSynthesisBreaker } from "../core/doctor-maintenance.ts";
 import { checkContextualCoverage, checkEmbedBacklog } from "../core/doctor-embed.ts";
@@ -272,6 +273,7 @@ export async function runDoctor(opts: DoctorOptions = {}): Promise<void> {
   if (priority && (opts.argv ?? process.argv.slice(2)).some(a => a === "--remediate" || a === "--remediation-plan")) {
     throw new Error("memrain doctor: --priority filters the report; run --remediate / --remediation-plan without it");
   }
+  for (const cap of ["--max-usd", "--max-jobs"]) parseNumFlag(opts.argv ?? process.argv.slice(2), cap);
   const checks: Check[] = [];
   let config: ReturnType<typeof loadConfig> | null = null;
 
@@ -460,6 +462,8 @@ export async function runDoctor(opts: DoctorOptions = {}): Promise<void> {
       ["write-gate-holds-stranded", checkWriteGateHoldsStranded],
       ["trust-tiers", checkTrustTiers],
       ["derived-unpriced-model", checkUnpricedDerivedModels],
+      ["abandoned-threads", checkAbandonedThreads],
+      ["calibration-freshness", checkCalibrationFreshness],
       ["runtime-config-overlay", checkRuntimeConfigOverlay],
       ["runtime-config-values", checkRuntimeConfigValues],
       ["settings-env-pinned", () => checkSettingsEnvPinned()],
@@ -809,20 +813,14 @@ function priorityFilter(argv: string[]): CheckPriority | undefined {
   return found;
 }
 
-/** Parse `--flag N` / `--flag=N` as a finite number, else undefined. */
+/** Parse `--flag N` / `--flag=N`. A cap that is not a number is refused: dropping it would run without one. */
 function parseNumFlag(argv: string[], flag: string): number | undefined {
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === flag && i + 1 < argv.length) {
-      const n = Number(argv[i + 1]);
-      return Number.isFinite(n) ? n : undefined;
-    }
-    if (a?.startsWith(`${flag}=`)) {
-      const n = Number(a.slice(flag.length + 1));
-      return Number.isFinite(n) ? n : undefined;
-    }
-  }
-  return undefined;
+  const i = argv.findIndex((a) => a === flag || a.startsWith(`${flag}=`));
+  if (i < 0) return undefined;
+  const raw = argv[i] === flag ? argv[i + 1] : argv[i]!.slice(flag.length + 1);
+  const n = Number(raw);
+  if (!raw?.trim() || !Number.isFinite(n) || n < 0) throw new Error(`memrain doctor: ${flag} needs a number, 0 or more`);
+  return n;
 }
 
 /**

@@ -41,6 +41,18 @@ export interface TranscriptSession {
   /** Epoch ms of the conversation start from the source, or null. */
   startedAt: number | null;
   messages: TranscriptMessage[];
+  /**
+   * Turns the person took back (a rewind, an answer generated anew) or that
+   * were never said (a summary that stood in for turns): a saved page loses
+   * them. Any other turn a file no longer has stays saved.
+   */
+  removed?: TranscriptMessage[];
+  /**
+   * The session as releases before 2027 read the same file, when that differs.
+   * Pages that hold it stay as they are until the conversation itself goes on:
+   * written anew they would be embedded and read for facts again, for money.
+   */
+  earlier?: Omit<TranscriptSession, "format" | "id" | "removed" | "earlier">;
   origin?: "agent";
   /**
    * Set only when the source shows a person typed the user turns: an

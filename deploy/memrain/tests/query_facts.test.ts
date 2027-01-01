@@ -7,6 +7,9 @@ import { registerSource } from "../src/core/sources.ts";
 import { dispatchTool } from "../src/mcp/dispatch.ts";
 import { deterministicEmbed } from "./det-embed.ts";
 import type { AuthInfo } from "../src/core/auth-info.ts";
+import { junkPatternsOn } from "./helpers/junk-patterns.ts";
+
+junkPatternsOn();
 
 for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) describe(`query facts ${engine.name}`, () => {
   let db: Awaited<ReturnType<typeof engine.open>>;

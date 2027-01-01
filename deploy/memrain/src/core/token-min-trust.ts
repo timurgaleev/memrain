@@ -43,12 +43,13 @@ export async function setCredentialMinTrust(
       tenant_mode: string | null;
       scope: string | null;
       tool_surface: string | null;
+      tool_list: string | null;
       budget_usd_per_day: unknown;
       min_trust: TrustTier | null;
     }>(
       // scope: operator-only the local CLI sets one credential's read floor
       `SELECT client_id, client_name, source_id, federated_read, bound_slug_prefixes, tenant_mode, scope,
-              tool_surface, budget_usd_per_day, min_trust
+              tool_surface, tool_list, budget_usd_per_day, min_trust
          FROM oauth_clients WHERE client_id = $1 AND deleted_at IS NULL FOR UPDATE`,
       [target],
     );

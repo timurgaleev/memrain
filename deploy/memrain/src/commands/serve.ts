@@ -27,7 +27,10 @@ import { registerVoicenotesWebhookHandler } from "../core/webhooks/voicenotes-jo
 import { registerTelegramHandler } from "../core/telegram/job.ts";
 import { registerSource } from "../core/sources.ts";
 import { OAuthProvider } from "../core/oauth-provider.ts";
-import { sweepCodeRoots } from "../core/sweep-code.ts";
+import { configuredCodeRoots, sweepCodeRoots, type SweepCodeResult } from "../core/sweep-code.ts";
+import { queueCodeSweep, registerCodeSweepHandler, sweepWithoutWorker } from "../core/code-sweep-job.ts";
+import { SUPPORTED_EXTENSIONS } from "../core/chunkers/parsers.ts";
+import { keepNightAsBeforeUpdate } from "../core/night-at-update.ts";
 import { installSignalHandlers } from "../core/process-cleanup.ts";
 import { legacyEnv, legacyEnvBootLine } from "../core/env-compat.ts";
 import {
@@ -38,7 +41,7 @@ import {
 import { basename } from "node:path";
 import { getFactsQueue } from "../core/facts-queue.ts";
 import { eventLoopWatchdogMs, startEventLoopWatchdog } from "../core/event-loop-watchdog.ts";
-import { REMEDIATION_JOB_KIND, SUBAGENT_JOB_KIND, TELEGRAM_UPDATE_JOB_KIND, VOICENOTES_WEBHOOK_JOB_KIND } from "../core/jobs/kinds.ts";
+import { REMEDIATION_JOB_KIND, SUBAGENT_JOB_KIND, TELEGRAM_UPDATE_JOB_KIND, VOICENOTES_WEBHOOK_JOB_KIND, CODE_SWEEP_JOB_KIND } from "../core/jobs/kinds.ts";
 import { longDaemonKinds } from "../core/daemons/registry.ts";
 import { envSwitches } from "../core/daemons/controls.ts";
 import { daemonSchedulerHealth, startDaemonScheduler, stopDaemonScheduler } from "../core/daemons/scheduler.ts";
@@ -66,7 +69,7 @@ import { probeLiveness, startWaitingServer } from "../http/health.ts";
 import { restampMarkersInBackground } from "../core/marker-restamp.ts";
 import type { Engine } from "../core/engine/interface.ts";
 import { withDirectEngine } from "../core/engine/direct.ts";
-import { isDbAwayError } from "../core/retry.ts";
+import { isRetryableConnError } from "../core/retry.ts";
 
 const MAX_JOB_CONCURRENCY = 8;
 const DEFAULT_JOB_CONCURRENCY = 4;
@@ -99,7 +102,7 @@ export function workerLaneOptions(env: NodeJS.ProcessEnv = process.env): {
 } {
   return {
     concurrency: slots(env.MEMRAIN_JOB_CONCURRENCY, DEFAULT_JOB_CONCURRENCY),
-    longKinds: [REMEDIATION_JOB_KIND, SUBAGENT_JOB_KIND, VOICENOTES_WEBHOOK_JOB_KIND, ...longDaemonKinds()],
+    longKinds: [REMEDIATION_JOB_KIND, SUBAGENT_JOB_KIND, VOICENOTES_WEBHOOK_JOB_KIND, CODE_SWEEP_JOB_KIND, ...longDaemonKinds()],
     dedicatedLane: { kinds: [TELEGRAM_UPDATE_JOB_KIND], concurrency: slots(env.MEMRAIN_TELEGRAM_CONCURRENCY, DEFAULT_TELEGRAM_CONCURRENCY) },
   };
 }
@@ -123,19 +126,6 @@ export interface ServeOptions {
   http: boolean;
   host: string;
   port: number;
-}
-
-/**
- * Code roots come exclusively from the env var. CSV. Each root becomes
- * its own `sources` row at boot (id = `<basename>-code`).
- */
-function codePaths(): string[] {
-  const raw = process.env.MEMRAIN_CODE_PATHS;
-  if (!raw || raw.length === 0) return [];
-  return raw
-    .split(",")
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
 }
 
 function codeSourceId(path: string): string {
@@ -209,7 +199,7 @@ export async function waitForDatabase(engine: Engine, sleep: (ms: number) => Pro
       if (tries > 0) console.error("[memrain] the database answers; starting");
       return;
     } catch (e) {
-      if (engine.kind !== "postgres" || !isDbAwayError(e)) throw e;
+      if (engine.kind !== "postgres" || !isRetryableConnError(e)) throw e;
       // About every five minutes once the pauses are at their longest.
       if (tries % 20 === 0) {
         const code = (e as { code?: unknown } | null)?.code;
@@ -260,6 +250,7 @@ export async function runServe(opts: ServeOptions): Promise<void> {
   await storage.init({
     freshInstallDefaults: true,
     beforeOverlay: async (engine) => {
+      await keepNightAsBeforeUpdate(engine);
       boot = await bootBookkeeping(engine);
       return boot.rows ? { rows: boot.rows } : {};
     },
@@ -419,6 +410,7 @@ export async function runServe(opts: ServeOptions): Promise<void> {
   const adminToken = adminBootstrap && adminBootstrap.length > 0 ? adminBootstrap : randomBytes(24).toString("hex");
   serverOpts.adminBootstrapToken = adminToken;
   const fromEnv = Boolean(adminBootstrap && adminBootstrap.length > 0);
+  serverOpts.adminBootstrapGenerated = !fromEnv;
   if (shouldPrintAdminToken({ fromEnv, isTty: process.stderr.isTTY === true })) {
     console.error(`[memrain] admin bootstrap token (ephemeral, this run only): ${adminToken}`);
   } else if (!fromEnv) {
@@ -562,6 +554,33 @@ export async function runShutdown(
   exitOnce();
 }
 
+/** One boot log of a finished code sweep: what it did, and why a root gave nothing. */
+function logCodeSweep(r: SweepCodeResult): void {
+  for (const pr of r.perRoot) {
+    if (pr.missing) {
+      console.warn(`[code] root '${pr.root}' does not exist on disk — bind-mount or git clone missing?`);
+    } else if (pr.files === 0) {
+      console.warn(
+        `[code] root '${pr.root}' contains 0 indexable files (${[...SUPPORTED_EXTENSIONS].join(", ")}) — is the directory mounted and populated?`,
+      );
+    }
+  }
+  console.log(
+    `[code] boot sweep: scanned=${r.scanned} reindexed=${r.reindexed} skipped=${r.skipped} parseErrors=${r.parseErrors} errors=${r.errors.length}` +
+      (r.prune ? ` pruned=${r.prune.pruned}` : ""),
+  );
+  for (const u of r.unread ?? []) console.warn(`[code] root '${u.root}' was not read to the end: ${u.why}; the code tools answer "unknown" until it is`);
+  // The count alone is undiagnosable — print the failing files. Capped so a
+  // broken mount (every file failing) can't flood the boot log.
+  const SWEEP_ERROR_LOG_CAP = 10;
+  for (const err of r.errors.slice(0, SWEEP_ERROR_LOG_CAP)) {
+    console.warn(`[code] sweep error: ${err.path}: ${err.message}`);
+  }
+  if (r.errors.length > SWEEP_ERROR_LOG_CAP) {
+    console.warn(`[code] sweep error: ... and ${r.errors.length - SWEEP_ERROR_LOG_CAP} more`);
+  }
+}
+
 /** What serve's background work calls at boot; tests swap in spies. */
 export interface BackgroundDeps {
   registerSource: typeof registerSource;
@@ -597,10 +616,12 @@ export function startBackgroundWork(
   // No filesystem vault is watched at startup.
 
   // code chunkers (tree-sitter symbols, embedded under MEMRAIN_CODE_EMBED_MAX_USD).
-  // Register one source row per MEMRAIN_CODE_PATHS entry, then run a
-  // boot sweep. Both are best-effort: registration errors are warned,
-  // sweep errors are logged but do NOT abort serve startup.
-  const codeRoots = codePaths();
+  // Register one source row per MEMRAIN_CODE_PATHS entry, then queue a
+  // sweep (core/code-sweep-job.ts). Both are best-effort: registration errors
+  // are warned, sweep errors are logged but do NOT abort serve startup.
+  const codeRoots = configuredCodeRoots();
+  const codeDelayMs = envNum("MEMRAIN_CODE_SWEEP_DELAY_MS") ?? 0;
+  const sweepOptions = codeDelayMs > 0 ? { perFileDelayMs: codeDelayMs } : {};
   if (!quiescence.bootCodeSweep) {
     // Off by switch or maintenance; the boot line already says so.
   } else if (codeRoots.length === 0) {
@@ -627,46 +648,21 @@ export function startBackgroundWork(
         ),
       );
     }
-    const codeDelayMs = envNum("MEMRAIN_CODE_SWEEP_DELAY_MS") ?? 0;
-    void (async () => {
-      try {
-        const sweepOpts: Parameters<typeof sweepCodeRoots>[1] = { paths: codeRoots };
-        if (codeDelayMs > 0) sweepOpts.perFileDelayMs = codeDelayMs;
-        const r = await deps.sweepCodeRoots(storage, sweepOpts);
-        for (const pr of r.perRoot) {
-          if (pr.missing) {
-            console.warn(
-              `[code] root '${pr.root}' does not exist on disk — bind-mount or git clone missing?`,
-            );
-          } else if (pr.files === 0) {
-            console.warn(
-              `[code] root '${pr.root}' contains 0 indexable files (.ts/.tsx/.py) — is the directory mounted and populated?`,
-            );
-          }
-        }
-        console.log(
-          `[code] boot sweep: scanned=${r.scanned} reindexed=${r.reindexed} skipped=${r.skipped} parseErrors=${r.parseErrors} errors=${r.errors.length}` +
-            (r.prune ? ` pruned=${r.prune.pruned}` : ""),
-        );
-        // The count alone is undiagnosable — print the failing files. Capped so a
-        // broken mount (every file failing) can't flood the boot log.
-        const SWEEP_ERROR_LOG_CAP = 10;
-        for (const err of r.errors.slice(0, SWEEP_ERROR_LOG_CAP)) {
-          console.warn(`[code] sweep error: ${err.path}: ${err.message}`);
-        }
-        if (r.errors.length > SWEEP_ERROR_LOG_CAP) {
-          console.warn(
-            `[code] sweep error: ... and ${r.errors.length - SWEEP_ERROR_LOG_CAP} more`,
-          );
-        }
-      } catch (e) {
-        console.warn(
-          "[code] boot sweep failed:",
-          e instanceof Error ? e.message : e,
-        );
-      }
-    })();
+    if (quiescence.jobsWorker) {
+      queueCodeSweep(storage.engine()).catch((e) =>
+        console.warn("[code] queueing the code sweep failed:", e instanceof Error ? e.message : e),
+      );
+    } else {
+      // No worker would ever claim the job, so the sweep runs here.
+      void sweepWithoutWorker(storage, { sweep: deps.sweepCodeRoots, options: sweepOptions, onDone: logCodeSweep });
+    }
   }
+  registerCodeSweepHandler(storage, {
+    sweep: deps.sweepCodeRoots,
+    enabled: quiescence.bootCodeSweep,
+    options: sweepOptions,
+    onDone: logCodeSweep,
+  });
 
   // Start the durable jobs worker (lanes: workerLaneOptions). (The legacy
   // ingest recipes were removed — markdown enters via on-demand reindex /

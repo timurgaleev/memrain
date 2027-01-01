@@ -33,7 +33,8 @@ import { stripFactsFence } from "../facts-fence.ts";
 import { stripTakesFence } from "../synthesis/takes-fence.ts";
 import { andOpenPage } from "../links-privacy.ts";
 import { andSourceScope } from "../source-scope.ts";
-import { ENTITY_TYPES } from "../search/entity-anchor.ts";
+import { anchorTypes } from "../search/entity-anchor.ts";
+import { pageKinds } from "../kinds.ts";
 import {
   extractCandidatesFromWindow,
   lowercaseNamesOfWindow,
@@ -122,7 +123,7 @@ export async function windowCandidates(
   if (names.length === 0) return extractCandidatesFromWindow(turns);
   let known = new Set<string>();
   try {
-    const params: unknown[] = [names, ENTITY_TYPES];
+    const params: unknown[] = [names, anchorTypes(await pageKinds(storage.engine()))];
     const scope = andSourceScope("p.source_id", opts.sourceIds, params);
     const r = await storage.engine().query<{ name: string }>(
       `SELECT lower(p.title) AS name FROM pages p

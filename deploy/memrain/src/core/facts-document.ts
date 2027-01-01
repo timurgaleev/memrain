@@ -18,6 +18,7 @@
  * the version. No page slug holds a colon, so the row is nobody's scan, and
  * the primary key finds it without reading a page.
  */
+import { withoutOwnText } from "./own-text.ts";
 import { createHash } from "node:crypto";
 import type { Engine } from "./engine/interface.ts";
 import { calendarDay, observationDateLine } from "./llm/date-grounding.ts";
@@ -160,7 +161,8 @@ export function scanCountsSql(s: string, p: string, versions: string): string {
 }
 
 /** The key of a file's text, all that stands below its page's header. */
-function textKey(body: string): string {
+function textKey(page: string): string {
+  const body = withoutOwnText(page);
   return TEXT + createHash("sha256").update(body.slice(HEADER_RE.exec(body)?.[0].length ?? 0), "utf8").digest("hex");
 }
 

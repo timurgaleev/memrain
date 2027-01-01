@@ -30,6 +30,7 @@
  */
 import type { Engine } from "./engine/interface.ts";
 import { logIngest } from "./ingest-log.ts";
+import { OperationError } from "./operation-error.ts";
 
 /** Types whose pages are hidden from remote callers by the diary fence. */
 export const FENCED_TYPES: readonly string[] = ["diary", "journal"];
@@ -52,6 +53,8 @@ export interface RetypeSelector {
 export interface RetypeMatch {
   slug: string;
   type: string;
+  /** The page's version when it was shown, as text. */
+  generation: string;
 }
 
 export interface RetypePlan {
@@ -111,8 +114,8 @@ export async function planRetype(
     return { to: target, matches: [], byType: [], refusal: built };
   }
 
-  const { rows } = await engine.query<{ slug: string; type: string }>(
-    `SELECT slug, type FROM pages WHERE ${built.sql} ORDER BY slug LIMIT ${RETYPE_MAX_PAGES + 1}`,
+  const { rows } = await engine.query<RetypeMatch>(
+    `SELECT slug, type, generation::text AS generation FROM pages WHERE ${built.sql} ORDER BY slug LIMIT ${RETYPE_MAX_PAGES + 1}`,
     built.params,
   );
   const matches = rows.slice(0, RETYPE_MAX_PAGES);
@@ -156,8 +159,9 @@ export interface RetypeResult {
 }
 
 /**
- * Apply a plan. One statement for the rows, one for the generation clock, one
- * audit row — no per-page round trips holding a single-row lock for the batch.
+ * Apply a plan: one statement for the rows and one audit row — no per-page
+ * round trips holding a single-row lock for the batch. A page that changed
+ * since the plan was made stops all of it: what is done is what was shown.
  */
 export async function applyRetype(
   engine: Engine,
@@ -170,15 +174,17 @@ export async function applyRetype(
 
   await engine.transaction(async (tx) => {
     // updated_at is deliberately absent — see the module header.
-    await tx.query(
-      `UPDATE pages SET type = $1, generation = generation + 1
-        WHERE slug = ANY($2::text[]) AND deleted_at IS NULL`,
-      [plan.to, slugs],
+    const { rows } = await tx.query(
+      `UPDATE pages p SET type = $1, generation = p.generation + 1
+         FROM unnest($2::text[], $3::text[], $4::text[]) AS e(slug, type, generation)
+        WHERE p.slug = e.slug AND p.type = e.type AND p.generation::text = e.generation
+          AND p.deleted_at IS NULL AND p.type <> ALL($5::text[])
+        RETURNING p.slug`,
+      [plan.to, slugs, plan.matches.map((m) => m.type), plan.matches.map((m) => m.generation), FENCED_TYPES],
     );
-    await tx.query(
-      `UPDATE page_generation_clock SET value = value + 1 WHERE id = 1`,
-      [],
-    );
+    if (rows.length !== slugs.length) {
+      throw new OperationError("version_conflict", "Some of the pages changed since they were shown. None was changed.", "Look at them again, then apply it.");
+    }
   });
 
   // The audit trail for the operation, at the granularity that matters: one

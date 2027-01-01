@@ -37,7 +37,7 @@ import { embedText } from "../embedding.ts";
 import { isStatementTimeoutError } from "../retry.ts";
 import { DEGRADED_REASONS, spendReason } from "./search-meta.ts";
 import { vectorSearch } from "./vector.ts";
-import { keywordSearch, keywordSearchAliasRequired, keywordSearchRelaxed, keywordSearchScored, keywordIdentifierSearch, keywordAddressSearch } from "./keyword.ts";
+import { keywordSearch, keywordSearchAliasRequired, keywordSearchRelaxed, keywordSearchScored, keywordIdentifierSearch, keywordAddressSearch, keywordWordVotes, questionContent, type WordVoteRow } from "./keyword.ts";
 import { resolveDateBoundary, pageFilterClauses, validatePageFilters } from "./filters.ts";
 import { visibilityClause } from "../visibility.ts";
 import { searchDiagnostics } from "./diagnostics.ts";
@@ -238,7 +238,7 @@ export interface SearchOptions {
    * Force LLM query expansion on/off for this call. Default OFF (the measured
    * lift is negligible and each expansion is a paid Haiku call): resolution is
    * `expansion` → MEMRAIN_QUERY_EXPANSION ("1"/"0")
-   * → the active mode bundle (only `tokenmax` turns it on). Passing
+   * → the active mode bundle (off in every one). Passing
    * `expandQueryFn` (the hermetic test seam) implies ON unless `noExpansion`.
    */
   expansion?: boolean;
@@ -1127,10 +1127,15 @@ async function hybridSearchUnbounded(
   let addressFailed = false;
   // Rows the strict all-word pass returned; at the fanout, more all-word rows exist past the cut.
   let strictKeywordRows = 0;
+  let wordVotes: WordVoteRow[] = [];
   let fanoutPlan: AliasFanoutPlan | null = null;
   const lexical = Promise.allSettled([
     (async () => {
-      const primary = await keywordArm(() => keywordSearchScored(engine, trimmed, fanout, keywordOpts));
+      let primary = await keywordArm(() => keywordSearchScored(engine, trimmed, fanout, keywordOpts));
+      // A question no chunk holds word for word is asked again without the words every question has.
+      const content = primary.length === 0 && !degraded.some((r) => r === "keyword_timeout" || r === "keyword_arm_failed")
+        ? questionContent(trimmed) : null;
+      if (content !== null) primary = await keywordArm(() => keywordSearchScored(engine, content, fanout, keywordOpts));
       strictKeywordRows = primary.length;
       const probe = await keywordIdentifierSearch(engine, trimmed, fanout, keywordOpts)
         .catch(error => { failArm(error, "identifier"); return []; });
@@ -1142,6 +1147,12 @@ async function hybridSearchUnbounded(
       const rows = new Map([...primary, ...probe].map(row => [row.id, row]));
       addressRows = new Set(addresses.map(row => row.id).filter(id => !rows.has(id)));
       for (const row of addresses) if (addressRows.has(row.id)) rows.set(row.id, row);
+      // No chunk holds all of the words: the pages that hold most of them vote beside the vector arm.
+      // Without that arm the any-word fill below answers instead.
+      if (rows.size === 0 && !keywordFailed && intent !== "exact" && !structural && !keywordOnlyMode() && !paidOff) {
+        wordVotes = await keywordWordVotes(engine, trimmed, fanout, keywordOpts)
+          .catch(error => { failArm(error, "fill"); return []; });
+      }
       return [...rows.values()];
     })(),
     titleArmOn ? titleArmChunkIds(engine, trimmed, {
@@ -1246,11 +1257,13 @@ async function hybridSearchUnbounded(
   const titleIds = titleResult.value;
   const relationalIds = relationalResult.value;
   const primaryKeywordIds = primaryKeywordRows.map((r) => r.id);
-  if (primaryKeywordIds.length === 0 && !degraded.some(r => r === "keyword_timeout" || r === "keyword_arm_failed" || r === "keyword_candidates_incomplete")) degraded.push("keyword_zero");
+  if (vectorIds.length === 0) wordVotes = [];
+  const voteOf = new Map(wordVotes.map((r) => [r.id, r.vote] as const));
+  if (primaryKeywordIds.length === 0 && wordVotes.length === 0 && !degraded.some(r => r === "keyword_timeout" || r === "keyword_arm_failed" || r === "keyword_candidates_incomplete")) degraded.push("keyword_zero");
 
   // 3. Expansion (default OFF — see SearchOptions.expansion; skipped for
   //    exact intent regardless).
-  const lists: string[][] = [vectorIds, primaryKeywordIds];
+  const lists: string[][] = [vectorIds, wordVotes.length > 0 ? wordVotes.map((r) => r.id) : primaryKeywordIds];
   // Arm name per list, for the page-fusion vote attribution in explain.
   const listArms: string[] = ["vector", "keyword"];
   if (intent !== "exact" && expansionEnabled && !paidOff) {
@@ -1339,7 +1352,10 @@ async function hybridSearchUnbounded(
   // 4a. Page-grain fusion, see page-fusion.ts. One extra lookup maps every
   //     listed chunk to its page.
   const pageKeys = await pageKeysForChunks(engine, lists.flat());
-  const pageFused = fuseByPage(lists, { k: opts.rrfK, weights: rrfWeights, pageOf: (id) => pageKeys.get(id) });
+  const pageFused = fuseByPage(lists, { k: opts.rrfK, weights: rrfWeights, pageOf: (id) => pageKeys.get(id),
+    ...(voteOf.size > 0 ? { rowWeight: (list: number, id: string) => (list === 1 ? voteOf.get(id) ?? 1 : 1) } : {}) });
+  // Only the vector arm found anything: nothing in the question's words, names or relations says which page is meant.
+  const meaningOnly = vectorIds.length > 0 && lists.every((list, i) => i === 0 || list.length === 0);
   const fused = pageFused.map(({ id, score }) => ({ id, score })).slice(0, fanout);
 
   // 4b. Structural two-pass expansion (near_symbol / walk_depth) — default OFF.
@@ -1576,6 +1592,7 @@ async function hybridSearchUnbounded(
     graphFloorRatio,
     graphSignalsOn,
     backlinkBoostOn,
+    meaningOnly,
     rerankWanted: rerankWanted && !paidOff,
     explainAcc,
     ...(rerankWanted ? { rerankGate: gateArms } : {}),
@@ -1721,9 +1738,10 @@ async function hybridSearchUnbounded(
   //     cache key has no vector-availability component, so caching it would pin
   //     the degraded ranking for the whole cache window even after Bedrock
   //     recovers. Recompute next time instead. The same holds for any other
-  //     degraded run (keyword_zero): a hit replays no degraded list, so only a
-  //     clean ranking may be stored.
-  if (cacheReady && queryVector !== null && degraded.length === 0) {
+  //     degraded run: a hit replays no degraded list. `keyword_zero` is not
+  //     damage: the words matched nothing and the vector arm answered, so the
+  //     same question would rank the same way again.
+  if (cacheReady && queryVector !== null && degraded.every((r) => r === "keyword_zero")) {
     // Semantic arm (migration 065, opt-in): stamp the bucket key + query
     // embedding so a later paraphrase can match this row by cosine. Only when
     // the arm is on — the default path writes no extra vector per search.

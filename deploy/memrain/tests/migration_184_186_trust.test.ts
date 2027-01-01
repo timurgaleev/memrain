@@ -1,7 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import { runMigrationsSwitched } from "./helpers/collections.ts";
+import { addPageKinds } from "./helpers/migrations.ts";
 import { storageEngines } from "./helpers/storage-engines.ts";
-import { discoverMigrations, revertMigration, runMigrations } from "../src/core/migrate.ts";
+import { discoverMigrations, revertMigration } from "../src/core/migrate.ts";
 import type { Engine } from "../src/core/engine/interface.ts";
 import { putPage } from "../src/core/pages.ts";
 
@@ -19,6 +20,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     try {
       await revertDownTo(e, 184);
       expect(await hasColumn(e, "synth_atoms", "trust_tier")).toBe(false);
+      await addPageKinds(e);
       await putPage(db.storage, { slug: "notes/agent", markdown_body: "Agent text", written_by_principal: "client:bot" });
       await e.query(`INSERT INTO synth_atoms (atom_key, source_ref, source_hash, title, body, model_id) VALUES ('k1', 'notes/agent', 'h', 't', 'b', 'm')`);
       const fact = (await e.query<{ id: number }>(

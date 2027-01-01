@@ -8,7 +8,11 @@ import { describe, expect, it } from "bun:test";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import { registerSource } from "../src/core/sources.ts";
 import { ConnectorClient } from "../src/core/connectors/client.ts";
+import { accountRef } from "../src/core/connectors/model.ts";
+import { softDeleteUpstreamPage } from "../src/core/connectors/retention.ts";
 import { OperationError } from "../src/core/operation-error.ts";
+import { splitOwnText } from "../src/core/own-text.ts";
+import { appendPage } from "../src/core/pages.ts";
 import { runConnectorSync, type SyncAccount, type SyncAdapter, type SyncDeps, type UpstreamDeletion } from "../src/core/connectors/sync-engine.ts";
 import { deterministicEmbed } from "./det-embed.ts";
 import { fakeClock } from "./github-recorded.ts";
@@ -100,4 +104,66 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect((await e.query(`SELECT page_slug, external_version FROM connector_items WHERE account_id = $1`, [ACCOUNT_ID])).rows).toEqual([{ page_slug: old, external_version: "1" }]);
     } finally { await db.close(); }
   });
+
+  // Value: protects=a person's note on a mail or chat that moves to a new address; fails_when=the old page or a part goes with a
+  // note the new one does not have; scope=the real deletion, a page and a part, a note during the indexing, a later shorter text.
+  const notes = async (test: (o: { run: (slug: string, body: string, whileIndexing?: () => Promise<unknown>) => Promise<{ failed: number; embedded: number }>; note: (slug: string, text: string) => Promise<unknown>; live: () => Promise<Record<string, string>> }) => Promise<void>) => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      await registerSource(e, { id: SOURCE, kind: "mailbox", pathPrefix: "mail/" });
+      await e.query(`INSERT INTO connector_accounts (id, source_id, provider, principal_ref, account_label) VALUES ($1, $2, 'test', 'admin:operator', 'owner@example.test')`, [ACCOUNT_ID, SOURCE]);
+      const scope = { sourceId: SOURCE, accountRef: accountRef("owner@example.test", "test") };
+      const run = async (slug: string, body: string, whileIndexing?: () => Promise<unknown>) => {
+        let embedded = 0;
+        const a: SyncAdapter = { streams: () => ["s"], page: async () => ({ ok: true, checkpoint: null, done: true, items: [
+          { externalId: "t1", version: `${slug}:${body.length}`, slug, type: "connector-mail", title: "T", body, truth: { origin: "connector", account: scope.accountRef } }] }) };
+        const r = await runConnectorSync(db.storage, { ...account, accountLabel: "owner@example.test" }, {
+          ...deps(a, async () => {}), maxPartBytes: 900,
+          onUpstreamDelete: async (st, item, fence) => { await softDeleteUpstreamPage(st, scope, { ...item, slug: item.pageSlug! }, fence); },
+          embedFn: async (t: string) => { embedded++; await whileIndexing?.(); return deterministicEmbed(t); },
+        });
+        return { failed: r.counts.items_failed, embedded };
+      };
+      const note = (slug: string, text: string) => appendPage(db.storage, { slug, content: `\n${text}`, source_id: SOURCE, written_by: "mcp", written_by_principal: "member:ana" });
+      const live = async () => Object.fromEntries((await e.query<{ slug: string; markdown_body: string }>(`SELECT slug, markdown_body FROM pages WHERE deleted_at IS NULL ORDER BY slug`)).rows.map((p) => [p.slug, p.markdown_body]));
+      await test({ run, note, live });
+    } finally { await db.close(); }
+  };
+  const LONG = Array.from({ length: 60 }, (_, i) => `Line ${i} of the offer.`).join("\n\n");
+
+  for (const [what, text, at] of [["page", "A short text.\n", ""], ["part", LONG, "/part-002"]] as const) it(`takes a note along that was saved on the old ${what} while the new one was being indexed`, () => notes(async ({ run, note, live }) => {
+    const [jan, feb] = ["mail/acct/2027-01/t1", "mail/acct/2027-02/t1"];
+    await run(jan, text);
+    await note(`${jan}${at}`, "An older note.");
+    let saved = false;
+    const first = await run(feb, text, async () => {
+      // Once the new page has taken the notes of the old one.
+      if ((await live())[`${feb}${at}`] === undefined || saved) return;
+      saved = true;
+      await note(`${jan}${at}`, "Call the bank.");
+    });
+    expect(first.failed).toBe(1);
+    expect((await live())[`${jan}${at}`]).toContain("Call the bank.");
+    const again = await run(feb, text);
+    expect(again.failed).toBe(0);
+    const pages = await live();
+    expect(Object.keys(pages).filter((slug) => slug.startsWith(jan))).toEqual([]);
+    expect(splitOwnText(pages[`${feb}${at}`]!).notes).toBe("An older note.\n\nCall the bank.");
+    // Only the page that got the note is embedded again, and only once.
+    expect(again.embedded).toBe(1);
+    expect(await run(feb, text)).toEqual({ failed: 0, embedded: 0 });
+  }));
+
+  it("keeps a note that moved along on a part when the text then gets shorter at the same address", () => notes(async ({ run, note, live }) => {
+    const [jan, feb] = ["mail/acct/2027-01/t1", "mail/acct/2027-02/t1"];
+    await run(jan, LONG);
+    await note(`${jan}/part-002`, "Call the bank.");
+    await run(feb, LONG);
+    expect((await live())[`${feb}/part-002`]).toContain("Call the bank.");
+    await run(feb, "A short text.\n");
+    const pages = await live();
+    expect(Object.values(pages).join("\n")).toContain("Call the bank.");
+    expect(Object.keys(pages)).toEqual([feb, `${feb}/part-002`]);
+  }));
 });

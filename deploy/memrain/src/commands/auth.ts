@@ -114,6 +114,7 @@ import { assertCredentialScoped, scopeNewClient } from "../core/requester-scope.
 import { resolveGrantProfile } from "../core/grant-profiles.ts";
 import { isTrustTier, TRUST_TIERS, type TrustTier } from "../core/trust-tier.ts";
 import { setCredentialMinTrust } from "../core/token-min-trust.ts";
+import { NEW_KEY_TOOL_LIST } from "../mcp/surface.ts";
 import {
   OAuthProvider,
   needsOperatorConsent,
@@ -799,12 +800,16 @@ async function createToken(name: string, rest: string[]): Promise<void> {
       await tx.query(
         // A re-minted name keeps its predecessor's daily cap: spend is booked
         // under the name, so a new row with no cap would silently uncap it.
+        // It also keeps the tool list it was shown first.
         `INSERT INTO access_tokens (name, token_hash, scopes, permissions, budget_usd_per_day,
-                                    profile, profile_catalog_version, tool_surface${minTrust ? ", min_trust" : ""})
+                                    profile, profile_catalog_version, tool_surface, tool_list${minTrust ? ", min_trust" : ""})
          VALUES ($1, $2, $3::text[], $4::jsonb,
                  (SELECT p.budget_usd_per_day FROM access_tokens p
                    WHERE p.name = $1 ORDER BY p.id DESC LIMIT 1),
-                 $5, $6, $7${minTrust ? ", $8" : ""})
+                 $5, $6, $7,
+                 CASE WHEN EXISTS (SELECT 1 FROM access_tokens p WHERE p.name = $1)
+                      THEN (SELECT p.tool_list FROM access_tokens p WHERE p.name = $1 ORDER BY p.id DESC LIMIT 1)
+                      ELSE $8 END${minTrust ? ", $9" : ""})
 `,
         [
           name,
@@ -817,6 +822,7 @@ async function createToken(name: string, rest: string[]): Promise<void> {
           profile?.profile ?? null,
           profile?.catalogVersion ?? null,
           profile?.toolSurface ?? "full",
+          NEW_KEY_TOOL_LIST,
           ...(minTrust ? [minTrust] : []),
         ],
       );
