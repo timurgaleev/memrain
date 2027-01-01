@@ -186,7 +186,7 @@ describe("a transaction that waits for work it holds up", () => {
   });
 
   it("reads the vector column itself when another caller's read of it waits", async () => {
-    await strict.exec("CREATE EXTENSION IF NOT EXISTS vector; CREATE TABLE embeddings (vector halfvec(4))");
+    await strict.exec("CREATE EXTENSION IF NOT EXISTS vector; CREATE TABLE IF NOT EXISTS embeddings (vector halfvec(4))");
     let go!: () => void;
     const outside = new Promise<void>((r) => { go = r; }).then(() => embeddingCast(strict));
     await strict.transaction(async () => {

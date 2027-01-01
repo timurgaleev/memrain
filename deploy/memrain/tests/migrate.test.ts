@@ -98,7 +98,8 @@ describe("a database that is not empty", () => {
         await engine.close();
       }
     }
-  });
+    // Seven databases are created, which takes over 5 s on a slow runner.
+  }, 30_000);
 
   it("takes an empty database, one of ours without the name column, and one stopped after its first step", async () => {
     writeFileSync(join(tmp, "001_first.sql"), "CREATE TABLE documents (id int);");

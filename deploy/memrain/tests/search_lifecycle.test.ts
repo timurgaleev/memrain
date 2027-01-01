@@ -11,12 +11,13 @@ afterAll(async () => { await fx.close(); });
 for (const cached of [false, true]) {
   it(`does not wait for eval capture (${cached ? "cache" : "fresh"})`, async () => {
     if (cached) {
-      let ready = false;
-      for (let i = 0; i < 40 && !ready; i++) {
-        ready = (await runSearch(fx.storage, "zephyr rollout", { noCache: false })).meta?.cache === "hit";
-        if (!ready) await Bun.sleep(10);
+      let meta: Awaited<ReturnType<typeof runSearch>>["meta"];
+      for (let i = 0; i < 40 && meta?.cache !== "hit"; i++) {
+        if (i > 0) await Bun.sleep(10);
+        ({ meta } = await runSearch(fx.storage, "zephyr rollout", { noCache: false }));
       }
-      expect(ready).toBe(true);
+      // The whole answer, so a failure says why nothing was stored.
+      expect(meta).toMatchObject({ cache: "hit", degraded: [] });
     }
     let release!: () => void;
     const capture = new Promise<void>(resolve => { release = resolve; });
