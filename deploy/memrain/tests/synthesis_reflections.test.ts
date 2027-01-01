@@ -284,8 +284,9 @@ describe("reflectionsPhase", () => {
     expect(r.ran).toBe(true);
     // Nothing parses out of that reply — the proof the scan did the work.
     expect(r.reflectionsWritten).toBe(0);
-    expect(elapsed).toBeLessThan(10_000);
-  });
+    // The reply is read twice; a slow runner needs 8.5 s, a quadratic scan minutes.
+    expect(elapsed).toBeLessThan(20_000);
+  }, 30_000);
 });
 
 describe("anti-loop: synthesis pages excluded from facts-backfill", () => {
