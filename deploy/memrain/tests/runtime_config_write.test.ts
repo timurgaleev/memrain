@@ -24,6 +24,9 @@ import {
 } from "../src/core/runtime-config.ts";
 import { putRuntimeConfigRow } from "./helpers/runtime-config-row.ts";
 import { restoreExitCode } from "./helpers/exit-code.ts";
+import { restoreEnvAfterAll } from "./helpers/restore-env.ts";
+
+restoreEnvAfterAll();
 
 const tmp = mkdtempSync(join(tmpdir(), "memrain-rc-write-"));
 const cfgDir = join(tmp, ".memex");

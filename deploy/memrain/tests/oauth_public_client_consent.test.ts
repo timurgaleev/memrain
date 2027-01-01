@@ -19,6 +19,9 @@ import { handleAuthorizeRoute, handleTokenRoute } from "../src/http/oauth-endpoi
 import { startServer } from "../src/http/server.ts";
 import { runAuth } from "../src/commands/auth.ts";
 import { setRuntimeConfig } from "../src/core/runtime-config.ts";
+import { restoreEnvAfterAll } from "./helpers/restore-env.ts";
+
+restoreEnvAfterAll();
 
 const REDIRECT = "https://claude.ai/api/mcp/auth_callback";
 const CHALLENGE = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";

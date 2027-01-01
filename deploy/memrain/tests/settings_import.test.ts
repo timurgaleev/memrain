@@ -23,6 +23,9 @@ import { registerSource } from "../src/core/sources.ts";
 import { loadRuntimeRows } from "../src/core/settings-effective.ts";
 import { listSettingsAudit } from "../src/core/settings-write.ts";
 import { putRuntimeConfigRow } from "./helpers/runtime-config-row.ts";
+import { restoreEnvAfterAll } from "./helpers/restore-env.ts";
+
+restoreEnvAfterAll();
 
 let tmp: string;
 let storage: Storage;

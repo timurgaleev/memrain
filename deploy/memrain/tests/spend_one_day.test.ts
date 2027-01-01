@@ -35,6 +35,9 @@ import { callWithTruncationRetry } from "../src/core/llm/truncation.ts";
 import { applyRuntimeEnvOverlay, setRuntimeConfig } from "../src/core/runtime-config.ts";
 import { bedrockRerank } from "../src/core/search/bedrock-rerank.ts";
 import { storageEngines } from "./helpers/storage-engines.ts";
+import { restoreEnvAfterAll } from "./helpers/restore-env.ts";
+
+restoreEnvAfterAll();
 
 const LIMIT = "MEMRAIN_DAILY_BUDGET_USD";
 const PRICES = "MEMRAIN_PRICING_OVERRIDES";

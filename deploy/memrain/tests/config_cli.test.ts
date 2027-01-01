@@ -10,6 +10,9 @@ import { join } from "node:path";
 import { runConfig } from "../src/commands/config.ts";
 import { loadConfig } from "../src/core/config.ts";
 import { Storage } from "../src/core/storage.ts";
+import { restoreEnvAfterAll } from "./helpers/restore-env.ts";
+
+restoreEnvAfterAll();
 
 const tmp = mkdtempSync(join(tmpdir(), "memrain-config-cli-"));
 const cfgDir = join(tmp, ".memex");

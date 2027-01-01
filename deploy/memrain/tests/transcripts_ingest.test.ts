@@ -24,6 +24,9 @@ import { runTranscripts } from "../src/commands/transcripts.ts";
 import { setRuntimeConfig } from "../src/core/runtime-config.ts";
 import { deterministicEmbed } from "./det-embed.ts";
 import { storageEngines } from "./helpers/storage-engines.ts";
+import { restoreEnvAfterAll } from "./helpers/restore-env.ts";
+
+restoreEnvAfterAll();
 
 const embedFn = async (t: string) => deterministicEmbed(t);
 const PAT = `memex_${"cd34".repeat(16)}`;

@@ -24,6 +24,9 @@ import {
 import { purgePhase } from "../src/core/cycle/purge.ts";
 import { applyTuneRecommendations } from "../src/commands/search-stats.ts";
 import { putRuntimeConfigRow } from "./helpers/runtime-config-row.ts";
+import { restoreEnvAfterAll } from "./helpers/restore-env.ts";
+
+restoreEnvAfterAll();
 
 const ADMIN: SettingsActor = { via: "admin", who: "admin" };
 const CLI: SettingsActor = { via: "cli", who: "alice" };
