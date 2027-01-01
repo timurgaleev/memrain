@@ -94,18 +94,18 @@ jobs:
     # The gate. Production is arm64 (t4g.medium); that leg runs nightly in
     # bun-arm64.yml instead, because a free arm64 runner took 3-4x as long and
     # set the wall clock of every push without gating anything.
-    name: Memrain Bun tests (amd64 ${{ matrix.group }}/3)
+    name: Memrain Bun tests (amd64 ${{ matrix.group }}/5)
     runs-on: ubuntu-latest
-    # A group runs in ~5 min now that tests copy a pre-migrated database. A
+    # A group runs in 10 to 20 min, as tests copy a pre-migrated database. A
     # tight cap makes a regression that hangs fail fast; the runner has no
     # wall-clock budget here, so every file dealt to the group runs.
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        # Files are dealt longest-first by tests/.timings.tsv, so the three
+        # Files are dealt longest-first by tests/.timings.tsv, so the five
         # groups take about the same time.
-        group: [0, 1, 2]
+        group: [0, 1, 2, 3, 4]
     defaults:
       run:
         working-directory: deploy/memrain
@@ -135,12 +135,13 @@ jobs:
         # process exhausts memory (see the script header for why), which is
         # not a CI-only constraint.
         env:
-          # Default bun per-test timeout (5s) — amd64 is the gate, so keep it
-          # tight to catch genuine perf regressions.
-          TEST_TIMEOUT: "5000"
+          # Creating one PGLite database takes 1 to 2 s on a slow runner, so at
+          # 5 s another test failed on every run. Speed tests hold their own
+          # limits.
+          TEST_TIMEOUT: "15000"
           MAX_SECONDS: "0"
           SHARD_SIZE: "20"
-          SHARD_GROUPS: "3"
+          SHARD_GROUPS: "5"
           SHARD_GROUP: ${{ matrix.group }}
         run: bash scripts/test-sharded.sh
 
