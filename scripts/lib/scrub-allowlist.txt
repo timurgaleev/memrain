@@ -60,5 +60,6 @@ deploy/memrain/src/core/search/accent-fold.ts
 # Change words used in another meaning ("left for lunch") are told apart in
 # English, German and Russian.
 deploy/memrain/src/core/fact-change-words.ts
+deploy/memrain/src/core/conflict-settle.ts
 # The quoted part of a mail is found by its reply header, in Russian too.
 deploy/memrain/src/core/connectors/mail-body.ts
