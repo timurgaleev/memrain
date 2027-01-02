@@ -48,6 +48,19 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.63.0] — 2027-01-02
+
+### Changed
+- Two statements that disagree are settled at night when their dates give the answer: the older one
+  ends on the day the newer one starts. This needs a later start, a newer statement that is no less
+  trusted and open to every reader of the older one, and a clear succession: two values of one trait,
+  a figure whose newer text says that it changed, or a pair the paid comparison called outdated.
+  Everything else still waits under **Contradictions to check**. No model is called. Each decision is
+  under **Written overnight** and in `learned` as `conflict_settled`, with an Undo; if the newer
+  statement is later withdrawn as wrong, the older one holds again.
+- Two figures that one page gives for one day (two offers, a line and its total) no longer count as a
+  disagreement. Migration 295 removes the open questions about such pairs; the facts stay.
+
 ## [0.62.0] — 2027-01-02
 
 ### Removed

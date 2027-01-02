@@ -1519,7 +1519,7 @@ Call shape: `{rule, fact_id?, corrected_fact?, entity?} or {rule_id, decision?}`
 
 Scope: write. Effect: writes, destructive. Pack: review.
 
-Brain owner only: what the background runs learned since `since`: facts saved, conflicting claims, proposed takes, pages filled in or written overnight, promises found, possible duplicate people; questions first. Each has a stable id; new: true until a list showed it. keep marks items; keep with all only on the user's word, and never for a question. undo takes the change back (a page edited since is refused). days counts per day.
+Brain owner only: what the background runs learned since `since`: facts saved, conflicting claims, conflicts settled by date, proposed takes, pages filled in or written overnight, promises found, possible duplicate people; questions first. Each has a stable id; new: true until a list showed it. keep marks items; keep with all only on the user's word, and never for a question. undo takes the change back (a page edited since is refused). days counts per day.
 
 Call shape: `{} or {action: keep|undo, ids: [..], versions: {..}} or {action: keep, all: true}`
 

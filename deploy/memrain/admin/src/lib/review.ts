@@ -103,14 +103,14 @@ export interface StatementsReview { conflicts: StatementConflict[]; total: numbe
 /** What the background runs wrote in the last week (GET …/review/night). */
 export interface NightItem {
   id: number;
-  kind: "fact_added" | "take_proposed" | "page_filled" | "night_page" | "promise_found";
+  kind: "fact_added" | "conflict_settled" | "take_proposed" | "page_filled" | "night_page" | "promise_found";
   source_id: string;
   happened_at: string;
   subject: string | null;
   summary: string;
   opens: number;
   /** `version`: the one shown, sent back with Undo. */
-  target: { part?: string; version?: number };
+  target: { part?: string; version?: number; older?: string; newer?: string; from?: string };
 }
 export interface NightList { items: NightItem[]; total: number }
 export interface NightAnswer { outcome: string; detail?: string }

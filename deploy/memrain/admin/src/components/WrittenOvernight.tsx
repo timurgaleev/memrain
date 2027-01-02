@@ -7,13 +7,14 @@ import { InfoTip } from "./InfoTip.tsx";
 import { ItemHead, slugTitle } from "./ReviewCards.tsx";
 
 const KIND: Record<NightItem["kind"], string> = {
-  fact_added: "fact", take_proposed: "opinion", page_filled: "addition to a page", night_page: "page", promise_found: "promise",
+  fact_added: "fact", conflict_settled: "newer one wins", take_proposed: "opinion", page_filled: "addition to a page", night_page: "page", promise_found: "promise",
 };
 const PART: Record<string, string> = { takeaway: "takeaway", theme: "theme", topic: "topic summary", answer: "answer", report: "report" };
 
 /** What Undo did, for the line above the list. */
 const UNDONE: Record<NightItem["kind"], string> = {
   fact_added: "The fact is forgotten.",
+  conflict_settled: "Both statements count again. Memrain will not ask about them.",
   take_proposed: "The opinion is rejected.",
   page_filled: "The page is as it was before.",
   night_page: "The page is deleted. Memrain will not write it again.",
@@ -41,7 +42,7 @@ export function WrittenOvernight({ load, answer }: { load: () => Promise<NightLi
       title={<>
         Written overnight{total > items.length && ` (${fmtInt(items.length)} of ${fmtInt(total)})`}{" "}
         <InfoTip label="Written overnight">
-          What Memrain wrote on its own in the last 7 days: pages, facts and promises. Nothing here waits for you: what you leave stays saved.
+          What Memrain wrote on its own in the last 7 days: pages, facts and promises, and disagreements it settled because the newer statement is clearly later. Nothing here waits for you: what you leave stays saved.
           Keep takes it off this list. Undo takes it back. “Opened” counts how often an AI app read the page.
         </InfoTip>
       </>}
@@ -62,6 +63,12 @@ export function WrittenOvernight({ load, answer }: { load: () => Promise<NightLi
             <span className="chip">{PART[i.target.part ?? ""] ?? KIND[i.kind]}</span>
           </ItemHead>
           {i.kind === "fact_added" && <p className="hold-why">{i.summary}</p>}
+          {i.kind === "conflict_settled" && (
+            <p className="hold-why">
+              {i.target.newer}<br />
+              <span className="muted small">Until {i.target.from}: {i.target.older}</span>
+            </p>
+          )}
           {isPage(i) && (
             <div className="muted small">
               <a href={buildHash({ name: "page", param: i.subject! })}>Open the page</a> · {i.opens === 0 ? "Not opened by an app yet" : `Opened ${i.opens === 1 ? "once" : `${fmtInt(i.opens)} times`} by an app`}

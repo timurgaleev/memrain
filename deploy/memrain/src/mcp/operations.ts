@@ -1229,7 +1229,7 @@ export const OPERATIONS: readonly Operation[] = [
     callShape: "{} or {action: keep|undo, ids: [..], versions: {..}} or {action: keep, all: true}",
     scope: "write",
     description:
-      "Brain owner only: what the background runs learned since `since`: facts saved, conflicting claims, proposed takes, pages filled in or written overnight, promises found, possible duplicate people; questions first. Each has a stable id; new: true until a list showed it. keep marks items; keep with all only on the user's word, and never for a question. undo takes the change back (a page edited since is refused). days counts per day.",
+      "Brain owner only: what the background runs learned since `since`: facts saved, conflicting claims, conflicts settled by date, proposed takes, pages filled in or written overnight, promises found, possible duplicate people; questions first. Each has a stable id; new: true until a list showed it. keep marks items; keep with all only on the user's word, and never for a question. undo takes the change back (a page edited since is refused). days counts per day.",
     params: {
       action: str({ enum: ["list", "keep", "undo", "days"], description: "list (default), keep, undo, or days (counts per day, default 30 days)." }),
       ids: arr({ items: { type: "integer" }, description: "Item ids from list, at most 100 (keep/undo)." }),
@@ -1237,7 +1237,7 @@ export const OPERATIONS: readonly Operation[] = [
       all: bool({ description: "With keep, instead of ids: every change already listed." }),
       since: str({ description: "ISO date or timestamp, within 30 days; default 7 days ago." }),
       limit: int({ minimum: 1, maximum: 100, description: "Most items listed (default 15)." }),
-      kinds: arr({ items: { type: "string", enum: ["fact_added", "conflict_found", "take_proposed", "page_filled", "duplicate_to_confirm", "night_page", "promise_found"] }, description: "Only these kinds." }),
+      kinds: arr({ items: { type: "string", enum: ["fact_added", "conflict_found", "conflict_settled", "take_proposed", "page_filled", "duplicate_to_confirm", "night_page", "promise_found"] }, description: "Only these kinds." }),
       reason: str({ description: "Why it was wrong; recorded on the undo." }),
       dry_run: bool({ description: "With undo: what each undo would do; changes nothing." }),
     },

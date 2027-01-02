@@ -33,9 +33,14 @@ function sameGroup(a: string, b: string): string {
   return GROUP_KEY.split(", ").map((key) => `${a}.${key} IS NOT DISTINCT FROM ${b}.${key}`).join(" AND ");
 }
 
-/** Two claims of one group conflict when their values differ over a shared half-open interval. */
+/**
+ * Two claims of one group conflict when their values differ over a shared half-open interval. Two figures one page gives
+ * for one day are two figures: two offers, a line and its total.
+ */
 function conflicting(a: string, b: string, group = sameGroup(a, b)): string {
+  const page = (k: string) => `COALESCE(${k}.source_markdown_slug, ${k}.source_slug)`;
   return `${group} AND ${a}.claim_value <> ${b}.claim_value
+           AND NOT (${a}.valid_from = ${b}.valid_from AND COALESCE(${page(a)} = ${page(b)}, FALSE))
            AND (${a}.valid_until IS NULL OR ${b}.valid_from < ${a}.valid_until)
            AND (${b}.valid_until IS NULL OR ${a}.valid_from < ${b}.valid_until)`;
 }
@@ -213,7 +218,8 @@ const NEWEST_STATEMENTS = 50;
 /**
  * Records figures that disagree for a person to answer (conflict-review.ts), by the rule of `findTypedConflicts` over
  * every source, each compared within itself. One figure is asked about once at a time, its two newest values first: the
- * next pair comes when that one was answered or a side of it was withdrawn. Returns how many were recorded.
+ * next pair comes when that one was answered or a side of it was withdrawn. A figure the night itself ended
+ * (conflict-settle.ts) is history and is not compared again. Returns how many were recorded.
  */
 export async function recordTypedConflicts(engine: Engine): Promise<number> {
   return (await engine.query(
@@ -236,6 +242,7 @@ export async function recordTypedConflicts(engine: Engine): Promise<number> {
        SELECT DISTINCT ON (a.figure) b.id AS older, b.fact AS older_fact, a.id AS newer, a.fact AS newer_fact, a.source_id
          FROM newest a JOIN newest b ON b.id < a.id AND ${conflicting("a", "b", "a.figure = b.figure")}
         WHERE NOT EXISTS (SELECT 1 FROM known k WHERE k.one = LEAST(a.id::text, b.id::text) AND k.other = GREATEST(a.id::text, b.id::text))
+          AND NOT EXISTS (SELECT 1 FROM synth_contradictions s WHERE s.settled_fact IN (a.id, b.id))
         ORDER BY a.figure, a.id DESC, b.id DESC
      )
      INSERT INTO synth_contradictions (pair_key, a_ref, a_kind, a_text, b_ref, b_kind, b_text, severity, axis, confidence, source_id, prompt_version, model_id)

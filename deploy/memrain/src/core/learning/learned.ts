@@ -5,6 +5,8 @@
  *   fact_added            a fact an extractor saved (written_by facts-extract,
  *                         facts-consolidate or connector-facts:*)
  *   conflict_found        a pair of claims the contradiction probe flagged
+ *   conflict_settled      such a pair the night decided by its dates: the
+ *                         older fact ended where the newer one begins
  *   take_proposed         a take the cycle proposed (queued, no fence row)
  *   page_filled           a page version the enrichment pass wrote
  *   duplicate_to_confirm  people or company pages that look like one entity,
@@ -20,7 +22,8 @@
  * item (a proposed take is accepted); undo goes through the path that owns
  * the change, supplied by dispatch: a fact is withdrawn, a take rejected, a
  * filled page reverted to the version before it (refused when the page was
- * edited since), the newer fact of a conflicting pair withdrawn, a duplicate
+ * edited since), the newer fact of a conflicting pair withdrawn, the older
+ * fact of a settled pair opened again, a duplicate
  * pair recorded as different entities, a night page deleted (also refused once
  * a person edited or pinned it, or the night wrote it again since it was
  * listed; the night never writes a page a person deleted), a promise dropped.
@@ -39,11 +42,12 @@ import { factRemoteEligibleSql } from "../fact-visibility.ts";
 import { loopFolderSql } from "../loops/store.ts";
 import { takeOwnerFilterSql, takeOwnerSourceSql } from "../synthesis/takes-owner.ts";
 import { pageKinds } from "../kinds.ts";
+import { SETTLED_NEWER, takeBackSettled } from "../conflict-settle.ts";
 
-export const LEARNED_KINDS = ["fact_added", "conflict_found", "take_proposed", "page_filled", "duplicate_to_confirm", "night_page", "promise_found"] as const;
+export const LEARNED_KINDS = ["fact_added", "conflict_found", "conflict_settled", "take_proposed", "page_filled", "duplicate_to_confirm", "night_page", "promise_found"] as const;
 export type LearnedKind = typeof LEARNED_KINDS[number];
 /** Things the brain changed: kept or undone. */
-export const CHANGE_KINDS: readonly LearnedKind[] = ["fact_added", "take_proposed", "page_filled", "night_page", "promise_found"];
+export const CHANGE_KINDS: readonly LearnedKind[] = ["fact_added", "conflict_settled", "take_proposed", "page_filled", "night_page", "promise_found"];
 export const LEARNED_DEFAULT_LIMIT = 15;
 export const LEARNED_MAX_LIMIT = 100;
 const DEFAULT_WINDOW_MS = 7 * 24 * 3600_000;
@@ -139,6 +143,20 @@ export async function deriveLearned(engine: Engine, since: Date, sourceIds: stri
         WHERE c.generated_at >= $1 AND c.reviewed_at IS NULL AND EXISTS (SELECT 1 FROM sources s WHERE s.id = ${src})${andSourceScope("c.source_id", sourceIds, params)}
           AND ${unrecorded("conflict_found", src, "c.id::text")}
         ORDER BY c.generated_at DESC LIMIT ${LEARNED_KIND_CAP}
+       ${tail}`,
+      params,
+    )).rows.length;
+  }
+  if (kinds.includes("conflict_settled")) {
+    const params: unknown[] = [since];
+    recorded += (await engine.query(
+      // scope: the reader's sources via andSourceScope on the fact that was ended
+      `${insert}
+       SELECT f.source_id, 'conflict_settled', c.id::text, f.entity_slug, NULL, c.reviewed_at
+         FROM synth_contradictions c JOIN entity_facts f ON f.id = c.settled_fact
+        WHERE c.reviewed_at >= $1${andSourceScope("f.source_id", sourceIds, params)}
+          AND ${unrecorded("conflict_settled", "f.source_id", "c.id::text")}
+        ORDER BY c.reviewed_at DESC LIMIT ${LEARNED_KIND_CAP}
        ${tail}`,
       params,
     )).rows.length;
@@ -273,6 +291,12 @@ const liveSide = (k: "a" | "b") => `(c.${k}_kind <> 'fact' OR EXISTS (
   SELECT 1 FROM (SELECT t.id, ${takeOwnerSourceSql("t")} AS owner FROM synth_takes t WHERE t.take_key = c.${k}_ref) t
    WHERE t.owner = COALESCE(c.source_id, t.owner)${andMemberLineage("take", "t.id")}))`;
 
+/** FROM and WHERE of settled pair `c`, its older fact `o` and newer fact `n`, both still on file and open to the reader. */
+const settledFacts = (member: boolean) => `FROM synth_contradictions c JOIN entity_facts o ON o.id = c.settled_fact
+                 JOIN entity_facts n ON n.id = ${SETTLED_NEWER}
+                WHERE c.id = li.target_key::bigint AND o.source_id = li.source_id AND n.source_id = li.source_id
+                  ${["o", "n"].map((f) => `AND ${f}.forgotten_at IS NULL${andMemberLineage("fact", `${f}.id`)}${member ? ` AND ${factRemoteEligibleSql(f)}` : ""}`).join(" ")}`;
+
 const ITEM_COLUMNS = `li.id::int AS id, li.kind, li.source_id, li.target_key, li.subject_slug, li.detail, li.happened_at::text AS happened_at, li.state, li.shown_at IS NOT NULL AS shown, li.opens`;
 
 /** The text of item `li`, or NULL once its target is withdrawn, decided, deleted or closed to the reader. `member`: the reader is not the owner. */
@@ -282,6 +306,7 @@ const liveSummary = (member = false) => `CASE li.kind
                                           AND ${takeOwnerSourceSql("t")} = li.source_id${andMemberLineage("take", "t.id")})
               WHEN 'conflict_found' THEN (SELECT c.a_text || ' | vs | ' || c.b_text FROM synth_contradictions c
                                            WHERE c.id = li.target_key::bigint AND c.reviewed_at IS NULL AND ${liveSide("a")} AND ${liveSide("b")})
+              WHEN 'conflict_settled' THEN (SELECT n.fact || ' (since ' || c.settled_until || '; before: ' || o.fact || ')' ${settledFacts(member)})
               WHEN 'page_filled' THEN (SELECT COALESCE(NULLIF(v.change_reason, ''), 'filled in by the enrichment pass') FROM page_versions v
                                         JOIN pages p ON p.slug = v.slug AND p.source_id = v.source_id AND p.deleted_at IS NULL
                                        WHERE v.slug = li.subject_slug AND v.source_id = li.source_id AND v.version_n = (li.detail->>'version')::int${andFolderSlug("v.source_id", "v.slug")}${andMemberLineage("page", "v.slug")})
@@ -305,6 +330,7 @@ export async function readLearned(
             CASE li.kind
               WHEN 'conflict_found' THEN (SELECT jsonb_build_object('a_kind', c.a_kind, 'a_ref', c.a_ref, 'b_kind', c.b_kind, 'b_ref', c.b_ref, 'severity', c.severity)
                                             FROM synth_contradictions c WHERE c.id = li.target_key::bigint)
+              WHEN 'conflict_settled' THEN (SELECT jsonb_build_object('older', o.fact, 'older_fact_id', o.id, 'newer', n.fact, 'newer_fact_id', n.id, 'from', c.settled_until) ${settledFacts(opts.member === true)})
               WHEN 'night_page' THEN (SELECT jsonb_build_object('version', max(v.version_n)) FROM page_versions v WHERE v.slug = li.subject_slug AND v.source_id = li.source_id)
               ELSE NULL
             END AS target
@@ -428,6 +454,7 @@ function targetOf(r: ItemRow, extra: Record<string, unknown> | null): Record<str
     case "night_page": return { slug: r.subject_slug, part: NIGHT_PARTS[r.detail?.["writer"] as keyof typeof NIGHT_PARTS] ?? "page", ...(extra ?? {}) };
     case "promise_found": return { loop_id: Number(r.target_key) };
     case "conflict_found": return { contradiction_id: Number(r.target_key), ...(extra ?? {}) };
+    case "conflict_settled": return { contradiction_id: Number(r.target_key), ...(extra ?? {}) };
     case "duplicate_to_confirm": return { group: r.target_key, members: r.detail?.["members"] ?? [] };
   }
 }
@@ -552,6 +579,10 @@ async function decideOne(tx: Engine, row: ItemRow, opts: { versions: Record<stri
       case "promise_found":
         error = await steps.dropPromise(Number(row.target_key), row.source_id, opts.dryRun);
         detail = "the promise is dropped";
+        break;
+      case "conflict_settled":
+        error = await takeBackSettled(tx, Number(row.target_key), row.source_id, opts.dryRun);
+        detail = "the older fact holds again beside the newer one, and the pair is not decided again";
         break;
       case "conflict_found": {
         const c = (await tx.query<{ a_kind: string; a_ref: string; b_kind: string; b_ref: string }>(

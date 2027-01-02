@@ -78,6 +78,7 @@ import {
   probeContradictionsPhase,
   type ProbeContradictionsResult,
 } from "../synthesis/contradictions.ts";
+import { settleByDate } from "../conflict-settle.ts";
 import { runEdgeContradictionsPhase, type EdgeContradictionsResult } from "../synthesis/edge-contradictions.ts";
 import { runPeopleSynthPhase, type PeopleSynthResult } from "../synthesis/people.ts";
 import {
@@ -1062,7 +1063,7 @@ async function runPhases(
         r = await runFenced(engine, p, () => accentRefoldPhase(engine), progress, signal);
         break;
       case "claim-conflicts":
-        r = await runFenced(engine, p, async () => ({ found: await recordTypedConflicts(engine) }), progress, signal);
+        r = await runFenced(engine, p, async () => ({ found: await recordTypedConflicts(engine), settled: await settleByDate(engine) }), progress, signal);
         break;
       case "learned-note":
         r = await runFenced(engine, p, () => learnedNotePhase(engine), progress, signal);

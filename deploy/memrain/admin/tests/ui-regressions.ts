@@ -2418,20 +2418,24 @@ try {
     automation.reset({ ...scenario(), night: { total: 21, refuse: [3], items: [
       item(1, "night_page", "patterns/deadlines", "Deadlines come back every month", 4, "theme"), item(2, "fact_added", "people/dora-example", "Dora moved to Porto."),
       item(3, "page_filled", "companies/acme", "filled in"), item(4, "promise_found", null, "Send Dora the keys"),
+      { ...item(5, "conflict_settled", "companies/borealis", "raised"), target: { older: "Hosting costs 100 euros.", newer: "Hosting was raised to 120 euros.", from: "2026-11-05" } },
     ] } });
     await page.reload();
-    await page.getByRole("heading", { name: "Written overnight (4 of 21)", exact: false }).waitFor();
+    await page.getByRole("heading", { name: "Written overnight (5 of 21)", exact: false }).waitFor();
     const rows = page.locator(".hold-row");
     await rows.nth(0).getByText("Opened 4 times by an app", { exact: false }).waitFor();
     await rows.nth(2).getByText("Not opened by an app yet", { exact: false }).waitFor();
     await shoot(page, "written-overnight");
+    await rows.nth(4).getByText("Until 2026-11-05: Hosting costs 100 euros.").waitFor();
     await page.getByRole("button", { name: "Undo: Deadlines come back every month" }).click();
     await page.getByText("The page is deleted. Memrain will not write it again.").waitFor();
     await page.getByRole("button", { name: "Undo: Acme" }).click();
     await page.getByText("so it was left as it is. Look at the list again", { exact: false }).waitFor();
+    await page.getByRole("button", { name: "Undo: Borealis" }).click();
+    await page.getByText("Both statements count again. Memrain will not ask about them.").waitFor();
     await page.getByRole("button", { name: "Keep: Send Dora the keys" }).click();
     await page.getByText("Kept. It leaves this list.").waitFor();
-    assert.deepEqual(automation.posts.map((p) => p.body), [{ id: 1, action: "undo", version: 3 }, { id: 3, action: "undo" }, { id: 4, action: "keep" }]);
+    assert.deepEqual(automation.posts.map((p) => p.body), [{ id: 1, action: "undo", version: 3 }, { id: 3, action: "undo" }, { id: 5, action: "undo" }, { id: 4, action: "keep" }]);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
   }, { viewport: PHONE });
   await check("Credentials shows a token's grant read-only, without redirects", "credentials", async (page) => {

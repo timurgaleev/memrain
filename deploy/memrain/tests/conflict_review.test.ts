@@ -28,7 +28,7 @@ for (const spec of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) descri
     `INSERT INTO entity_facts (entity_slug, fact, claim_metric, claim_value, claim_unit, claim_period, valid_from, source_id, visibility)
      VALUES ($1, $2, 'Revenue', $3::numeric, 'EUR', 'monthly', '2026-11-01', $4, 'private') RETURNING id::text`,
     [entity, `${entity} made ${value} in November`, value, source])).rows[0]!.id);
-  const night = async () => (await runCycleOnce(engine(), { phases: ["claim-conflicts"] })).phases.map((p) => [p.status, p.detail]);
+  const night = async () => (await runCycleOnce(engine(), { phases: ["claim-conflicts"] })).phases.map((p) => [p.status, { found: (p.detail as { found: number }).found }]);
   const OWNER = { held: { except: ["person-bob"] }, owner: true };
   const BOB = { held: { only: ["person-bob"] }, owner: false };
   const list = async (who: ConflictReader = OWNER) => (await conflictsToReview(engine(), who, { limit: 50 })).map((c) => [c.a.ref, c.b.ref].map(Number));
