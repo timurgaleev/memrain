@@ -83,7 +83,7 @@ configured region:
   | Automatic chronicle, drift, enrichment, auto-think | `MEMRAIN_AUTO_CHRONICLE`, `MEMRAIN_DRIFT`, `MEMRAIN_ENRICH_THIN`, `MEMRAIN_AUTO_THINK` | The pages each one works on |
   | Query expansion, rerank, intent | `MEMRAIN_QUERY_EXPANSION`, `MEMRAIN_RERANK`, `MEMRAIN_INTENT_LLM`, or `MEMRAIN_SEARCH_MODE` other than `conservative` | The search query and candidate passages |
   | Contextual retrieval | `MEMRAIN_CONTEXTUAL_LLM` | Each document and its chunks |
-  | Agent and skill jobs | `MEMRAIN_AGENT_ENABLED`, `MEMRAIN_SKILLOPT_ENABLED` | What the job reads |
+  | Agent jobs | `MEMRAIN_AGENT_ENABLED` | What the job reads |
   | Reply judge for mail loops | `MEMRAIN_LOOPS_REPLY_JUDGE` plus the `loops_reply_judge` daemon | The last 3,000 characters of a mail thread with an open reply-owed loop (never a thread with one of `MEMRAIN_CONNECTOR_PRIVATE_SENDERS`) |
   | Promises and follow-ups | `MEMRAIN_LOOPS_EXTRACT` and a switch for each kind (`_MAIL`, `_MEETINGS`, `_VOICE`, `_CHATS`, `_NOTES`, `_FILES`) | The mail threads, conversations, notes, AI chats and documents of those kinds from the last `MEMRAIN_LOOPS_EXTRACT_DAYS` days, once per revision; of the documents only those that name the person (never a thread with one of `MEMRAIN_CONNECTOR_PRIVATE_SENDERS`) |
   | Today's priorities | `MEMRAIN_DIGEST_ADVICE` plus the `digest_advice` daemon | One person's own open and set-aside promises, the meetings of the day, and short passages from their later mail, notes and conversations that could show a promise is done |

@@ -338,10 +338,6 @@ export const COMMAND_FLAGS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ["reports", new Set(["--since"])],
   ["spend", new Set(["--days"])],
   ["agent", new Set(["--max-usd", "--wait"])],
-  [
-    "skillopt",
-    new Set(["--candidate", "--epsilon", "--max-usd", "--repeats", "--skill", "--split"]),
-  ],
   ["skillpack", new Set(["--dir", "--fix", "--json", "--out", "--strict"])],
   [
     "migrate-engine",

@@ -38,7 +38,7 @@ const NAMES: Record<string, string> = {
   rerank_bedrock: "Put search results in better order",
   rerank_two_pass: "Put search results in better order",
   skillify: "Write a skill",
-  skillopt: "Improve a skill",
+  skillopt: "Improve a skill", // removed feature, still named in old spend rows
   telegram_intent: "Understand a Telegram note",
   think: "Answer a question",
   utility_llm: "Small checks",

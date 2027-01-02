@@ -1,9 +1,8 @@
 /**
  * Routing benchmark loader: comment and blank lines are skipped, bad lines
- * are reported by number, fields are validated, the file is confined to
- * `<skillsDir>/<slug>/routing-eval.jsonl` as a regular file of bounded size,
- * and the train/held-out split is deterministic with at least one held-out
- * case per file. The shipped pack must load clean.
+ * are reported by number, fields are validated and the file is confined to
+ * `<skillsDir>/<slug>/routing-eval.jsonl` as a regular file of bounded size.
+ * The shipped pack must load clean.
  */
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -11,11 +10,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   MAX_BENCHMARK_FILE_BYTES,
-  assignSplits,
   listBenchmarkSkills,
   loadPackBenchmark,
   loadSkillBenchmark,
-} from "../src/core/skillopt/benchmark.ts";
+} from "../src/core/skillpack/benchmark.ts";
 
 const PACK = join(import.meta.dir, "..", "..", "skills");
 let dir: string;
@@ -28,7 +26,7 @@ function bench(slug: string, body: string): void {
 const line = (o: Record<string, unknown>): string => JSON.stringify(o);
 
 beforeAll(() => {
-  dir = mkdtempSync(join(tmpdir(), "memrain-skillopt-bench-"));
+  dir = mkdtempSync(join(tmpdir(), "memrain-skill-bench-"));
 });
 
 afterAll(() => {
@@ -127,7 +125,7 @@ describe("loadSkillBenchmark", () => {
   });
 
   it("refuses a symlinked benchmark file and a symlinked skill directory", () => {
-    const outside = mkdtempSync(join(tmpdir(), "memrain-skillopt-outside-"));
+    const outside = mkdtempSync(join(tmpdir(), "memrain-skill-outside-"));
     try {
       writeFileSync(join(outside, "routing-eval.jsonl"), line({ intent: "leak", expected_skill: "linked" }));
       mkdirSync(join(dir, "linked"));
@@ -148,38 +146,15 @@ describe("loadSkillBenchmark", () => {
   });
 });
 
-describe("assignSplits", () => {
-  const cases = (skill: string, n: number) =>
-    Array.from({ length: n }, (_, i) => ({
-      skill,
-      line: i + 1,
-      intent: `${skill} intent ${i}`,
-      expected_skill: skill,
-      ambiguous_with: [],
-    }));
-
-  it("is deterministic, disjoint, and holds out ceil(30%) per skill", () => {
-    const input = [...cases("a", 1), ...cases("b", 3), ...cases("c", 10)];
-    const first = assignSplits(input);
-    const second = assignSplits([...input].reverse());
-    const key = (c: { skill: string; line: number; split: string }) => `${c.skill}:${c.line}:${c.split}`;
-    expect(first.map(key).sort()).toEqual(second.map(key).sort());
-    expect(first).toHaveLength(input.length);
-    for (const [skill, want] of [["a", 1], ["b", 1], ["c", 3]] as const) {
-      expect(first.filter((c) => c.skill === skill && c.split === "heldout")).toHaveLength(want);
-    }
-  });
-});
-
 describe("the shipped pack", () => {
-  it("loads every routing-eval file with zero errors and a held-out case per file", () => {
+  it("loads every routing-eval file with zero errors and a case per file", () => {
     const r = loadPackBenchmark(PACK);
     expect(r.errors).toEqual([]);
-    expect(r.files).toHaveLength(50);
+    expect(r.files).toHaveLength(49);
     // Every shipped case is counted; comments are not benchmark rows.
-    expect(r.cases).toHaveLength(281);
+    expect(r.cases).toHaveLength(279);
     for (const slug of r.files) {
-      expect(r.cases.some((c) => c.skill === slug && c.split === "heldout")).toBe(true);
+      expect(r.cases.some((c) => c.skill === slug)).toBe(true);
     }
   });
 });

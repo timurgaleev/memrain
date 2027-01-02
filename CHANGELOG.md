@@ -48,6 +48,12 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.62.0] — 2027-01-02
+
+### Removed
+
+- **The skill optimizer.** `memrain skillopt eval`, the `skill-optimizer` skill and the settings `MEMRAIN_SKILLOPT_ENABLED` and `MEMRAIN_SKILLOPT_MAX_USD` are gone. It was off by default and every run cost money. Your own agent improves a skill now, without a paid check: ask it to "optimize this skill" and the `skillify` skill tests it on three real tasks, makes the smallest edit, and keeps the edit only if it did better. Your skills, their versions and the free routing test stay. If you had set one of the two settings, `memrain config unset` removes the leftover line; it has no effect any more.
+
 ## [0.61.0] — 2027-01-01
 
 ### Added

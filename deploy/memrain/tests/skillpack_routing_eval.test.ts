@@ -14,7 +14,7 @@ import {
   scoreBenchmark,
   type SkillTriggers,
 } from "../src/core/skillpack/routing-eval.ts";
-import { loadPackBenchmark } from "../src/core/skillopt/benchmark.ts";
+import { loadPackBenchmark } from "../src/core/skillpack/benchmark.ts";
 
 const PACK_DIR = resolve(import.meta.dir, "..", "..", "skills");
 
@@ -94,8 +94,8 @@ describe("the shipped pack", () => {
     expect(bench.errors).toEqual([]);
     const s = scoreBenchmark(bench.cases, skills);
     expect(s.failures).toEqual([]);
-    expect(s.total).toBe(281);
-    expect(s.correct).toBe(281);
+    expect(s.total).toBe(279);
+    expect(s.correct).toBe(279);
   });
 
   it("sends a specific request past the general skill whose trigger it contains", () => {

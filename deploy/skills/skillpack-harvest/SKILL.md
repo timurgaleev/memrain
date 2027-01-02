@@ -206,5 +206,4 @@ Next: review the diff and commit
 ## Dedup (sharp boundaries)
 
 - `skillify` and `skill-creator` make a new skill or finish an existing one.
-- `skill-optimizer` tunes an existing skill's routing.
 - `skillpack-check` checks the install's health.

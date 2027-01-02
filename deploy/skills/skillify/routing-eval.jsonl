@@ -5,5 +5,8 @@
 {"intent": "Before we merge it, check skill completeness for the travel brief", "expected_skill": "skillify"}
 {"intent": "Take this skill through the checklist again, the date bug came back", "expected_skill": "skillify"}
 {"intent": "Add tests and evals for this workflow so it stops regressing", "expected_skill": "skillify"}
+{"intent": "Optimize this skill so the agent stops picking the wrong one", "expected_skill": "skillify"}
+{"intent": "Make the skill route better for meeting requests", "expected_skill": "skillify"}
+{"intent": "Optimize the database query planner", "expected_skill": null}
 {"intent": "Write me a new skill for logging workouts", "expected_skill": "skill-creator"}
 {"intent": "Which skills ship in the desktop plugin?", "expected_skill": null}

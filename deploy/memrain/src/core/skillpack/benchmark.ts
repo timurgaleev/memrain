@@ -6,13 +6,7 @@
  * only when it is a regular file: the slug is checked against the skill-slug
  * grammar before it is joined into a path, and a symlink is refused rather
  * than followed out of the pack.
- *
- * The split into train and held-out is deterministic and per file: cases are
- * ordered by sha256(slug, intent) and the first ceil(30%) are held out, so
- * every file contributes at least one held-out case and the same case lands
- * on the same side on every machine and every run.
  */
-import { createHash } from "node:crypto";
 import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -22,12 +16,9 @@ export const MAX_BENCHMARK_LINE_CHARS = 4096;
 export const MAX_CASES_PER_FILE = 500;
 export const MAX_INTENT_CHARS = 500;
 export const MAX_AMBIGUOUS_WITH = 16;
-export const HELDOUT_FRACTION = 0.3;
 
 const SLUG_MAX = 64;
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
-
-export type Split = "train" | "heldout";
 
 export interface RoutingCase {
   /** The skill whose file the case came from. */
@@ -38,7 +29,6 @@ export interface RoutingCase {
   /** null: a negative case, where no skill should be picked. */
   expected_skill: string | null;
   ambiguous_with: string[];
-  split: Split;
 }
 
 export interface BenchmarkLoad {
@@ -55,7 +45,7 @@ function parseLine(
   slug: string,
   lineNo: number,
   raw: string,
-): { ok: true; value: Omit<RoutingCase, "split"> } | { ok: false; error: string } {
+): { ok: true; value: RoutingCase } | { ok: false; error: string } {
   const where = `${slug}/${ROUTING_EVAL_FILE}:${lineNo}`;
   if (raw.length > MAX_BENCHMARK_LINE_CHARS) {
     return { ok: false, error: `${where}: line exceeds ${MAX_BENCHMARK_LINE_CHARS} chars` };
@@ -96,30 +86,6 @@ function parseLine(
   };
 }
 
-function splitKey(skill: string, intent: string): string {
-  return createHash("sha256").update(`${skill}\n${intent}`).digest("hex");
-}
-
-/** Order a file's cases by hash and hold out the first ceil(30%). Pure. */
-export function assignSplits(cases: ReadonlyArray<Omit<RoutingCase, "split">>): RoutingCase[] {
-  const bySkill = new Map<string, Array<Omit<RoutingCase, "split">>>();
-  for (const c of cases) {
-    const list = bySkill.get(c.skill) ?? [];
-    list.push(c);
-    bySkill.set(c.skill, list);
-  }
-  const out: RoutingCase[] = [];
-  for (const skill of [...bySkill.keys()].sort()) {
-    const keyed = bySkill
-      .get(skill)!
-      .map((c) => ({ c, key: splitKey(c.skill, c.intent) }))
-      .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : a.c.line - b.c.line));
-    const heldout = Math.ceil(keyed.length * HELDOUT_FRACTION);
-    keyed.forEach(({ c }, i) => out.push({ ...c, split: i < heldout ? "heldout" : "train" }));
-  }
-  return out;
-}
-
 /**
  * Load one skill's benchmark. A bad slug, a missing file, a symlink or an
  * oversized file is a file-level error; a bad line is reported with its
@@ -146,21 +112,21 @@ export function loadSkillBenchmark(skillsDir: string, slug: string): BenchmarkLo
     return { cases: [], errors: [`${where}: file exceeds ${MAX_BENCHMARK_FILE_BYTES} bytes`] };
   }
   const text = readFileSync(file, "utf8");
-  const parsed: Array<Omit<RoutingCase, "split">> = [];
+  const cases: RoutingCase[] = [];
   const errors: string[] = [];
   const lines = text.split("\n");
   for (let i = 0; i < lines.length; i++) {
     const raw = (lines[i] ?? "").trim();
     if (raw.length === 0 || raw.startsWith("//")) continue;
-    if (parsed.length >= MAX_CASES_PER_FILE) {
+    if (cases.length >= MAX_CASES_PER_FILE) {
       errors.push(`${where}:${i + 1}: more than ${MAX_CASES_PER_FILE} cases; the rest is ignored`);
       break;
     }
     const r = parseLine(slug, i + 1, raw);
-    if (r.ok) parsed.push(r.value);
+    if (r.ok) cases.push(r.value);
     else errors.push(r.error);
   }
-  return { cases: assignSplits(parsed), errors };
+  return { cases, errors };
 }
 
 /** Slugs under `skillsDir` with something at the benchmark path, sorted. */

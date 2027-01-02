@@ -30,7 +30,7 @@ import { lintSkillText } from "../skillpack/lint.ts";
 import { DEFAULT_SKILLS_DIR, listSkillCatalog } from "../skillpack/brain-resident.ts";
 import { scanSecrets } from "../secret-scan.ts";
 import { containsWords, normalizeTrigger, routeByTriggers, type SkillTriggers } from "../skillpack/routing-eval.ts";
-import { loadPackBenchmark } from "../skillopt/benchmark.ts";
+import { loadPackBenchmark } from "../skillpack/benchmark.ts";
 import { pageKinds, typesOfNature } from "../kinds.ts";
 
 export const SKILL_MAX_BYTES = 16 * 1024;

@@ -176,7 +176,7 @@ size: they cost correctness, not just tokens.
 - `soul-audit`: what the identity pages should say, from the user's own words.
   "The operator profile is outdated" goes there; "it repeats 800 tokens of the
   persona" stays here.
-- `skill-optimizer`: tunes one skill's routing against a benchmark.
+- `skillify`: fixes or improves one skill.
 - `functional-area-resolver`: a technique for oversized routing tables; this
   skill may recommend it, never apply it.
 - `skillpack-check`: install and runtime health, not context size.

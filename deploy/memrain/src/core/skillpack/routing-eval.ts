@@ -10,7 +10,7 @@
  * trigger edit that steals another skill's cases, or a new trigger that
  * collides with an old one, moves the score.
  */
-import type { RoutingCase } from "../skillopt/benchmark.ts";
+import type { RoutingCase } from "./benchmark.ts";
 
 export interface SkillTriggers {
   slug: string;

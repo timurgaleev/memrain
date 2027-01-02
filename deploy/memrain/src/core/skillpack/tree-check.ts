@@ -20,7 +20,7 @@ import { join } from "node:path";
 import { listSkillCatalog, type SkillCatalogEntry } from "./brain-resident.ts";
 import { RESOLVER_BEGIN, RESOLVER_END, RESOLVER_FILE } from "./plugin-tree.ts";
 import { normalizeTrigger, routeByTriggers, scoreBenchmark } from "./routing-eval.ts";
-import { loadPackBenchmark } from "../skillopt/benchmark.ts";
+import { loadPackBenchmark } from "./benchmark.ts";
 import { type DryFixOutcome, findDryIssues, fixDryCopies, loadSharedDocs } from "./dry-check.ts";
 import { readSkillText } from "./read-text.ts";
 

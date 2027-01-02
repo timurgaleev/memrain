@@ -11,7 +11,7 @@ import { join, resolve } from "node:path";
 import { OPERATIONS } from "../src/mcp/operations.ts";
 import { parseSkillFrontmatter } from "../src/core/skillpack/frontmatter.ts";
 import { getSkillDetail, listSkillCatalog } from "../src/core/skillpack/brain-resident.ts";
-import { loadPackBenchmark } from "../src/core/skillopt/benchmark.ts";
+import { loadPackBenchmark } from "../src/core/skillpack/benchmark.ts";
 import { routeByTriggers } from "../src/core/skillpack/routing-eval.ts";
 
 const PACK_DIR = resolve(import.meta.dir, "..", "..", "skills");
@@ -47,13 +47,10 @@ const ADAPTED = [
   "resolve-before-asking",
   "schema-unify",
   "skill-autobench",
-  "skill-optimizer",
   "skillify",
   "skillpack-harvest",
   "two-tier-extraction",
 ] as const;
-
-const PAID = ["skill-optimizer", "skill-autobench"] as const;
 
 /** Skills rewritten to the full anatomy in deploy/skills/_AGENT_README.md. */
 const FULL_ANATOMY = [
@@ -175,15 +172,5 @@ describe("the adapted skills", () => {
     const fm = parseSkillFrontmatter(skillText(slug))!;
     const unused = fm.tools.filter((t) => !new RegExp(`(^|[^a-z0-9_])${t}([^a-z0-9_]|$)`).test(fm.body));
     expect(unused).toEqual([]);
-  });
-
-  it.each(PAID)("%s states its spend cap and stays a manual run", (slug) => {
-    const body = skillText(slug);
-    expect(body).toContain("MEMRAIN_SKILLOPT_ENABLED");
-    expect(body).toContain("MEMRAIN_SKILLOPT_MAX_USD");
-    expect(body).toContain("--max-usd");
-    expect(body).toMatch(/\$0\.25/);
-    expect(body).toMatch(/never (on a schedule|scheduled)/i);
-    expect(body).not.toMatch(/cron|systemd|daemons enable|jobs submit/i);
   });
 });

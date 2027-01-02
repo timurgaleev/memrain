@@ -517,17 +517,15 @@ upgrade keeps your settings.
 | `MEMRAIN_MCP_TOOL_PACKS` | on (`off` to disable) | Tool packs: `tools/list` shows the core tools, and an agent adds a pack (code, takes, graph, chronicle, ontology, ops) with `request_tools`, which keeps the listing under the session context budget. Packs only change what is listed; every tool a credential's grant allows stays callable by name. Each credential keeps its own loaded packs in memory for 24 hours without a request; a restart drops them. `off` (also `0` or `false`) is the rollback switch: `tools/list` shows every callable tool again, `request_tools` is refused and `initialize` stops advertising `tools.listChanged`. Once the full list is over the budget, the server warns about it once while off. Read on every request; set it with `memrain config set MEMRAIN_MCP_TOOL_PACKS off` and restart. See [TOOLS.md](TOOLS.md#tool-packs). | free |
 | `MEMRAIN_MCP_MAX_RESULT_BYTES` | `4194304` (4 MiB) | Maximum serialized UTF-8 tool-result bytes for `page_list`, `page_versions`, `get_chunks`, `graph_*` and `find_orphans`, measured after redaction, including JSON escaping and metadata. Oversized results return `result_too_large` with pagination/projection advice; stored content is unchanged. Positive safe integer; empty or invalid values use the default. Existing errors and the refusal envelope are exempt. Runtime config takes effect on restart. | free |
 
-### Agent jobs and skill optimization
+### Agent jobs
 
-Both are off unless switched on, and both run under a per-run dollar ceiling.
+Off unless switched on, and run under a per-job dollar ceiling.
 
 | Variable | Default | What it does | Cost |
 |---|---|---|---|
 | `MEMRAIN_AGENT_ENABLED` | off (`=1` on) | Registers the `subagent` job kind: a read-only research agent (`memrain agent run`) that uses Memrain's read tools and writes nothing. Set with `memrain config set`; not compose-allowlisted. | **paid (Sonnet)** |
 | `MEMRAIN_AGENT_TENANT_ENABLED` | off (`=1` on) | Also lets OAuth clients holding the `agent` scope queue jobs with `submit_agent` / `get_agent_job`, run under the submitter's grant and daily budget. Needs `MEMRAIN_AGENT_ENABLED=1`. Set with `memrain config set`; not compose-allowlisted. | **paid (Sonnet)** |
 | `MEMRAIN_AGENT_MAX_USD` | `0.25` | Per-job ceiling; a job's own `max_usd` is clamped to it. Set with `memrain config set`; not compose-allowlisted. | — |
-| `MEMRAIN_SKILLOPT_ENABLED` | off (`=1` on) | Enables `memrain skillopt eval`, which scores skill routing on the pack benchmark. Set with `memrain config set`; not compose-allowlisted. | **paid (Haiku)** |
-| `MEMRAIN_SKILLOPT_MAX_USD` | `0.25` | Per-run ceiling; `--max-usd` can lower it, not raise it. Set with `memrain config set`; not compose-allowlisted. | — |
 | `MEMRAIN_SKILLS_DIR` | `deploy/skills` (compose: `/skills`) | Skill pack served by `list_skills` / `get_skill` and linted by `memrain skillpack lint`. Allowlisted. | free |
 
 Skills in this directory can also opt into MCP prompts with top-level

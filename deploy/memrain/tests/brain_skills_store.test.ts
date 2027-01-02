@@ -12,7 +12,7 @@ import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import { checkSkillText, manageSkill, servedBrainSkills, type SkillCaller } from "../src/core/skills-store/store.ts";
 import { DEFAULT_SKILLS_DIR, listSkillCatalog } from "../src/core/skillpack/brain-resident.ts";
-import { loadPackBenchmark } from "../src/core/skillopt/benchmark.ts";
+import { loadPackBenchmark } from "../src/core/skillpack/benchmark.ts";
 import { routeByTriggers } from "../src/core/skillpack/routing-eval.ts";
 
 setDefaultTimeout(60_000);

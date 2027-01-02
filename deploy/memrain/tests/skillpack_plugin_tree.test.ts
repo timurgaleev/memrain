@@ -48,7 +48,7 @@ describe("plugin lanes", () => {
   });
 
   it("keeps operator skills out of the plugin", () => {
-    for (const slug of ["db-repair", "install", "brain-upgrade", "minion-orchestrator", "skill-optimizer", "skill-autobench"]) {
+    for (const slug of ["db-repair", "install", "brain-upgrade", "minion-orchestrator", "skill-autobench"]) {
       expect(Object.keys(lanes.operator_only)).toContain(slug);
       expect(Object.keys(lanes.plugin)).not.toContain(slug);
     }

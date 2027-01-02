@@ -41,7 +41,6 @@
     "postgres-adopt": "moves the host's engine; host access and a reviewed plan",
     "remote-mcp": "changes the host's reach and mints credentials",
     "mcp-access": "owner administration of clients and grants",
-    "skill-optimizer": "paid, capped routing evaluation run by hand on the host",
     "skill-autobench": "feeds the maintainer's benchmark files; reads the host's friction log",
     "skillpack-harvest": "edits the shipped pack in the repository",
     "company-brainify": "builds a team source and its grants; operator standing required",

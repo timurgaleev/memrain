@@ -94,7 +94,6 @@ export const CLI_COMMANDS: Readonly<Record<string, CliCommandSpec>> = {
   "reports": bare,
   "spend": bare,
   "agent": subs("run", "logs"),
-  "skillopt": subs("eval"),
   "skillpack": subs("lint", "check"),
   "transcripts": subs("ingest", "status", "push"),
   "connectors": subs("github", "gmail-widen", "facts", "revocations", "tiers", "contacts", "deletions"),

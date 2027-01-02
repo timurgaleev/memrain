@@ -361,10 +361,7 @@ tests/serve_admin_token.test.ts	0.09
 tests/server_instructions.test.ts	0.02
 tests/skill_and_model_json_linearity.test.ts	0.42
 tests/skillify.test.ts	0.06
-tests/skillopt_benchmark.test.ts	0.03
-tests/skillopt_cli.test.ts	0.09
-tests/skillopt_evaluate.test.ts	0.08
-tests/skillopt_judge.test.ts	0.02
+tests/skillpack_benchmark.test.ts	0.03
 tests/skillpack_cli_commands.test.ts	0.02
 tests/skillpack_frontmatter.test.ts	0.12
 tests/skillpack_lint.test.ts	0.45

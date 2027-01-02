@@ -26,7 +26,6 @@ These wait for a choice, not for code.
 - **Judged-answer benchmark:** the retrieval half is built; the judged half costs money and needs a place to run (`eval/longmemeval/`).
 - **Agent writes, fan-out and stored agent definitions.** The read-only agent is live (`core/agent/`).
 - **More code languages.** Today TypeScript, TSX, Python, Bash, Go and SQL (`core/chunkers/parsers.ts`).
-- **Automatic skill rewriting and idea generation.** Only the paid skill check exists (`core/skillopt/`).
 - **`MEMRAIN_REQUIRE_WRITE_PRECONDITION`:** choose the policy after a look at the clients in use. The guard against a large shrink is inactive while it is off.
 - **OAuth details that need a check with the real connectors first:** an empty `resource=` reads as absent, and Basic together with body credentials is accepted (`http/oauth-endpoints.ts`); the root metadata advertises its own `resource` value (`http/oauth-metadata.ts`).
 - **`enroll --replaces`** keeps the spend key and budget when the source changes, and stays bound to the old client (`core/oauth-provider.ts`). Documented as intended; keep or refuse.

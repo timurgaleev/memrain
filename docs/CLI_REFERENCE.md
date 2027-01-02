@@ -85,7 +85,6 @@ a Docker install). `memrain <command> --help` prints a command's own help where 
 | `secrets` | `audit`, `originals`, `reveal`, `restore`, `backup`, `restore-backup` | `--apply`, `--dir`, `--json`, `--kinds`, `--limit`, `--plan-hash`, `--slug`, `--slug-prefixes`, `--source`, `--transcripts`, `--yes` |
 | `serve` |  | `--host`, `--http`, `--port` |
 | `skillify` | `check`, `scaffold` | `--dry-run`, `--out`, `--slug`, `--strict` |
-| `skillopt` | `eval` | `--candidate`, `--epsilon`, `--max-usd`, `--repeats`, `--skill`, `--split` |
 | `skillpack` | `lint`, `check` | `--dir`, `--fix` (check), `--json`, `--out`, `--strict` (check) |
 | `skills` | `list`, `show`, `enable`, `rollback`, `retire` | `--json`, `--skill-version` |
 | `sources` | `list`, `show`, `register`, `update`, `delete`, `owner-only`, `extract-atoms`, `provenance`, `add` | `--apply`, `--boost-weight`, `--collection`, `--description`, `--exclude`, `--id`, `--include`, `--indexed-policy`, `--kind`, `--no-respect-quiet-hours`, `--path`, `--path-prefix`, `--rate-limit-per-minute`, `--respect-quiet-hours`, `--sync-policy` |
@@ -310,8 +309,6 @@ Commands:
   agent run <task> [--max-usd X] [--wait]
                                queue a read-only agent job (needs MEMRAIN_AGENT_ENABLED=1); prints its id
   agent logs <job-id>          render an agent job's transcript and tool calls
-  skillopt eval [--skill S] [--split heldout|train|all] [--repeats N] [--candidate SKILL.md] [--epsilon X] [--max-usd X]
-                               score skill routing on the pack benchmark (needs MEMRAIN_SKILLOPT_ENABLED=1); exit 3 = candidate rejected
   skillpack [--out PATH]       bundle deploy/skills/ as a tar.gz with manifest
   skillpack lint [--json] [--dir PATH]
                                every tool, command, flag and size a skill names is real
